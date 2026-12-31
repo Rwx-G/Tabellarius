@@ -242,7 +242,7 @@ fn network(address: IpAddr, ipv4_prefix: u32, ipv6_prefix: u32) -> IpAddr {
 
 /// Whether no single host has `address`, which is not an IPv4 one mapped into
 /// IPv6.
-fn is_of_no_host(address: &IpAddr) -> bool {
+pub(crate) fn is_of_no_host(address: &IpAddr) -> bool {
     let is_broadcast = matches!(address, IpAddr::V4(address) if address.is_broadcast());
     address.is_unspecified() || address.is_multicast() || is_broadcast
 }

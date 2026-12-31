@@ -184,7 +184,7 @@ fn an_address_has_its_burst_from_every_network_that_is_not_known() {
     let known = 9;
     bench
         .limiter
-        .succeed(bench.who(known), account(1))
+        .succeed(bench.who(known), HolderId::Account(account(1)))
         .expect("few");
     assert_eq!(bench.charged_until_limited(1).0, 3);
     // A network that is limited adds nothing to the count of the address.
@@ -219,7 +219,7 @@ fn a_network_is_known_as_long_as_the_limits_say() {
     bench.limiter.recall(account(1), network(1), day * 2);
     bench
         .limiter
-        .succeed(bench.who(2), account(1))
+        .succeed(bench.who(2), HolderId::Account(account(1)))
         .expect("few");
     let _ = bench.charge(3).expect("the first");
     let is_known = |of| bench.charge(of).is_ok();
@@ -281,7 +281,9 @@ fn a_full_table_keeps_what_is_limited() {
         let (of, address) = (network(2 + number), format!("user{number}@example.org"));
         let who = bench.limiter.who(of, Some(&address));
         assert!(bench.limiter.charge(who, None).is_ok());
-        let _ = bench.limiter.succeed(who, account(2 + number as u64));
+        let _ = bench
+            .limiter
+            .succeed(who, HolderId::Account(account(2 + number as u64)));
         let wrong = bench.limiter.wrong_password(who, &[]);
         assert!(!bench.limiter.remember(wrong));
     }
@@ -328,7 +330,11 @@ fn sign_ins_without_end_wait_and_wrong_passwords_do_not_count_among_them() {
     for _ in 0..SUCCESSES.burst {
         let _ = bench.charge(1).expect("few");
     }
-    let succeed = |of| bench.limiter.succeed(bench.who(of), account(1));
+    let succeed = |of| {
+        bench
+            .limiter
+            .succeed(bench.who(of), HolderId::Account(account(1)))
+    };
     for _ in 0..SUCCESSES.burst {
         succeed(1).expect("none before");
     }
@@ -347,7 +353,11 @@ fn sign_ins_without_end_wait_and_wrong_passwords_do_not_count_among_them() {
 #[test]
 fn the_sign_ins_of_an_account_are_counted_from_everywhere() {
     let bench = bench(rate(1000, MINUTE), rate(1000, MINUTE));
-    let succeed = |of, to| bench.limiter.succeed(bench.who(of), account(to));
+    let succeed = |of, to| {
+        bench
+            .limiter
+            .succeed(bench.who(of), HolderId::Account(account(to)))
+    };
     let burst = ACCOUNT_SUCCESSES.burst as usize;
     for of in 0..burst {
         succeed(of, 1).expect("none from there before");

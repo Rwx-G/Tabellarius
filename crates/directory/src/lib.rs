@@ -101,7 +101,7 @@ pub use account_store::{CreateAccountStore, NewAccountStore};
 pub use accounts::{AccountChange, AccountState};
 pub use aliases::AliasChange;
 pub use load::{LoadError, RowProblem};
-pub use ops::{DirectoryError, DirectoryFamily, DirectoryOp, Refusal, UsageHook, Uses};
+pub use ops::{DirectoryError, DirectoryFamily, DirectoryOp, Refusal, UsageHook, Uses, is_hosted};
 pub use service::{ChangeError, Changed, ChangedAccount, Directory, JoinError, NewAccount};
 pub use snapshot::{
     Account, Alias, RESERVED_LOCAL_PARTS, Recipient, Recipients, Resolution, Snapshot, Step,

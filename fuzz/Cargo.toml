@@ -60,6 +60,7 @@ tabellarius-crypto = { path = "../crates/crypto" }
 tabellarius-delivery = { path = "../crates/delivery" }
 tabellarius-directory = { path = "../crates/directory" }
 tabellarius-fetch = { path = "../crates/fetch" }
+tabellarius-identity = { path = "../crates/identity" }
 tabellarius-imap = { path = "../crates/imap" }
 tabellarius-mime = { path = "../crates/mime" }
 tabellarius-pim = { path = "../crates/pim" }

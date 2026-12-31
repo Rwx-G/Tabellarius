@@ -484,6 +484,13 @@ fn hosted(prepare: &Prepare<'_>, domain: &DomainName) -> Result<Option<DomainId>
         .map(DomainId::from_allocated))
 }
 
+/// Whether `domain` is a Hosted domain, for the `prepare` of an op of another
+/// crate that starts to use it. No other op removes it before that one
+/// commits.
+pub fn is_hosted(prepare: &Prepare<'_>, domain: &DomainName) -> Result<bool, TxError> {
+    Ok(hosted(prepare, domain)?.is_some())
+}
+
 pub(crate) fn hosted_or_refused(
     prepare: &Prepare<'_>,
     domain: &DomainName,

@@ -232,6 +232,7 @@ impl RecordEntry {
             Target::SpamText(hash) => ("spam_text", hash),
             Target::ShadowSample => ("sample", "shadow".to_owned()),
             Target::Clock => ("clock", "store".to_owned()),
+            Target::SendingIdentity { id, name } => ("sending_identity", format!("{id} {name}")),
         };
         let name = action.name().to_owned();
         let (old_value, new_value, weakens_security) = match action {
@@ -265,7 +266,9 @@ impl RecordEntry {
             | Action::SpamTextAdd
             | Action::SpamTextRemove
             | Action::ShadowEnd
-            | Action::ShadowLabelingOpen => (None, None, false),
+            | Action::ShadowLabelingOpen
+            | Action::SendingIdentitySuspend
+            | Action::SendingIdentityResume => (None, None, false),
             Action::ShadowSampleRead { messages } => {
                 (None, Some(format!("up to {messages} messages")), false)
             }
@@ -310,6 +313,18 @@ impl RecordEntry {
             Action::AliasTargetAdd { account } => (None, Some(names.of(account)?), false),
             Action::AliasTargetRemove { account } => (Some(names.of(account)?), None, false),
             Action::AliasDelete { accounts } => (Some(names.of_all(&accounts)?), None, false),
+            Action::SendingIdentityCreate { new } => (None, Some(new.to_string()), false),
+            Action::SendingIdentityChange { old, new } => {
+                let opens_to_all = old.sources > 0 && new.sources == 0;
+                (Some(old.to_string()), Some(new.to_string()), opens_to_all)
+            }
+            Action::SendingIdentityDelete { old } => (Some(old.to_string()), None, false),
+            Action::SendingCredentialCreate { credential } => {
+                (None, Some(credential.to_string()), false)
+            }
+            Action::SendingCredentialRevoke { credential } => {
+                (Some(credential.to_string()), None, false)
+            }
         };
 
         let mut entry = PreparedEntry {

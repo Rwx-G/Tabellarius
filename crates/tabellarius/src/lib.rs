@@ -72,6 +72,8 @@ mod process_tests;
 #[cfg(test)]
 mod replay_tests;
 #[cfg(test)]
+mod sending_tests;
+#[cfg(test)]
 mod test_nameserver;
 
 use std::ffi::OsString;
@@ -82,8 +84,11 @@ use std::process::ExitCode;
 use clap::Parser;
 use tabellarius_admin::{
     AccountChange, AuditVerification, ClockStatus, IssuedLink, MessageName, MessagePlace,
-    MetricQuery, MistakeQuery, OutboundCheck, OutboundEnabling, RejectionSearch, ShadowSample,
+    MetricQuery, MistakeQuery, OutboundCheck, OutboundEnabling, RejectionSearch,
+    SendingIdentityAddition, SendingIdentityChange, ShadowSample,
 };
+use tabellarius_identity::LimitsAsked;
+use tabellarius_types::sending::SendingLimits;
 use tabellarius_types::week::Week;
 
 use crate::admin_client::{AdminClient, ClientError, OneLine};
@@ -91,8 +96,8 @@ use crate::command_line::{
     AccountCommand, AdminCommand, AdminOptions, AlertsCommand, AliasCommand, AppPasswordCommand,
     AuditCommand, CertificatesCommand, ClockCommand, Command, CommandLine, ConfigCommand,
     DnsCommand, DomainCommand, HolderCommand, HolderOptions, HostNameCommand, KeysCommand, OfText,
-    OutboundCommand, ReputationCommand, ReputationKeyCommand, ShadowCommand, SpamCommand,
-    SpamTextCommand,
+    OutboundCommand, ReputationCommand, ReputationKeyCommand, SendingCredentialCommand,
+    SendingIdentityCommand, SendingLimitOptions, ShadowCommand, SpamCommand, SpamTextCommand,
 };
 use crate::prompt::{Interruptions, PromptError};
 use crate::registry::{InvalidRegistry, Registries};
@@ -250,6 +255,9 @@ fn administer(options: &AdminOptions) -> Result<(), Failed> {
         AdminCommand::Domain { command } => administer_domains(&server, command),
         AdminCommand::Account { command } => administer_accounts(&server, command),
         AdminCommand::Alias { command } => administer_aliases(&server, command),
+        AdminCommand::SendingIdentity { command } => {
+            administer_sending_identities(&server, command)
+        }
         AdminCommand::Spam { command } => administer_spam(&server, command),
         AdminCommand::Shadow { command } => administer_shadow(&server, command),
         AdminCommand::Clock { command } => administer_clock(&server, command),
@@ -743,6 +751,134 @@ fn administer_app_passwords(
             print(format_args!(
                 "App password {} of {address} revoked\n",
                 revoked.id
+            ))
+        }
+    }
+}
+
+impl From<&SendingLimitOptions> for LimitsAsked {
+    fn from(options: &SendingLimitOptions) -> Self {
+        Self {
+            per_minute: options.per_minute,
+            per_hour: options.per_hour,
+            per_day: options.per_day,
+            per_message: options.per_message,
+            queue_expiry_seconds: options.queue_expiry,
+        }
+    }
+}
+
+fn administer_sending_identities(
+    server: &AdminClient,
+    command: &SendingIdentityCommand,
+) -> Result<(), Failed> {
+    let given = |texts: &[String]| (!texts.is_empty()).then(|| texts.to_vec());
+    let (identity, change, done) = match command {
+        SendingIdentityCommand::Create {
+            identity,
+            kind,
+            senders,
+            sources,
+            limits,
+        } => {
+            let created = server.create_sending_identity(&SendingIdentityAddition {
+                name: identity.name.clone(),
+                kind: kind.clone(),
+                senders: senders.clone(),
+                sources: sources.clone(),
+                limits: limits.into(),
+                reason: identity.reason.text.clone(),
+            })?;
+            print(format_args!("Sending identity {} created\n", created.name))?;
+            warn_of_limits(&created.limits);
+            return Ok(());
+        }
+        SendingIdentityCommand::List => {
+            let identities = server.sending_identities()?;
+            return print(admin_client::SendingIdentities(&identities));
+        }
+        SendingIdentityCommand::Show { name } => {
+            let identity = server.sending_identity(name)?;
+            print(admin_client::SendingIdentityReport(&identity))?;
+            warn_of_limits(&identity.limits);
+            return Ok(());
+        }
+        SendingIdentityCommand::Delete(identity) => {
+            let reason = identity.reason.text.as_deref();
+            let deleted = server.delete_sending_identity(&identity.name, reason)?;
+            return print(format_args!("Sending identity {} deleted\n", deleted.name));
+        }
+        SendingIdentityCommand::Credential { command } => {
+            return administer_sending_secrets(server, command);
+        }
+        SendingIdentityCommand::Change {
+            identity,
+            senders,
+            sources,
+            any_source,
+            limits,
+        } => {
+            let change = SendingIdentityChange::Replace {
+                senders: given(senders),
+                sources: any_source.then(Vec::new).or_else(|| given(sources)),
+                limits: limits.into(),
+            };
+            (identity, change, "is as asked")
+        }
+        SendingIdentityCommand::Suspend(identity) => {
+            (identity, SendingIdentityChange::Suspend, "is suspended")
+        }
+        SendingIdentityCommand::Resume(identity) => {
+            (identity, SendingIdentityChange::Resume, "is active")
+        }
+    };
+    let reason = identity.reason.text.as_deref();
+    let changed = server.change_sending_identity(&identity.name, change, reason)?;
+    let already = if changed.changed { "" } else { " already" };
+    print(format_args!(
+        "Sending identity {} {done}{already}\n",
+        changed.name
+    ))?;
+    if let Some(limits) = &changed.limits {
+        warn_of_limits(limits);
+    }
+    Ok(())
+}
+
+fn warn_of_limits(limits: &SendingLimits) {
+    if limits.message_exceeds_a_rate() {
+        complain(
+            "a message may have more recipients than the identity may send to in some time: one that has is always refused",
+        );
+    }
+}
+
+fn administer_sending_secrets(
+    server: &AdminClient,
+    command: &SendingCredentialCommand,
+) -> Result<(), Failed> {
+    match command {
+        SendingCredentialCommand::Create { identity, label } => {
+            let reason = identity.reason.text.as_deref();
+            let created = server.create_sending_credential(&identity.name, label, reason)?;
+            let report = admin_client::NewSendingCredential(&created);
+            print(report).map_err(|Failed { status, problem }| Failed {
+                status,
+                problem: format!(
+                    "{problem}; the secret of credential {} is lost: revoke it and create another",
+                    created.id
+                ),
+            })
+        }
+        SendingCredentialCommand::List { name } => print(admin_client::SendingCredentials(
+            &server.sending_credentials(name)?,
+        )),
+        SendingCredentialCommand::Revoke { identity, id } => {
+            let reason = identity.reason.text.as_deref();
+            let revoked = server.revoke_sending_credential(&identity.name, id, reason)?;
+            print(format_args!(
+                "credential {} of Sending identity {} revoked\n",
+                revoked.id, revoked.identity
             ))
         }
     }

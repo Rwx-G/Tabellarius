@@ -3018,6 +3018,106 @@ fn an_app_password_is_created_listed_and_revoked_and_its_secret_is_nowhere() {
     }
 }
 
+/// The id and the secret of a new credential of the Sending identity `shop`.
+fn create_sending_credential(site: &Site, label: &str) -> (String, String) {
+    let line = ["sending-identity", "credential", "create", "shop"];
+    let created = site.administer(&[&line[..], &["--label", label]].concat());
+    let lines: Vec<&str> = created.lines().collect();
+    let [said, login, secret] = lines[..] else {
+        panic!("{} lines", lines.len());
+    };
+    assert!(said.ends_with(&format!("created: {label}")), "{said}");
+    assert!(login.contains("The login is shop."), "{login}");
+    let id = said.split(' ').nth(1).expect("an id").to_owned();
+    (id, secret.to_owned())
+}
+
+#[test]
+fn a_sending_identity_outlives_a_restart_and_its_secrets_are_nowhere() {
+    let site = Site::new();
+    let mut server = site.serve();
+    server.wait_ready();
+    site.administer(&["domain", "add", DOMAIN]);
+    let sender = format!("shop-*@{DOMAIN}");
+    let create = [
+        "sending-identity",
+        "create",
+        "Shop",
+        "--type",
+        "transactional",
+    ];
+    let line = [&create[..], &["--sender", &sender, "--source", "192.0.2.1"]].concat();
+    assert_eq!(site.administer(&line), "Sending identity shop created\n");
+    let refused = site.administer_refused(&line);
+    assert!(refused.contains("`shop` already"), "{refused}");
+    let [(first, one), (second, two)] =
+        ["web01", "web02"].map(|label| create_sending_credential(&site, label));
+    let open = ["sending-identity", "change", "shop", "--any-source"];
+    let opened = site.administer(&[&open[..], &["--reason", "it moves"]].concat());
+    assert_eq!(opened, "Sending identity shop is as asked\n");
+    let again = site.administer(&open);
+    assert_eq!(again, "Sending identity shop is as asked already\n");
+    let suspended = site.administer(&["sending-identity", "suspend", "shop"]);
+    assert_eq!(suspended, "Sending identity shop is suspended\n");
+    let revoke = ["sending-identity", "credential", "revoke", "shop", &first];
+    let revoked = site.administer(&revoke);
+    assert_eq!(
+        revoked,
+        format!("credential {first} of Sending identity shop revoked\n")
+    );
+    let again = site.administer_refused(&revoke);
+    assert!(again.contains("no such credential"), "{again}");
+    let used = site.administer_refused(&["domain", "remove", DOMAIN]);
+    assert!(used.contains("the Sending identity `shop`"), "{used}");
+    let mut log = server.stop();
+
+    let mut server = site.serve();
+    server.wait_ready();
+    let shown = site.administer(&["sending-identity", "show", "shop"]);
+    for line in [
+        "state    suspended",
+        &format!("sender   {sender}"),
+        "source   any address",
+    ] {
+        assert!(shown.lines().any(|shown| shown == line), "{shown}");
+    }
+    let listed = site.administer(&["sending-identity", "credential", "list", "shop"]);
+    assert!(
+        listed.starts_with(&second) && listed.lines().count() == 1,
+        "{listed}"
+    );
+    let all = site.administer(&["sending-identity", "list"]);
+    assert!(all.contains("  suspended  transactional  shop, "), "{all}");
+    log.push_str(&server.stop());
+
+    let entries = stored(
+        &site,
+        "SELECT group_concat(concat_ws(' ', action, target, reason, old_value, new_value), ';')
+         FROM audit_entries",
+    );
+    assert!(entries.contains("it moves"), "{entries}");
+    assert_eq!(entries.matches("shop").count(), 6, "{entries}");
+    for kept_out in [&*sender, "192.0.2.1", "web01", "web02"] {
+        assert!(!entries.contains(kept_out), "{kept_out}: {entries}");
+    }
+    let global = decrypted(&site, DatabaseName::Global);
+    let holds = |text: &str| {
+        global
+            .windows(text.len())
+            .any(|bytes| bytes == text.as_bytes())
+    };
+    assert!(holds("web02"), "the search finds nothing");
+    for secret in [&one, &two] {
+        for form in [secret.clone(), secret.replace('-', "")] {
+            assert!(!log.contains(&form) && !listed.contains(&form));
+            assert!(
+                !entries.contains(&form) && !holds(&form),
+                "a secret is stored"
+            );
+        }
+    }
+}
+
 /// When the server ends, beside a redemption.
 #[derive(Clone, Copy, Debug)]
 enum Cut {

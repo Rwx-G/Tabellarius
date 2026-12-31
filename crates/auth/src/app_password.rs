@@ -2,29 +2,24 @@
 //! was made for and nothing else, and can be taken back alone (AD-12).
 
 use std::fmt;
-use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tabellarius_audit::{Action, AppPasswordNamed, AuditFamily, Target};
-use tabellarius_crypto::{AppPasswordSecret, CredentialLabel, KeyGeneration, MAC_TAG_LEN};
+use tabellarius_crypto::{CredentialLabel, MAC_TAG_LEN};
 use tabellarius_directory::AccountState;
 use tabellarius_store::{Batch, DatabaseName, JournalRows, Store, StoreError};
-use tabellarius_types::actor::{Actor, Origin, Principal as ActingPrincipal};
+use tabellarius_types::actor::{Actor, Origin};
 use tabellarius_types::clock::milliseconds;
-use tabellarius_types::id::{AccountId, AllocatedId, AppPasswordId};
-use tabellarius_types::limits::{
-    APP_PASSWORD_LABEL_MAX_CODE_POINTS, APP_PASSWORD_USE_WRITTEN_EVERY,
-    APP_PASSWORDS_PER_ACCOUNT_MAX,
-};
-use tabellarius_types::text::{is_one_line, shows_nothing};
-use zeroize::Zeroizing;
+use tabellarius_types::id::{AccountId, AppPasswordId};
+use tabellarius_types::limits::{APP_PASSWORD_USE_WRITTEN_EVERY, APP_PASSWORDS_PER_ACCOUNT_MAX};
 
 use crate::accounts::Principal;
-use crate::grant::Basis;
+use crate::grant::{Basis, HolderId};
 use crate::limiter::Who;
-use crate::ops::{APP_PASSWORD_USES, APP_PASSWORDS, number};
+use crate::ops::{APP_PASSWORD_USES, APP_PASSWORDS, id_of, number};
+use crate::secret::{self, Kind, LabelRule, NewSecret};
 use crate::{
     Auth, AuthError, AuthFamily, AuthOp, Authenticated, CreateAppPassword, NotSignedIn, Password,
     PrincipalType, Protocol, RehashAppPassword, RevokeAppPassword, Unavailable, refusal,
@@ -100,66 +95,34 @@ impl<'de> Deserialize<'de> for Scopes {
     }
 }
 
-/// Why a text is no label.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum LabelRule {
-    /// Nothing of it can be seen.
-    #[error("the label of an App password is empty")]
-    Empty,
-    /// It has too many characters.
-    #[error(
-        "the label of an App password has at most {APP_PASSWORD_LABEL_MAX_CODE_POINTS} characters"
-    )]
-    TooLong,
-    /// It would not be shown as the one line it is.
-    #[error(
-        "the label of an App password is one line, without control characters nor marks that change the direction of the text"
-    )]
-    NotOneLine,
-}
+/// An App password that was just created.
+pub type NewAppPassword = NewSecret<AppPasswordId>;
 
-/// `typed` without the white space around it, when that is a label.
-fn label(typed: &str) -> Result<String, LabelRule> {
-    let label = typed.trim();
-    if !label
-        .chars()
-        .any(|character| !character.is_whitespace() && !shows_nothing(character))
-    {
-        return Err(LabelRule::Empty);
-    }
-    if label.chars().count() > APP_PASSWORD_LABEL_MAX_CODE_POINTS {
-        return Err(LabelRule::TooLong);
-    }
-    if !is_one_line(label) {
-        return Err(LabelRule::NotOneLine);
-    }
-    Ok(label.to_owned())
-}
+/// The App passwords, as [`Kind`] of secrets.
+pub(crate) struct AppPasswords;
 
-/// An App password that was just created. Nothing gives its secret again, and
-/// nothing formats it.
-pub struct NewAppPassword {
-    /// Its id.
-    pub id: AppPasswordId,
-    /// Its label, as it is stored.
-    pub label: String,
-    secret: AppPasswordSecret,
-}
+impl Kind for AppPasswords {
+    type Id = AppPasswordId;
+    type Holder = AccountId;
 
-impl NewAppPassword {
-    /// The secret in groups, for the one time it is shown.
-    pub fn secret(&self) -> Zeroizing<String> {
-        self.secret.grouped()
-    }
-}
+    const WHAT: &'static str = "App password";
+    const LABEL: CredentialLabel = CredentialLabel::AppPassword;
+    const TABLE: &'static str = APP_PASSWORDS;
+    const HOLDER: &'static str = "account";
+    const SCOPES: &'static str = "scopes";
 
-/// Shows its id, and nothing else.
-impl fmt::Debug for NewAppPassword {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("NewAppPassword")
-            .field("id", &self.id)
-            .finish_non_exhaustive()
+    fn rehash(
+        id: AppPasswordId,
+        account: AccountId,
+        generation: u32,
+        hash: [u8; MAC_TAG_LEN],
+    ) -> AuthOp {
+        AuthOp::RehashAppPassword(RehashAppPassword {
+            id,
+            account,
+            generation,
+            hash,
+        })
     }
 }
 
@@ -255,89 +218,6 @@ impl From<StoreError> for RevokeAppPasswordError {
     }
 }
 
-/// What the hash of an App password of `account` is keyed for.
-pub(crate) const fn hash_scope(account: i64) -> [u8; 8] {
-    account.to_be_bytes()
-}
-
-/// The row a secret was found by.
-struct Found {
-    id: AppPasswordId,
-    scopes: Scopes,
-    /// The hash it is to have instead, when a generation is newer.
-    renewed: Option<(KeyGeneration, [u8; MAC_TAG_LEN])>,
-}
-
-/// The App password of `account` whose secret is `secret`.
-async fn find(
-    store: &Store,
-    account: i64,
-    secret: &AppPasswordSecret,
-) -> Result<Option<Found>, StoreError> {
-    find_by(store, account, || {
-        let hasher = store.keyed_hasher(CredentialLabel::AppPassword, &hash_scope(account))?;
-        let hashes: Vec<_> = hasher.candidates(secret.expose().as_bytes()).collect();
-        Ok(hashes)
-    })
-    .await
-}
-
-/// The App password of `account` that has one of the hashes `hash` gives, that
-/// of the newest key first. A miss is looked for again when a key was drawn
-/// meanwhile: another sign-in may have stored the hash under that one.
-async fn find_by<H>(
-    store: &Store,
-    account: i64,
-    hash: impl Fn() -> Result<H, StoreError>,
-) -> Result<Option<Found>, StoreError>
-where
-    H: IntoIterator<Item = (KeyGeneration, [u8; MAC_TAG_LEN])> + Send + 'static,
-{
-    loop {
-        let hashes = hash()?;
-        let (newest, found) = store
-            .read(DatabaseName::Global, move |connection| {
-                // All of one moment: another sign-in may store the hash under
-                // the newest key between two of them.
-                let snapshot = connection.unchecked_transaction()?;
-                let mut select = snapshot.prepare(
-                    "SELECT id, scopes FROM auth_app_passwords
-                     WHERE hash = ?1 AND key_generation = ?2 AND account = ?3",
-                )?;
-                let mut first = None;
-                for (generation, hash) in hashes {
-                    let newest = *first.get_or_insert((generation, hash));
-                    let mut rows = select.query((hash, generation.get(), account))?;
-                    if let Some(row) = rows.next()? {
-                        let (id, scopes) = (app_password_id(row.get(0)?), row.get(1)?);
-                        let found = id.map(|id| Found {
-                            id,
-                            scopes: Scopes::stored(scopes),
-                            renewed: (newest.0 != generation).then_some(newest),
-                        });
-                        return Ok((Some(newest.0), found));
-                    }
-                }
-                Ok((first.map(|(generation, _)| generation), None))
-            })
-            .await?;
-        let is_newest = |(generation, _)| Some(generation) == newest;
-        if found.is_some() || hash()?.into_iter().next().is_none_or(is_newest) {
-            return Ok(found);
-        }
-    }
-}
-
-/// The App password a row names.
-fn app_password_id(number: i64) -> Option<AppPasswordId> {
-    NonZeroU64::new(u64::try_from(number).ok()?).map(AppPasswordId::from_allocated)
-}
-
-/// An App password as the tables name it.
-pub(crate) fn app_password_number(id: AppPasswordId) -> i64 {
-    id.allocated().get().cast_signed()
-}
-
 /// What `id` of `account` opens; none when the account has no such App
 /// password.
 async fn scopes_of(
@@ -349,7 +229,7 @@ async fn scopes_of(
         .read(DatabaseName::Global, move |connection| {
             let mut select = connection
                 .prepare("SELECT scopes FROM auth_app_passwords WHERE id = ?1 AND account = ?2")?;
-            let mut rows = select.query((app_password_number(id), number(account)))?;
+            let mut rows = select.query((number(id), number(account)))?;
             rows.next()?
                 .map(|row| row.get(0).map(Scopes::stored))
                 .transpose()
@@ -370,7 +250,7 @@ pub(crate) fn used(id: AppPasswordId, protocol: Protocol, at_unix_ms: i64) -> Jo
                  at = excluded.at, protocol = excluded.protocol
              WHERE auth_app_password_uses.at <= ?4 OR auth_app_password_uses.at > excluded.at",
             (
-                app_password_number(id),
+                number(id),
                 at_unix_ms,
                 protocol.name(),
                 at_unix_ms.saturating_sub(every),
@@ -429,21 +309,23 @@ impl Auth {
         };
         // No account has the id 0, and it is looked up all the same.
         let account = principal.map_or(0, |principal| number(principal.account));
-        let Some(found) = find(store, account, &secret).await? else {
+        let Some(found) = secret::find::<AppPasswords>(store, account, &secret).await? else {
             return Ok(None);
         };
-        let opens = |principal: &Principal| principal.may_use_app_password(protocol, found.scopes);
+        let scopes = Scopes::stored(found.scopes);
+        let opens = |principal: &Principal| principal.may_use_app_password(protocol, scopes);
         let Some(account) = principal.filter(opens).map(|principal| principal.account) else {
             return Ok(None);
         };
         if let Some((generation, hash)) = found.renewed {
             self.count_submission();
-            rehash(store, account, found.id, generation, hash).await;
+            secret::rehash::<AppPasswords>(store, account, found.id, generation, hash).await;
         }
-        let grant = self.grants.open(account, Basis::AppPassword(found.id));
+        let holder = HolderId::Account(account);
+        let grant = self.grants.open(holder, Basis::AppPassword(found.id));
         // It may have been revoked meanwhile, and the account suspended or
         // closed.
-        if scopes_of(store, account, found.id).await?.is_none() {
+        if !secret::is_there::<AppPasswords>(store, account, found.id).await? {
             return Ok(None);
         }
         let Some(principal) = self.accounts.of(account).filter(opens) else {
@@ -451,14 +333,13 @@ impl Auth {
         };
         // Before anything is written: no hash slows down a client that signs
         // in again and again.
-        self.limiter.succeed(who, principal.account)?;
+        self.limiter.succeed(who, holder)?;
         let row = used(found.id, protocol, store.wall_time_unix_ms()?);
         if let Err(error) = store.journal(DatabaseName::Global, row).await {
             tracing::error!("the last use of an App password is not in the journal: {error}");
         }
         Ok(Some(Authenticated {
-            account: principal.account,
-            principal: principal.principal,
+            holder: principal.into(),
             grant,
         }))
     }
@@ -475,7 +356,7 @@ impl Auth {
         actor: Actor,
         origin: Origin,
     ) -> Result<NewAppPassword, CreateAppPasswordError> {
-        let label = label(typed_label)?;
+        let label = secret::label(typed_label)?;
         let found = self
             .accounts
             .of(account)
@@ -491,7 +372,7 @@ impl Auth {
             .run(async move {
                 // Held to the commit: two at once would take one id.
                 let _turn = numbering.lock().await;
-                let id = next_id(&store).await?;
+                let id = secret::next_id::<AppPasswords>(&store).await?;
                 create(&store, id, account, label, scopes, actor, origin).await
             })
             .await?
@@ -513,7 +394,7 @@ impl Auth {
                          WHERE account = ?1 ORDER BY id",
                     )?
                     .query_map([number(account)], |row| {
-                        let Some(id) = app_password_id(row.get(0)?) else {
+                        let Some(id) = id_of(row.get(0)?) else {
                             return Ok(None);
                         };
                         let used_at: Option<i64> = row.get(4)?;
@@ -577,25 +458,6 @@ impl Auth {
     }
 }
 
-/// The id of the next App password. The writer refuses to create it with
-/// another ([`AuthError::AppPasswordIdTaken`]).
-async fn next_id(store: &Store) -> Result<AppPasswordId, StoreError> {
-    let last: i64 = store
-        .read(DatabaseName::Global, |connection| {
-            connection.query_row(
-                "SELECT coalesce(max(seq), 0) FROM sqlite_sequence WHERE name = ?1",
-                [APP_PASSWORDS],
-                |row| row.get(0),
-            )
-        })
-        .await?;
-    // Past the last id, the allocation in the writer says there is none.
-    let last = u64::try_from(last).unwrap_or(0);
-    Ok(AppPasswordId::from_allocated(
-        NonZeroU64::MIN.saturating_add(last),
-    ))
-}
-
 async fn create(
     store: &Store,
     id: AppPasswordId,
@@ -605,17 +467,14 @@ async fn create(
     actor: Actor,
     origin: Origin,
 ) -> Result<NewAppPassword, CreateAppPasswordError> {
-    let secret = AppPasswordSecret::generate().map_err(Unavailable::from)?;
-    let hash_scope = hash_scope(number(account));
-    let hasher = store.keyed_hasher(CredentialLabel::AppPassword, &hash_scope)?;
-    let (generation, hash) = hasher.newest(secret.expose().as_bytes());
+    let (secret, generation, hash) = secret::draw::<AppPasswords>(store, account)?;
     let created_at_unix_ms = store.wall_time_unix_ms()?;
     let mut batch = Batch::new(actor, origin, created_at_unix_ms);
     batch.push::<AuthFamily>(AuthOp::CreateAppPassword(CreateAppPassword {
         id,
         account,
         scopes,
-        generation: generation.get(),
+        generation,
         hash,
         label: label.clone(),
         created_at_unix_ms,
@@ -637,40 +496,16 @@ fn named(id: AppPasswordId, scopes: Scopes) -> AppPasswordNamed {
     }
 }
 
-/// Stores the hash of `id` under the newest generation, so that an older one
-/// can retire (AD-9). Whoever signs in is signed in without it: the next
-/// sign-in tries again.
-async fn rehash(
-    store: &Store,
-    account: AccountId,
-    id: AppPasswordId,
-    generation: KeyGeneration,
-    hash: [u8; MAC_TAG_LEN],
-) {
-    let submitted = async {
-        let mut batch = Batch::new(
-            Actor::new(ActingPrincipal::System),
-            Origin::System,
-            store.wall_time_unix_ms()?,
-        );
-        batch.push::<AuthFamily>(AuthOp::RehashAppPassword(RehashAppPassword {
-            id,
-            account,
-            generation: generation.get(),
-            hash,
-        }));
-        store.submit(DatabaseName::Global, batch).await
-    };
-    if let Err(error) = submitted.await
-        && !matches!(refusal(&error), Some(AuthError::AppPasswordGone))
-    {
-        tracing::error!("the hash of App password {id} stays under an old key: {error}");
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU64;
+
+    use tabellarius_crypto::{AppPasswordSecret, KeyGeneration};
+    use tabellarius_types::actor::Principal as ActingPrincipal;
+    use tabellarius_types::id::AllocatedId;
+
     use super::*;
+    use crate::secret::{find_by, hash_scope, next_id, rehash};
     use crate::tests::Site;
 
     #[test]
@@ -700,26 +535,6 @@ mod tests {
         assert_eq!(newer.protocols().collect::<Vec<_>>(), [Protocol::Imap]);
     }
 
-    #[test]
-    fn a_label_is_one_visible_line() {
-        let longest = "\u{e9}".repeat(APP_PASSWORD_LABEL_MAX_CODE_POINTS);
-        for (typed, expected) in [
-            ("Pixel", Ok("Pixel")),
-            ("  a phone\n", Ok("a phone")),
-            ("\u{1f4f1}", Ok("\u{1f4f1}")),
-            (&longest, Ok(&*longest)),
-            ("", Err(LabelRule::Empty)),
-            (" \t", Err(LabelRule::Empty)),
-            ("\u{200b} \u{3164}", Err(LabelRule::Empty)),
-            (&format!("{longest}s"), Err(LabelRule::TooLong)),
-            ("two\nlines", Err(LabelRule::NotOneLine)),
-            ("a\u{1b}[2Jb", Err(LabelRule::NotOneLine)),
-            ("a\u{202e}b", Err(LabelRule::NotOneLine)),
-        ] {
-            assert_eq!(label(typed), expected.map(str::to_owned), "{typed:?}");
-        }
-    }
-
     const ACCOUNT: i64 = 1;
 
     /// An App password of [`ACCOUNT`] in a new store, whose key was drawn
@@ -741,7 +556,7 @@ mod tests {
             let store = site.open().await;
             let account = AccountId::from_allocated(NonZeroU64::MIN);
             assert_eq!(number(account), ACCOUNT);
-            let id = next_id(&store).await.expect("read");
+            let id = next_id::<AppPasswords>(&store).await.expect("read");
             let created = create(
                 &store,
                 id,
@@ -767,7 +582,7 @@ mod tests {
         async fn renew(&self) {
             let (generation, hash) = hashes(&self.store, &self.secret)[0];
             let account = AccountId::from_allocated(NonZeroU64::MIN);
-            rehash(&self.store, account, self.id, generation, hash).await;
+            rehash::<AppPasswords>(&self.store, account, self.id, generation, hash).await;
         }
     }
 
@@ -787,7 +602,7 @@ mod tests {
         let (looked, mut at_the_second) = tokio::sync::mpsc::channel(1);
         let (renewed, wait) = sync_channel::<()>(1);
         let wait = Arc::new(std::sync::Mutex::new(wait));
-        let found = find_by(&rotated.store, ACCOUNT, || {
+        let found = find_by::<AppPasswords, _>(&rotated.store, ACCOUNT, || {
             let (looked, wait) = (looked.clone(), Arc::clone(&wait));
             let hashes = hashes(&rotated.store, &rotated.secret).into_iter();
             Ok(hashes.enumerate().map(move |(place, hash)| {
@@ -814,7 +629,7 @@ mod tests {
         let rotated = Rotated::new("app-drawn").await;
         rotated.renew().await;
         let is_first = std::cell::Cell::new(true);
-        let found = find_by(&rotated.store, ACCOUNT, || {
+        let found = find_by::<AppPasswords, _>(&rotated.store, ACCOUNT, || {
             Ok(if is_first.replace(false) {
                 rotated.before.clone()
             } else {

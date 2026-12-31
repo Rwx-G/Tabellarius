@@ -114,6 +114,7 @@ tabellarius-dns = { path = "crates/dns" }
 tabellarius-dnscheck = { path = "crates/dnscheck" }
 tabellarius-fetch = { path = "crates/fetch" }
 tabellarius-http = { path = "crates/http" }
+tabellarius-identity = { path = "crates/identity" }
 tabellarius-imap = { path = "crates/imap" }
 tabellarius-mime = { path = "crates/mime" }
 tabellarius-pim = { path = "crates/pim" }

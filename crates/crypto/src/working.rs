@@ -132,6 +132,14 @@ closed_enum! {
             dek: DekRule::ServerDekOnly,
             scope: ScopeRule::Required,
         },
+        /// Hashes of the secrets of Sending identities, from the server DEK
+        /// (AD-12); the scope names the identity, so the hash of one matches
+        /// nothing for another.
+        SendingCredential => LabelRule {
+            info: "tabellarius sending credential v1",
+            dek: DekRule::ServerDekOnly,
+            scope: ScopeRule::Required,
+        },
         /// The names of the greylist for clients, senders and recipients, from
         /// the server DEK.
         Greylist => LabelRule {
@@ -162,6 +170,8 @@ closed_enum! {
         ActivationLink => MacLabel::ActivationLink,
         /// The App passwords.
         AppPassword => MacLabel::AppPassword,
+        /// The secrets of Sending identities.
+        SendingCredential => MacLabel::SendingCredential,
     }
 }
 

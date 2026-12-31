@@ -32,11 +32,12 @@ use tabellarius_config::{Ignored, Settings, SettingsRegistry};
 use tabellarius_content::Content;
 use tabellarius_crypto::MasterKeys;
 use tabellarius_delivery::Reception;
-use tabellarius_directory::Directory;
+use tabellarius_directory::{Directory, UsageHook};
 use tabellarius_dns::{Dns, TrustAnchor};
 use tabellarius_dnscheck::outbound::{Ipv6Site, Ipv6Watch};
 use tabellarius_dnscheck::{Lookup, Verifier};
 use tabellarius_http::SecureWeb;
+use tabellarius_identity::Identities;
 use tabellarius_sandbox::{Program, Role, Sandbox};
 use tabellarius_spam::learning::Learner;
 use tabellarius_spam::reputation::{self, Reputation};
@@ -246,6 +247,7 @@ struct Running {
     drain_deadline: Arc<OnceLock<Duration>>,
     settings: Arc<Settings>,
     directory: Arc<Directory>,
+    identities: Arc<Identities>,
     auth: Arc<Auth>,
     reception: Arc<Reception>,
     sandbox: Arc<Sandbox>,
@@ -298,8 +300,7 @@ impl Server {
             let alerts = Alerts::load(&store, Arc::clone(&self.clock))
                 .await
                 .map_err(|error| format!("cannot read the alerts: {}", describe(&error)))?;
-            // No other crate has rows that use a domain.
-            let usage = Vec::new();
+            let usage: Vec<UsageHook> = vec![tabellarius_identity::uses_of_domain];
             let hosts = self.bootstrap.hosts.clone();
             let content_host = |all: &HostSet| self.content.host_among(all);
             let directory = Directory::load_with_content_host(hosts, content_host, usage, &store)
@@ -516,8 +517,13 @@ impl Server {
             Arc::clone(&self.clock),
             patience.clone(),
         );
+        let identities = Identities::load(store)
+            .await
+            .map_err(|error| format!("cannot load the Sending identities: {}", describe(&error)))?;
+        let identities = Arc::new(identities);
         let auth = Auth::new(
             Arc::clone(&directory) as Arc<dyn tabellarius_auth::Accounts>,
+            Arc::clone(&identities) as Arc<dyn tabellarius_auth::SendingIdentities>,
             BreachedPasswords::EMBEDDED,
             Arc::clone(&self.clock),
             self.auth_limits.source(),
@@ -565,6 +571,7 @@ impl Server {
             store: Arc::clone(store),
             settings: Arc::clone(&settings),
             directory: Arc::clone(&directory),
+            identities: Arc::clone(&identities),
             auth: Arc::clone(&auth),
             verifier: Verifier::of(Arc::clone(&dns)),
             clock: Arc::clone(&self.clock),
@@ -715,6 +722,7 @@ impl Server {
             drain_deadline,
             settings,
             directory,
+            identities,
             auth,
             reception,
             sandbox,
@@ -815,6 +823,7 @@ impl Server {
                 running.reception.finish().await;
                 running.settings.finish().await;
                 running.directory.finish().await;
+                running.identities.finish().await;
                 running.auth.finish().await;
                 if let Err(error) = running.auth.flush(&store).await {
                     tracing::error!(

@@ -324,9 +324,15 @@ impl Repeats {
 /// The credentials of a server without accounts.
 #[cfg(test)]
 pub(crate) fn auth_of_nobody() -> Arc<Auth> {
-    use tabellarius_auth::{Accounts, BreachedPasswords, Limits, OnStop, Principal};
+    use std::net::IpAddr;
+
+    use tabellarius_auth::{
+        Accounts, Admission, BreachedPasswords, Limits, OnIdentityStop, OnStop, Principal,
+        SendingIdentities,
+    };
     use tabellarius_types::SystemClock;
     use tabellarius_types::address::Address;
+    use tabellarius_types::id::SendingIdentityId;
 
     struct Nobody;
 
@@ -346,7 +352,20 @@ pub(crate) fn auth_of_nobody() -> Arc<Auth> {
         }
     }
 
+    impl SendingIdentities for Nobody {
+        fn named(&self, _: &str) -> Option<SendingIdentityId> {
+            None
+        }
+
+        fn admits(&self, _: SendingIdentityId, _: IpAddr) -> Option<Admission> {
+            None
+        }
+
+        fn on_stop(&self, _: OnIdentityStop) {}
+    }
+
     let auth = Auth::new(
+        Arc::new(Nobody),
         Arc::new(Nobody),
         BreachedPasswords::EMBEDDED,
         Arc::new(SystemClock),

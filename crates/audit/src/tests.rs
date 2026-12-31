@@ -926,6 +926,61 @@ async fn an_entry_never_holds_an_account_id() {
     store.close().await.expect("closed");
 }
 
+/// The name is no person's; how many senders and sources there are is told,
+/// and none of them.
+#[tokio::test]
+async fn an_entry_of_a_sending_identity_names_it_and_tells_when_it_opens_to_all() {
+    let (_site, store) = Site::new("sending-identity").await;
+    let one = std::num::NonZeroU64::MIN;
+    let id = tabellarius_types::id::SendingIdentityId::from_allocated(one);
+    let name = SendingIdentityName::parse_typed("shop").expect("a name");
+    let of = |sources| SendingIdentityDescribed {
+        kind: SendingIdentityType::Transactional,
+        senders: 2,
+        sources,
+        limits: SendingLimits::default(),
+    };
+    let change = |old, new| Action::SendingIdentityChange {
+        old: of(old),
+        new: of(new),
+    };
+    for action in [
+        Action::SendingIdentityCreate { new: of(0) },
+        change(0, 3),
+        change(3, 1),
+        change(1, 0),
+        change(0, 0),
+        Action::SendingIdentityDelete { old: of(0) },
+    ] {
+        let target = Target::SendingIdentity {
+            id,
+            name: name.clone(),
+        };
+        let mut batch = Batch::new(Actor::new(Principal::System), Origin::System, 1);
+        batch.push::<AuditFamily>(entry(action, target));
+        let committed = store.submit(DatabaseName::Global, batch).await;
+        committed.expect("committed");
+    }
+    let named = Some(format!("{id} shop"));
+    assert_eq!(column(&store, "target").await, vec![named; 6]);
+    let weakens = ["0", "0", "0", "1", "0", "0"].map(|told| Some(told.to_owned()));
+    assert_eq!(column(&store, "weakens_security").await, weakens);
+    let told = |sources| Some(of(sources).to_string());
+    assert_eq!(
+        column(&store, "new_value").await,
+        [told(0), told(3), told(1), told(0), told(0), None]
+    );
+    let any = of(0).to_string();
+    assert!(
+        any.starts_with("transactional, senders: 2, sources: any, "),
+        "{any}"
+    );
+    assert!(matches!(
+        verified(&store).await,
+        Verification::Intact { .. }
+    ));
+}
+
 #[tokio::test]
 async fn a_rotation_of_the_server_key_leaves_the_chain_whole_and_the_old_key_live() {
     let (_site, store) = Site::new("rotation").await;

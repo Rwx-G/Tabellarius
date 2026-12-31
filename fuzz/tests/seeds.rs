@@ -59,6 +59,7 @@ use tabellarius_fuzz::{
     has_signed_in, imap_commands, imap_stage, is_like, master_keys, read_imap, runtime,
     scratch_dir, seeds_dir, smtp_stage, wrapped, write_file,
 };
+use tabellarius_identity::IdentityFamily;
 use tabellarius_mime::PictureHeader;
 use tabellarius_pim::PimFamily;
 use tabellarius_query::LimitPassed;
@@ -590,6 +591,7 @@ fn payload_seeds() -> BTreeMap<String, Vec<u8>> {
     payload_seeds_of::<AuthFamily>(PayloadFamily::Auth, &mut wanted);
     payload_seeds_of::<PimFamily>(PayloadFamily::Pim, &mut wanted);
     payload_seeds_of::<SpamFamily>(PayloadFamily::Spam, &mut wanted);
+    payload_seeds_of::<IdentityFamily>(PayloadFamily::Identity, &mut wanted);
     wanted
 }
 
