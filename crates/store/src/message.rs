@@ -589,8 +589,11 @@ pub(crate) mod tests {
     #[test]
     fn metadata_stay_within_their_limit_and_say_what_they_lost() {
         let lengths = [0, 1, 30, 200, 900, 1_024, 1_026, 5_000, 100_000];
+        // Each field is filled: more than this would take gigabytes.
+        const FIELD_MAX_BYTES: usize = 1_100_000;
         for length in lengths {
-            for count in [0, 1, 3, 40, 1_000] {
+            let counts = [0, 1, 3, 40, 1_000].into_iter();
+            for count in counts.filter(|count| count * length <= FIELD_MAX_BYTES) {
                 let fields = filled(count, length);
                 let metadata = MessageMetadata::fit(fields.clone());
                 let encoded = encode_payload(&metadata).expect("encoded");
