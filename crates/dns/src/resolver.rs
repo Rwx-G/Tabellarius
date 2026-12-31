@@ -5,12 +5,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use hickory_resolver::Resolver;
 use hickory_resolver::config::{NameServerConfig, ResolveHosts, ResolverConfig, ResolverOpts};
-use hickory_resolver::net::NetError;
+use hickory_resolver::net::dnssec::DnssecDnsHandle;
+use hickory_resolver::net::xfer::FirstAnswer;
+use hickory_resolver::net::{DnsError, DnsHandle, NetError, RetryDnsHandle};
 use hickory_resolver::proto::dnssec::TrustAnchors;
+use hickory_resolver::proto::op::{DnsRequestOptions, Message, Query};
 use hickory_resolver::proto::rr::Name;
 use hickory_resolver::proto::serialize::txt::trust_anchor::{Entry, Parser};
+use hickory_resolver::{NameServerPool, PoolContext, Resolver, TlsConfig};
 use tabellarius_types::limits::{
     DNS_AUTHORITATIVE_TIMEOUT, DNS_CACHED_QUESTIONS_MAX, DNS_UDP_ANSWER_MAX_BYTES,
 };
@@ -240,6 +243,39 @@ pub(crate) fn build(
     match anchor.and_then(|anchor| anchor.keys.clone()) {
         Some(keys) => builder.with_trust_anchor(keys).build(),
         None => builder.build(),
+    }
+}
+
+/// The response to `question`, and whether the validator refuses it for its
+/// proof. The resolver of [`build`] has the same validator, but says only that
+/// such an answer is bogus, and drops signatures along a chain of aliases.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the same nameservers and keys as the resolver built above (AD-29)"
+)]
+pub(crate) async fn validated(
+    config: ResolverConfig,
+    mut options: ResolverOpts,
+    anchor: &TrustAnchor,
+    question: Query,
+) -> Result<(Message, bool), NetError> {
+    options.edns_payload_len = DNS_UDP_ANSWER_MAX_BYTES;
+    let mut request = DnsRequestOptions::default();
+    request.use_edns = true;
+    request.edns_payload_len = options.edns_payload_len;
+    request.edns_set_dnssec_ok = true;
+    request.recursion_desired = options.recursion_desired;
+    let attempts = options.attempts;
+    let context = Arc::new(PoolContext::new(options, TlsConfig::new()?));
+    let pool = NameServerPool::from_config(config.name_servers, context, ShortAnswers::default());
+    let validator = DnssecDnsHandle::with_trust_anchor(
+        RetryDnsHandle::new(pool, attempts),
+        anchor.keys.clone().unwrap_or_default(),
+    );
+    match validator.lookup(question, request).first_answer().await {
+        Ok(response) => Ok((response.into_message(), false)),
+        Err(NetError::Dns(DnsError::Nsec { response, .. })) => Ok((response.into_message(), true)),
+        Err(error) => Err(error),
     }
 }
 

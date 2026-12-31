@@ -10,7 +10,8 @@
 //! An answer reached through aliases is as authenticated as its weakest step
 //! (`inquiry`), and so is an absence. A proof of absence that rests on an
 //! NSEC3 record with opt-out leaves room for an unsigned name, so it is
-//! `Insecure`.
+//! `Insecure`. So is the answer of a wildcard with such a proof; without any
+//! proof that no closer name exists it is `Bogus`.
 //!
 //! # Before an answer is `Bogus`
 //!
@@ -77,6 +78,13 @@
 //! `Bogus` or `Unavailable` is an answer it did not have, and gives a
 //! `temperror`.
 //!
+//! # DANE
+//!
+//! [`Dns::dane`] says whether a host has TLSA records that count, and which
+//! (`dane`). They count from a `Secure` answer alone, so while validation is
+//! unavailable DANE applies to no host. A lookup that fails is neither: it is
+//! an error, or whoever blocks an answer would turn DANE off.
+//!
 //! # The nameservers of a zone
 //!
 //! [`Dns::published_text`] asks each authoritative nameserver of a zone by
@@ -103,6 +111,8 @@
 //!   a parent with such records as well.
 //! - The target of a DNAME record written with uppercase letters does not
 //!   pass the check of its signature: the names under it are `Bogus`.
+//! - So is a name whose alias comes from a wildcard one label above it, in a zone
+//!   with NSEC records, when its target is unsigned or absent.
 
 #![forbid(unsafe_code)]
 
@@ -111,6 +121,7 @@ mod answer;
 mod authoritative;
 mod blocklist;
 mod cache;
+mod dane;
 mod inquiry;
 mod mail_auth;
 mod reputation;
@@ -122,6 +133,7 @@ pub use addresses::LookupError;
 pub use answer::{Absence, Answer, Found};
 pub use authoritative::{PublishedText, ServerSays, ServerText};
 pub use blocklist::{Blocklist, BlocklistAnswer, TestResult, Unusable, self_test};
+pub use dane::{Dane, TlsaRecords, Undecided};
 pub use hickory_resolver::proto::rr::{RData, RecordType, rdata};
 pub use reputation::{Question, reversed};
 pub use resolver::{TrustAnchor, TrustAnchorError};
