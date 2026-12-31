@@ -183,11 +183,17 @@ pub(crate) enum AdminCommand {
         command: DomainCommand,
     },
     /// Read and change the accounts that receive mail.
+    ///
+    /// Every change goes to the audit log, which names the account by a
+    /// pseudonym.
     Account {
         #[command(subcommand)]
         command: AccountCommand,
     },
     /// Read and change the Aliases: addresses that lead to accounts.
+    ///
+    /// Every change goes to the audit log, which names the Alias and the
+    /// accounts by pseudonyms.
     Alias {
         #[command(subcommand)]
         command: AliasCommand,
@@ -441,8 +447,6 @@ pub(crate) struct OfAccount {
     pub(crate) reason: Reason,
 }
 
-/// Every change goes to the audit log, which names the account by a
-/// pseudonym.
 #[derive(Debug, Subcommand)]
 pub(crate) enum AccountCommand {
     /// Create an account and its Mailboxes. The answer has the Activation
@@ -505,6 +509,9 @@ pub(crate) enum AccountCommand {
     },
     /// Create, list and revoke the App passwords of an account: a secret for
     /// one device, which opens what it was made for and nothing else.
+    ///
+    /// Every change goes to the audit log, which names the App password by its
+    /// id and never has its label.
     AppPassword {
         #[command(subcommand)]
         command: AppPasswordCommand,
@@ -519,8 +526,6 @@ pub(crate) enum AccountCommand {
     },
 }
 
-/// Every change goes to the audit log, which names the App password by its id
-/// and never has its label.
 #[derive(Debug, Subcommand)]
 pub(crate) enum AppPasswordCommand {
     /// Create an App password. The answer has its secret, which is shown this
@@ -569,8 +574,6 @@ pub(crate) struct OfAlias {
     pub(crate) reason: Reason,
 }
 
-/// Every change goes to the audit log, which names the Alias and the accounts
-/// by pseudonyms.
 #[derive(Debug, Subcommand)]
 pub(crate) enum AliasCommand {
     /// Create an Alias.
@@ -620,12 +623,11 @@ pub(crate) enum AliasCommand {
     Delete(OfAlias),
 }
 
-/// Each goes to the audit log first: two show who wrote to whom, and the other changes
-/// what is spam to an account.
 #[derive(Debug, Subcommand)]
 pub(crate) enum SpamCommand {
     /// Show why a message of an account is in the Inbox or in Junk: its score,
-    /// the thresholds there were and what each layer of the filter found.
+    /// the thresholds there were and what each layer of the filter found. It
+    /// shows who wrote to whom, so it goes to the audit log first.
     #[command(group = ArgGroup::new("message").required(true).args(["message_id", "mailbox"]))]
     Explain {
         #[command(flatten)]
@@ -647,8 +649,10 @@ pub(crate) enum SpamCommand {
         uid: Option<u32>,
     },
     /// List the messages the filter refused, the latest first and one page at a
-    /// time. Past some refusals in an hour, for a network of clients or for
-    /// all of them, the others are counted and not detailed.
+    /// time: those that agree to every option. Past some refusals in an hour,
+    /// for a network of clients or for all of them, the others are counted and
+    /// not detailed. It shows who wrote to whom, so it goes to the audit log
+    /// first.
     Rejections(RejectionOptions),
     /// Show how often the filter was wrong, by account and week: the messages it put
     /// in the Inbox that a User moved to Junk, and those it put in Junk that a User
@@ -663,7 +667,7 @@ pub(crate) enum SpamCommand {
     },
     /// Have an account forget what the filter learned from its mail, and what its User
     /// said of senders. What came or was moved until now is not learned again. Its
-    /// address books stay.
+    /// address books stay. This goes to the audit log first.
     Forget {
         #[command(flatten)]
         account: OfAccount,
@@ -762,7 +766,6 @@ pub(crate) struct MetricOptions {
     pub(crate) reason: Option<String>,
 }
 
-/// Those that agree to every option are listed.
 #[derive(Debug, Args)]
 pub(crate) struct RejectionOptions {
     /// From this day or time on, in UTC, such as `2026-12-06` or
@@ -887,6 +890,31 @@ mod tests {
     fn parse(arguments: &[&str]) -> Result<Command, clap::Error> {
         CommandLine::try_parse_from(std::iter::once(&"tabellarius").chain(arguments))
             .map(|line| line.command)
+    }
+
+    /// The help of `command`, on one line.
+    fn help(command: &[&str]) -> String {
+        let shown = parse(&[command, &["--help"]].concat());
+        let shown = shown.expect_err("the help").to_string();
+        shown.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// `clap` shows the documentation of a variant in the place of that of the
+    /// type it holds, which is then nowhere.
+    #[test]
+    fn the_help_says_what_goes_to_the_audit_log() {
+        for (command, says) in [
+            (&["account"][..], "names the account by a pseudonym"),
+            (&["account", "app-password"], "never has its label"),
+            (&["alias"], "the Alias and the accounts by pseudonyms"),
+            (&["spam", "explain"], "goes to the audit log first"),
+            (&["spam", "rejections"], "goes to the audit log first"),
+            (&["spam", "rejections"], "agree to every option"),
+            (&["spam", "forget"], "goes to the audit log first"),
+        ] {
+            let help = help(&[&["admin"], command].concat());
+            assert!(help.contains(says), "{help}");
+        }
     }
 
     #[test]
