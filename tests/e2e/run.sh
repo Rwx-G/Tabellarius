@@ -13,8 +13,8 @@
 #   smoke   every service answers; the server under test printed its
 #           version and is still running. Another one, without a network,
 #           refuses a breached password, has the one of an account set and
-#           reset and App passwords created and revoked, and keeps no
-#           secret in its files nor in its
+#           reset, App passwords and the credentials of a Sending identity
+#           created and revoked, and keeps no secret in its files nor in its
 #           log. A third one gets a certificate, and the client of OpenSSL
 #           signs in on ports 993 and 143, with an App password too, whose
 #           revocation ends the session. curl sends messages to its port 25
