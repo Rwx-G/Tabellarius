@@ -2,7 +2,7 @@
 title: 'Story 5.1: Manage Sending identities and their credentials'
 type: 'feature'
 created: '2026-12-31'
-status: 'ready-for-dev'
+status: 'done'
 baseline_commit: 'c4bf4a1e'
 route: 'dispatch'
 review_loop_iteration: 0
@@ -74,15 +74,15 @@ context:
 ## Tasks & Acceptance
 
 **Execution:**
-- [ ] `crates/types` -- first, in a commit of its own that 5.2 waits for: the id of a Sending identity and the op family
-- [ ] `crates/types`, `crates/crypto` -- the other ids, limits, lifecycle events, sender and source types, label with its known answer
-- [ ] `crates/directory` -- a public check, for a `prepare`, that a domain is hosted
-- [ ] `crates/audit` -- actions and target
-- [ ] `crates/auth` -- `Holder`, trait, ops (create, revoke, rehash, revoke all of an identity), table, journal table, grants and success counts by holder
-- [ ] `crates/identity` -- ops, tables, snapshot, service, hook; depends only on the crates of its row that it uses
-- [ ] `crates/admin`, `crates/tabellarius` -- routes; `admin sending-identity create|list|show|change|suspend|resume|delete` and `credential create|list|revoke`; wiring
-- [ ] tests -- each row of the matrix; every protocol iterated; races of a revocation, suspension, deletion and domain removal with a sign-in or a creation; key rotation; replay, fixtures, fuzz seeds; e2e smoke
-- [ ] `docs/operations/interim-host.md`, `docs/security/threat-model.md`, `CHANGELOG.md`, spine AD-4 and AD-12
+- [x] `crates/types` -- first, in a commit of its own that 5.2 waits for: the id of a Sending identity and the op family
+- [x] `crates/types`, `crates/crypto` -- the other ids, limits, lifecycle events, sender and source types, label with its known answer
+- [x] `crates/directory` -- a public check, for a `prepare`, that a domain is hosted
+- [x] `crates/audit` -- actions and target
+- [x] `crates/auth` -- `Holder`, trait, ops (create, revoke, rehash, revoke all of an identity), table, journal table, grants and success counts by holder
+- [x] `crates/identity` -- ops, tables, snapshot, service, hook; depends only on the crates of its row that it uses
+- [x] `crates/admin`, `crates/tabellarius` -- routes; `admin sending-identity create|list|show|change|suspend|resume|delete` and `credential create|list|revoke`; wiring
+- [x] tests -- each row of the matrix; every protocol iterated; races of a revocation, suspension, deletion and domain removal with a sign-in or a creation; key rotation; replay, fixtures, fuzz seeds; e2e smoke
+- [x] `docs/operations/interim-host.md`, `docs/security/threat-model.md`, `CHANGELOG.md`, spine AD-4 and AD-12
 
 **Acceptance Criteria:**
 - Given an account and an identity with the same number as id, when one signs in, is limited or stopped, then the other is not touched
@@ -91,9 +91,29 @@ context:
 
 ## Implementation Notes
 
+- **What App passwords and credentials share** is in `crates/auth/src/secret.rs`: label, draw, keyed hash, look-up under each key generation, rehash. A kind differs by its label, table and holder.
+- **A login without `@`** is looked for among the identities, whatever the protocol, and only there: the address of an account always has one. `auth` refuses every protocol but submission, so IMAP is never handed such a holder; its front-end refuses it all the same, since the match has to be complete.
+- **A right secret that is refused** (other protocol, suspended, other source) goes on as a wrong password, hash included. It waits in memory with those of its interval, and `Auth::run` and `flush` write them as they do the failures, in `SENDING_SIGN_IN_ROWS_PER_HOUR` rows an hour for each identity and as many again at most; the last use is read among the rows that signed in.
+- **A commit whose outcome is not known** (`StoreError::nothing_persists` is false) is answered as such. A suspension or a deletion holds in memory all the same, and a change of the sources ends the sessions, until the next start tells what is stored; the database takes no write before that, so nothing can be asked again meanwhile. `Directory` does the same for accounts.
+- **Memory.** `SENDING_IDENTITIES_BYTES` is taken out of `PROCESS_BASELINE_BYTES`: the ceiling of NFR-2 has only some 50 KB left, so another line of the budget needs a share of its own to be found.
+- **Lists.** At most `SENDING_IDENTITIES_MAX` identities fit one answer of the admin API, which a constant assertion holds, so the list has no pages.
+- **Audit.** The removal of the last source is marked as weakening security; the creation of an identity without one is not, since nothing was closed before, and its entry says `sources: any`.
+- **Sign-ins through the real services** are tested in `crates/tabellarius/src/sending_tests.rs`: `identity` may not depend on `tls`, whose proof a sign-in needs. The store of the version before is one whose new tables were dropped.
+- **Fuzz seeds.** A thirteenth op family moves the choice of a family in every seed of `op_payload`, so all of them change.
+- **Limits.** No listener takes submission before 5.2 and 5.3: over the network nothing signs in with a credential yet, and the e2e run creates, lists, revokes and searches them without a sign-in.
+
 ## Spec Change Log
 
+- 2026-12-31, review: "published after the commit" (Changes) has one exception. A suspension or a deletion whose commit failed without telling whether it is stored is published too, and the grants end. The frozen lines are as they were approved.
+
 ## Review Triage Log
+
+2026-12-31, independent review; none of high severity, all fixed:
+- **A right secret that is refused waited for the journal**, whose commit a wrong one never makes: the time told that the secret is good. The refusals wait in memory (`SENDING_REFUSALS_PER_INTERVAL`), and all of them are counted, where the limiter let some go unrecorded before. Test: `a_right_secret_that_is_refused_commits_nothing_itself`.
+- **The help did not say what the name of an identity is and that it stays in the audit log**: `clap` drops the documentation of the type a variant holds and of a flattened field. Moved to the variants, with a test on `--help`. The same was lost for accounts, App passwords, Aliases and three commands of `spam`, repaired apart.
+- **A commit that may be stored was answered "not changed"** and stopped nothing. See the notes. Test: `what_a_commit_may_have_stopped_is_stopped_until_the_next_start`, and for accounts, apart, `an_account_that_may_be_stopped_is_until_the_next_start`.
+- **"never used" was said of a credential whose last use was pruned**: it is "no use on record", and the guide says how far back the record goes.
+- **The rows past those of an hour rested on a count nobody checked**: asserted in `auth`, where the protocols and the outcomes are seen.
 
 ## Design Notes
 
