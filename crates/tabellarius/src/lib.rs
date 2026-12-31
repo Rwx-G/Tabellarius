@@ -42,6 +42,7 @@ mod listeners;
 mod logging;
 mod maintenance;
 mod metrics;
+mod outbound;
 mod preflight;
 mod prompt;
 mod pseudonyms;
@@ -81,7 +82,7 @@ use std::process::ExitCode;
 use clap::Parser;
 use tabellarius_admin::{
     AccountChange, AuditVerification, ClockStatus, IssuedLink, MessageName, MessagePlace,
-    MetricQuery, MistakeQuery, RejectionSearch, ShadowSample,
+    MetricQuery, MistakeQuery, OutboundCheck, OutboundEnabling, RejectionSearch, ShadowSample,
 };
 use tabellarius_types::week::Week;
 
@@ -90,7 +91,8 @@ use crate::command_line::{
     AccountCommand, AdminCommand, AdminOptions, AlertsCommand, AliasCommand, AppPasswordCommand,
     AuditCommand, CertificatesCommand, ClockCommand, Command, CommandLine, ConfigCommand,
     DnsCommand, DomainCommand, HolderCommand, HolderOptions, HostNameCommand, KeysCommand, OfText,
-    ReputationCommand, ReputationKeyCommand, ShadowCommand, SpamCommand, SpamTextCommand,
+    OutboundCommand, ReputationCommand, ReputationKeyCommand, ShadowCommand, SpamCommand,
+    SpamTextCommand,
 };
 use crate::prompt::{Interruptions, PromptError};
 use crate::registry::{InvalidRegistry, Registries};
@@ -251,6 +253,7 @@ fn administer(options: &AdminOptions) -> Result<(), Failed> {
         AdminCommand::Spam { command } => administer_spam(&server, command),
         AdminCommand::Shadow { command } => administer_shadow(&server, command),
         AdminCommand::Clock { command } => administer_clock(&server, command),
+        AdminCommand::Outbound { command } => administer_outbound(&server, command),
         AdminCommand::Certificates {
             command: CertificatesCommand::List,
         } => print(admin_client::CertificateReport(&server.certificates()?)),
@@ -264,6 +267,37 @@ fn administer(options: &AdminOptions) -> Result<(), Failed> {
             }
             ReputationCommand::Key { command } => administer_reputation_keys(server, command),
         },
+    }
+}
+
+fn administer_outbound(server: &AdminClient, command: &OutboundCommand) -> Result<(), Failed> {
+    match command {
+        OutboundCommand::Status => print(outbound::Status(&server.outbound()?)),
+        OutboundCommand::Enable(options) => {
+            let sources = server.outbound()?.sources;
+            let resolv_conf = Path::new(RESOLV_CONF);
+            let report = preflight::examine(&options.checks, sources.into(), resolv_conf)?;
+            let checks = report
+                .findings()
+                .into_iter()
+                .map(|(name, finding)| OutboundCheck {
+                    name: name.to_string(),
+                    result: finding.into(),
+                });
+            let enabled = server.enable_outbound(&OutboundEnabling {
+                checks: checks.collect(),
+                mail_host: report.mail_host.to_string(),
+                sources,
+                overrides: options.overrides.clone(),
+                reason: options.reason.text.clone(),
+            })?;
+            print(outbound::Enabled(&enabled))
+        }
+        OutboundCommand::Disable { reason } => {
+            let disabled = server.disable_outbound(reason.text.as_deref())?;
+            let before = if disabled.was_on { "" } else { ", as before" };
+            print(format_args!("no mail may leave the server{before}\n"))
+        }
     }
 }
 

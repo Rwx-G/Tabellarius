@@ -3,16 +3,18 @@
 //! the change that adds it, with a struct of the handles of its section;
 //! the settings of the server process itself are declared below.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use tabellarius_auth::{Limits, Rate};
 use tabellarius_config::{
-    Handle, Range, Secret, SecretHandle, SecretSetting, Setting, SettingsBuilder, SettingsRegistry,
-    SettingsRegistryError, TextBounds,
+    Handle, Range, Secret, SecretHandle, SecretSetting, Setting, Settings, SettingsBuilder,
+    SettingsRegistry, SettingsRegistryError, TextBounds,
 };
 use tabellarius_directory::Directory;
+use tabellarius_dnscheck::outbound::Sending;
+use tabellarius_dnscheck::preflight::{Family, Sources};
 use tabellarius_http::{MtaStsPolicies, MtaStsPolicy};
 use tabellarius_spam::reputation::{Key, Wanted};
 use tabellarius_spam::{FilePolicy, FileRule, Score, Thresholds, TrustedForwarders};
@@ -362,6 +364,136 @@ impl SmtpInboundSettings {
     pub(crate) fn trusted_relays(&self) -> TrustedRelays {
         // The registry takes no other text. Nobody is trusted for one.
         TrustedRelays::parse(&self.trusted_relays.get()).unwrap_or_default()
+    }
+}
+
+const OUTBOUND_SENDING: Setting<String> = Setting {
+    key: "outbound.sending",
+    reason: "whether mail may leave the server, and which checks of the host did not pass when it was let out: `tabellarius admin outbound enable` makes them and turns it on",
+    default: "off",
+    bounds: TextBounds::rule(
+        |text| text.parse::<Sending>().is_ok(),
+        || {
+            "`off`; `tabellarius admin outbound enable` alone writes anything else, after its checks"
+                .to_owned()
+        },
+    ),
+    needs_restart: false,
+    weakens_security: true,
+    public: false,
+    personal: false,
+};
+
+const OUTBOUND_SOURCE_IPV4: Setting<String> = Setting {
+    key: Sources::setting(Family::Ipv4),
+    reason: "the address mail leaves from over IPv4, for a host that has several: receivers judge the server by it; empty, the host chooses",
+    default: "",
+    bounds: TextBounds::rule(
+        |text| text.is_empty() || text.parse().is_ok_and(Sources::allows_ipv4),
+        || "one IPv4 address of this host that leads outside, or nothing".to_owned(),
+    ),
+    needs_restart: false,
+    weakens_security: false,
+    public: false,
+    personal: false,
+};
+
+const OUTBOUND_SOURCE_IPV6: Setting<String> = Setting {
+    key: Sources::setting(Family::Ipv6),
+    reason: "the address mail leaves from over IPv6, for a host that has several or changes them: its reverse DNS has to lead back to it, or IPv6 is not used; empty, the host chooses",
+    default: "",
+    bounds: TextBounds::rule(
+        |text| text.is_empty() || text.parse().is_ok_and(Sources::allows_ipv6),
+        || "one public IPv6 address of this host, or nothing".to_owned(),
+    ),
+    needs_restart: false,
+    weakens_security: false,
+    public: false,
+    personal: false,
+};
+
+/// The `outbound` section: whether mail may leave, and from where.
+#[derive(Clone)]
+pub(crate) struct OutboundSettings {
+    sending: Handle<String>,
+    source_ipv4: Handle<String>,
+    source_ipv6: Handle<String>,
+}
+
+impl OutboundSettings {
+    /// The key of the setting that lets mail leave.
+    pub(crate) const KEY: &'static str = OUTBOUND_SENDING.key;
+
+    fn register(settings: &mut SettingsBuilder) -> Self {
+        Self {
+            sending: settings.register(OUTBOUND_SENDING),
+            source_ipv4: settings.register(OUTBOUND_SOURCE_IPV4),
+            source_ipv6: settings.register(OUTBOUND_SOURCE_IPV6),
+        }
+    }
+
+    /// Whether mail may leave now. It may not while an address it has to leave
+    /// from is not known.
+    pub(crate) fn sending(&self, settings: &Settings) -> Sending {
+        match Self::source_trouble(settings) {
+            Some(_) => Sending::Off,
+            None => self.stored(),
+        }
+    }
+
+    /// What the stored value of an address, refused at the start, keeps from
+    /// being known.
+    pub(crate) fn source_trouble(settings: &Settings) -> Option<String> {
+        Family::ALL.into_iter().find_map(|family| {
+            let key = Sources::setting(family);
+            let refusal = settings.refused(key)?;
+            Some(format!(
+                "the value stored for {key} was refused at the start: {refusal}. Run `tabellarius admin outbound disable`, set it again, then `tabellarius admin outbound enable`"
+            ))
+        })
+    }
+
+    /// What the setting says, whatever the addresses.
+    fn stored(&self) -> Sending {
+        // The registry takes no other text. Nothing leaves for one.
+        self.sending.get().parse().unwrap_or_default()
+    }
+
+    /// The addresses mail leaves from now, where they are set.
+    pub(crate) fn sources(&self) -> Sources {
+        Sources {
+            ipv4: self.source_ipv4.get().parse().ok(),
+            ipv6: self.source_ipv6(),
+        }
+    }
+
+    pub(crate) fn source_ipv6(&self) -> Option<Ipv6Addr> {
+        self.source_ipv6.get().parse().ok()
+    }
+
+    /// Why the setting `key` cannot be `value` now: nobody turns sending on
+    /// without the checks, and they were made for the addresses in use.
+    pub(crate) fn refusal(&self, settings: &Settings, key: &str, value: &str) -> Option<String> {
+        if key == OUTBOUND_SENDING.key {
+            let is_off = value.parse() == Ok(Sending::Off);
+            return (!is_off).then(|| {
+                "`tabellarius admin outbound enable` alone lets mail leave, once it made its checks"
+                    .to_owned()
+            });
+        }
+        let is_another = if key == OUTBOUND_SOURCE_IPV4.key {
+            value.parse::<Ipv4Addr>().ok() != self.sources().ipv4
+        } else if key == OUTBOUND_SOURCE_IPV6.key {
+            value.parse::<Ipv6Addr>().ok() != self.sources().ipv6
+        } else {
+            false
+        };
+        // Any value takes the place of one that was refused.
+        let is_another = is_another || settings.refused(key).is_some();
+        (is_another && self.stored().is_on()).then(|| {
+            "the checks that let mail leave were about the present address: run `tabellarius admin outbound disable`, change it, then `tabellarius admin outbound enable`"
+                .to_owned()
+        })
     }
 }
 
@@ -851,6 +983,7 @@ pub(crate) struct Sections {
     pub(crate) acme: AcmeSettings,
     pub(crate) mta_sts: MtaStsSettings,
     pub(crate) smtp_inbound: SmtpInboundSettings,
+    pub(crate) outbound: OutboundSettings,
     pub(crate) spam: SpamSettings,
     pub(crate) auth_limits: AuthLimitsSettings,
     pub(crate) reputation: ReputationSettings,
@@ -868,6 +1001,7 @@ impl Sections {
         let acme = AcmeSettings::register(&mut settings);
         let mta_sts = MtaStsSettings::register(&mut settings);
         let smtp_inbound = SmtpInboundSettings::register(&mut settings);
+        let outbound = OutboundSettings::register(&mut settings);
         let spam = SpamSettings::register(&mut settings);
         let auth_limits = AuthLimitsSettings::register(&mut settings);
         let reputation = ReputationSettings::register(&mut settings);
@@ -880,6 +1014,7 @@ impl Sections {
             acme,
             mta_sts,
             smtp_inbound,
+            outbound,
             spam,
             auth_limits,
             reputation,
@@ -926,6 +1061,53 @@ mod tests {
                 let expected = service.standing(InstallType::Personal, Switch::Auto, false);
                 assert_eq!(standing, expected, "{}", service.name());
             }
+        }
+    }
+
+    #[test]
+    fn nothing_may_leave_by_default_and_the_host_chooses_its_addresses() {
+        let outbound = assemble().expect("valid").outbound;
+        assert_eq!(outbound.stored(), Sending::Off);
+        assert_eq!(outbound.sources(), Sources::default());
+    }
+
+    #[test]
+    fn mail_leaves_from_addresses_of_the_right_family_that_lead_outside() {
+        let allows = |setting: Setting<String>, text: &str| {
+            let rule = setting.bounds.rule.expect("one");
+            (rule.allows)(text)
+        };
+        for allowed in ["", "192.0.2.25", "10.0.0.10", "100.64.0.1"] {
+            assert!(allows(OUTBOUND_SOURCE_IPV4, allowed), "{allowed}");
+        }
+        for refused in [
+            "2001:db8::25",
+            "::ffff:192.0.2.25",
+            "127.0.0.1",
+            "0.0.0.0",
+            "224.0.0.1",
+            "169.254.1.1",
+            "255.255.255.255",
+            "192.0.2.25 ",
+            "192.0.2.0/24",
+            "mail.example.org",
+        ] {
+            assert!(!allows(OUTBOUND_SOURCE_IPV4, refused), "{refused}");
+        }
+        for allowed in ["", "2001:db8::25"] {
+            assert!(allows(OUTBOUND_SOURCE_IPV6, allowed), "{allowed}");
+        }
+        for refused in [
+            "192.0.2.25",
+            "::1",
+            "::",
+            "ff02::1",
+            "fe80::1",
+            "fe80::1%eth0",
+            "fd00::1",
+            "::ffff:192.0.2.25",
+        ] {
+            assert!(!allows(OUTBOUND_SOURCE_IPV6, refused), "{refused}");
         }
     }
 

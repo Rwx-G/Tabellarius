@@ -7,6 +7,7 @@ use std::str::FromStr;
 use clap::builder::{NonEmptyStringValueParser, PossibleValuesParser};
 use clap::{ArgGroup, Args, Parser, Subcommand};
 use tabellarius_directory::MtaStsMode;
+use tabellarius_dnscheck::outbound::CheckName;
 use tabellarius_dnscheck::preflight::NamedBlocklist;
 use tabellarius_sandbox::Role;
 use tabellarius_spam::{RefusalReason, TextHash};
@@ -208,6 +209,12 @@ pub(crate) enum AdminCommand {
         #[command(subcommand)]
         command: ClockCommand,
     },
+    /// Whether mail may leave the server. It may not until the checks of
+    /// `tabellarius preflight` let it.
+    Outbound {
+        #[command(subcommand)]
+        command: OutboundCommand,
+    },
     /// The certificates of the server.
     Certificates {
         #[command(subcommand)]
@@ -219,6 +226,37 @@ pub(crate) enum AdminCommand {
         #[command(subcommand)]
         command: ReputationCommand,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum OutboundCommand {
+    /// Show whether mail may leave, which checks were overridden, the addresses
+    /// it leaves from, and whether IPv6 is used.
+    Status,
+    /// Let mail leave, once the checks of `tabellarius preflight` pass. They are
+    /// made now, by this command, and shown. The change goes to the audit log.
+    Enable(EnableOptions),
+    /// Let no mail leave any more. The change goes to the audit log.
+    Disable {
+        #[command(flatten)]
+        reason: Reason,
+    },
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct EnableOptions {
+    #[command(flatten)]
+    pub(crate) checks: PreflightOptions,
+    /// Let mail leave although this check failed or could not be made. The
+    /// setting and the audit log keep its name. Give it once per check.
+    #[arg(
+        long = "override",
+        value_name = "CHECK",
+        value_parser = PossibleValuesParser::new(CheckName::ALL.map(CheckName::as_str))
+    )]
+    pub(crate) overrides: Vec<String>,
+    #[command(flatten)]
+    pub(crate) reason: Reason,
 }
 
 #[derive(Debug, Subcommand)]
@@ -919,6 +957,35 @@ mod tests {
     }
 
     #[test]
+    fn mail_is_let_out_with_the_options_of_the_checks_and_what_is_overridden() {
+        let line = [
+            "admin",
+            "outbound",
+            "enable",
+            "--address",
+            "192.0.2.25",
+            "--reason",
+            "a test",
+        ];
+        let named = CheckName::ALL.map(|check| ["--override", check.as_str()]);
+        let line = [&line[..], &named.concat()].concat();
+        let Ok(Command::Admin(AdminOptions {
+            command:
+                AdminCommand::Outbound {
+                    command: OutboundCommand::Enable(options),
+                },
+            ..
+        })) = parse(&line)
+        else {
+            panic!("not the command");
+        };
+        assert_eq!(options.checks.config, PathBuf::from(DEFAULT_PATH));
+        assert_eq!(options.checks.addresses.len(), 1);
+        assert_eq!(options.overrides, CheckName::ALL.map(CheckName::as_str));
+        assert_eq!(options.reason.text.as_deref(), Some("a test"));
+    }
+
+    #[test]
     fn a_master_key_is_created_from_the_default_file_unless_told_otherwise() {
         for (arguments, expected) in [
             (&["keys", "init"][..], DEFAULT_PATH),
@@ -1370,6 +1437,8 @@ mod tests {
             &["admin", "config", "set", "a.key", "x", "--reason", ""],
             &["admin", "audit"],
             &["admin", "alerts"],
+            &["admin", "outbound"],
+            &["admin", "outbound", "enable", "--override", "port-25"],
             &["admin", "dns"],
             &["admin", "domain"],
             &["admin", "domain", "add"],
