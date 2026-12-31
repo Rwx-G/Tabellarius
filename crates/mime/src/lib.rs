@@ -14,6 +14,8 @@
 //! one line, not to put in a page without escaping it. The crate does not
 //! check that the sender is who the message says.
 //!
+//! [`delivery_report`] reads what a server that gave a message back says of it.
+//!
 //! [`PictureHeader`] reads what a picture says of itself, without decoding it.
 //!
 //! [`examine`] says what a file is by its bytes and what an archive names, for
@@ -34,6 +36,7 @@ mod authentication;
 mod bodies;
 mod charset;
 mod css;
+mod delivery_report;
 mod described;
 mod file;
 mod file_name;
@@ -67,6 +70,10 @@ pub use authentication::{AuthenticationResults, MethodResult, Unclaimed, authent
 pub use bodies::{Bodies, BodyError, PageStart};
 pub use charset::decoded_text;
 pub use css::colors::Color;
+pub use delivery_report::{
+    DeliveryReport, Diagnostic, EnhancedCode, ReportSource, ReportText, ReportedAction,
+    ReportedRecipient, delivery_report,
+};
 pub use described::{
     address_entries, fields, unfolded, written_address_entries, written_identifier,
     written_parameters,

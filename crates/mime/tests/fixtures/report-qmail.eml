@@ -1,0 +1,30 @@
+Return-Path: <>
+Date: 31 Dec 2026 10:00:00 -0000
+From: MAILER-DAEMON@mx.example.org
+To: shop@example.org
+Subject: failure notice
+
+Hi. This is the qmail-send program at mx.example.org.
+I'm afraid I wasn't able to deliver your message to the following addresses.
+This is a permanent error; I've given up. Sorry it didn't work out.
+
+<user@example.org>:
+Sorry, no mailbox here by that name. (#5.1.1)
+
+<other@example.org>:
+192.0.2.10 does not like recipient.
+Remote host said: 550 5.7.1 Refused
+Giving up on 192.0.2.10.
+
+--- Below this line is a copy of the message.
+
+Return-Path: <b+aeaacaaaaaaaaaaafjn676wni2llyuhtzksvovqu5vzq@example.org>
+From: Shop <shop@example.org>
+To: user@example.org
+Subject: The copy that comes back
+Message-ID: <copy@example.org>
+
+The text of the copy.
+
+<copied@example.org>:
+Not a failure: this is in the copy.
