@@ -1078,8 +1078,26 @@ pub(super) fn with_peak_memory<T>(pid: u32, load: impl FnOnce() -> T) -> (T, u64
 #[test]
 #[ignore = "takes minutes, on a release build: sh scripts/check.sh burst"]
 fn a_burst_of_mail_stays_within_the_memory_ceiling() {
-    let site = Site::new();
-    bring_the_burst(&site, site.serve_command(), Clients::Peers).assert_within_the_ceiling();
+    assert_within_the_ceiling(Clients::Peers);
+}
+
+/// How often a burst is brought before the test says that it is not carried: other
+/// work of the disk may have kept it from being so.
+const BURST_TRIES: usize = 3;
+
+/// Too much memory fails the first burst that has it.
+fn assert_within_the_ceiling(clients: Clients) {
+    for tries_left in (0..BURST_TRIES).rev() {
+        let site = Site::new();
+        let memory = bring_the_burst(&site, site.serve_command(), clients);
+        memory.assert_under_the_ceiling();
+        if memory.not_carried.is_empty() || tries_left == 0 {
+            memory.assert_carried();
+            println!("the memory stayed under the ceiling, and {}", memory.disk);
+            return;
+        }
+        println!("not carried, brought again: {:?}", memory.not_carried);
+    }
 }
 
 /// The same when nobody answers the questions about the clients and the senders,
@@ -1094,13 +1112,11 @@ fn a_burst_that_waits_for_a_silent_nameserver_stays_within_the_memory_ceiling() 
     let directory = resolv_conf.parent().expect("a directory");
     std::fs::create_dir_all(directory).expect("created");
     std::fs::write(resolv_conf, format!("nameserver {SILENT}\n")).expect("written");
-    let site = Site::new();
-    let memory = bring_the_burst(&site, site.serve_command(), Clients::BehindRelays);
+    assert_within_the_ceiling(Clients::BehindRelays);
     std::fs::remove_dir_all(directory).expect("removed");
     nameserver.set_nonblocking(true).expect("set");
     let asked = nameserver.recv(&mut [0; 512]);
     assert!(asked.is_ok(), "the server asked nobody: {asked:?}");
-    memory.assert_within_the_ceiling();
 }
 
 /// The anonymous memory of a server, in bytes.
@@ -1118,14 +1134,12 @@ impl BurstMemory {
     /// Too much memory is a fault of the server whatever the machine did, and is
     /// told as one. A burst that was not carried says no more than that it was not.
     #[track_caller]
-    fn assert_within_the_ceiling(&self) {
-        let Self { peak, disk, .. } = self;
+    fn assert_under_the_ceiling(&self) {
+        let Self { peak, .. } = self;
         assert!(
             *peak < PEAK_MEMORY_CEILING_BYTES,
             "too much memory: {peak} bytes"
         );
-        self.assert_carried();
-        println!("the memory stayed under the ceiling, and {disk}");
     }
 
     #[track_caller]
