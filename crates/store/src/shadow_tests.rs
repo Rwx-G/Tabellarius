@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use tabellarius_crypto::{BlobHeader, BlobId, KeyKind};
 use tabellarius_types::actor::Origin;
+use tabellarius_types::alert::NoAlerts;
 use tabellarius_types::family::FamilyId;
 
 use crate::account_tests::{AT_UNIX_MS, Fixture, account, actor, batch};
@@ -501,6 +502,36 @@ fn nothing_that_is_replayed_is_registered_for_the_sample() {
             Some(RegistryError::Consumer { .. })
         ));
     }
+}
+/// The upkeep of the other databases may take long, and holds no sample meanwhile.
+#[test]
+fn an_upkeep_under_way_does_not_keep_a_sample_that_ends() {
+    let fixture = Fixture::new("shadow-upkeep");
+    let store = fixture.open();
+    fixture.begin(&store);
+    let point = PausePoint::BlobsListed;
+    store.arm_pause(point).expect("armed");
+    std::thread::scope(|scope| {
+        let upkeep = scope.spawn(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread().build();
+            let maintained = store.maintain(&NoAlerts);
+            runtime.expect("runtime").block_on(maintained)
+        });
+        assert!(store.wait_paused(point, PAUSE).expect("open"));
+        // On its own thread: a panic there still lets the upkeep go on.
+        let again = scope.spawn(|| {
+            fixture.end(&store).expect("ended");
+            fixture.begin(&store)
+        });
+        let begun = again.join();
+        store.release_pause(point).expect("released");
+        assert_eq!(begun.expect("begun again"), ShadowBegun::Now);
+        let report = upkeep.join().expect("joined").expect("maintained");
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+    });
+    fixture.keep_message(&store);
+    assert_eq!(fixture.rows(&store), 1);
+    fixture.close(store);
 }
 
 /// The end holds until its files are gone, or says which error left them.

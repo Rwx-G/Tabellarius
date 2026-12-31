@@ -390,10 +390,17 @@ impl Store {
     pub async fn commit_due_journals(&self) -> Result<(), StoreError> {
         let state: Arc<OpenState> = Arc::clone(self.state()?);
         let now = state.clock.monotonic();
-        let databases = state.databases();
+        // The end of Shadow mode waits for them, or they leave the sample alone.
+        let in_use = Arc::clone(&state.shadow.uses).try_read_owned().ok();
+        let databases = match in_use {
+            Some(_) => state.databases(),
+            None => state.mail_databases(),
+        };
         drop(state);
         self.pool
             .run(move |on_pool| {
+                let _in_use = in_use;
+                let databases = databases;
                 let failed: Vec<(DatabaseName, StoreError)> = databases
                     .iter()
                     .filter_map(|database| {
