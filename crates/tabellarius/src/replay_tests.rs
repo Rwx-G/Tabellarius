@@ -35,7 +35,7 @@ use tabellarius_delivery::{
     AppendTarget, AppendedBytes, Delivery, Destination, FanOut, IncomingMessage, Receipt,
     ReceivedMail, Reception, Recipient, ReturnPath,
 };
-use tabellarius_directory::{AccountChange, AliasChange, Directory, MtaStsMode, Snapshot};
+use tabellarius_directory::{AccountChange, AliasChange, Directory, Snapshot};
 use tabellarius_pim::{AddressKey, PimFamily, PimOp, Recipient as Correspondent};
 use tabellarius_queue::{
     DropReason, Envelope, Findings, InboundId, InboundMessage, Notify, OriginalRecipient, Outcome,
@@ -65,6 +65,7 @@ use tabellarius_types::id::{AccountId, AliasId, AllocatedId, AppPasswordId, Mail
 use tabellarius_types::limits::{
     CHANGE_LOG_RETENTION, INBOUND_RECORD_RETENTION, SPAM_TEXT_HASH_BYTES,
 };
+use tabellarius_types::mta_sts::MtaStsMode;
 use tabellarius_types::peer::OriginalClient;
 use tabellarius_types::{Clock, ManualClock};
 

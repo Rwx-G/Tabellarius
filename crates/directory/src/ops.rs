@@ -18,11 +18,11 @@ use tabellarius_types::limits::{
     ACCOUNT_QUOTA_MAX_BYTES, ALIAS_TARGETS_MAX, CLIENT_HOST_NAMES_MAX, DOMAIN_USES_LISTED_MAX,
     SEND_AS_GRANTS_MAX,
 };
+use tabellarius_types::mta_sts::MtaStsMode;
 use tabellarius_types::shadow::{COPY_SUFFIX, unmarked};
 
 use crate::accounts::{self, AccountState};
 use crate::aliases;
-use crate::mta_sts::MtaStsMode;
 
 const DOMAINS: &str = "domains";
 const HOST_NAMES: &str = "domain_host_names";

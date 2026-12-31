@@ -73,8 +73,8 @@
 //! # MTA-STS
 //!
 //! A Hosted domain has the mode of the policy it is served with (RFC 8461),
-//! [`MtaStsMode::Testing`] until somebody chooses another, and loses it with
-//! the domain.
+//! [`MtaStsMode::Testing`](tabellarius_types::mta_sts::MtaStsMode::Testing)
+//! until somebody chooses another, and loses it with the domain.
 //!
 //! # Names of the server itself
 //!
@@ -90,7 +90,6 @@ mod account_store;
 mod accounts;
 mod aliases;
 mod load;
-mod mta_sts;
 mod ops;
 mod service;
 mod snapshot;
@@ -102,7 +101,6 @@ pub use account_store::{CreateAccountStore, NewAccountStore};
 pub use accounts::{AccountChange, AccountState};
 pub use aliases::AliasChange;
 pub use load::{LoadError, RowProblem};
-pub use mta_sts::MtaStsMode;
 pub use ops::{DirectoryError, DirectoryFamily, DirectoryOp, Refusal, UsageHook, Uses};
 pub use service::{ChangeError, Changed, ChangedAccount, Directory, JoinError, NewAccount};
 pub use snapshot::{

@@ -25,9 +25,10 @@ use tabellarius_types::host::{DomainName, HostRole, HostSet};
 use tabellarius_types::id::DomainId;
 use tabellarius_types::lifecycle::{Lifecycle, LifecycleClass};
 use tabellarius_types::limits::{CLIENT_HOST_NAMES_MAX, DOMAIN_USES_LISTED_MAX};
+use tabellarius_types::mta_sts::MtaStsMode;
 
 use crate::{
-    ChangeError, Changed, CreateAccountStore, Directory, DirectoryFamily, LoadError, MtaStsMode,
+    ChangeError, Changed, CreateAccountStore, Directory, DirectoryFamily, LoadError,
     RESERVED_LOCAL_PARTS, Refusal, Resolution, RowProblem, Snapshot, UsageHook, Uses,
 };
 
@@ -1366,14 +1367,4 @@ async fn the_mode_of_a_policy_is_set_audited_kept_and_goes_with_its_domain() {
     let mode = directory.snapshot().mta_sts_mode(&org);
     assert_eq!(mode, Some(MtaStsMode::Testing));
     stop(store, directory).await;
-}
-
-#[test]
-fn every_mode_is_found_by_its_name() {
-    for mode in MtaStsMode::ALL {
-        assert_eq!(MtaStsMode::from_name(mode.name()), Some(mode));
-    }
-    for other in ["", "Testing", "report"] {
-        assert_eq!(MtaStsMode::from_name(other), None);
-    }
 }

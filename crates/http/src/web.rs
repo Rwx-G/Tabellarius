@@ -13,9 +13,10 @@ use axum::routing::get;
 use tabellarius_acme::HttpChallenges;
 use tabellarius_content::{Content, protected};
 use tabellarius_types::host::{DomainName, Host, HostRole, HostSet};
+use tabellarius_types::mta_sts::{POLICY_PATH, POLICY_TYPE};
 use tokio::sync::watch;
 
-use crate::mta_sts::{MtaStsPolicies, POLICY_PATH, POLICY_TYPE};
+use crate::mta_sts::MtaStsPolicies;
 use crate::problem;
 
 /// Port 80: the answers to the HTTP-01 challenges in progress, which

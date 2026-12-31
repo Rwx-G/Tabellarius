@@ -11,6 +11,7 @@ use std::fmt;
 use idna::uts46::{AsciiDenyList, DnsLength, Hyphens, Uts46};
 
 use crate::limits::DOMAIN_NAME_MAX_BYTES;
+use crate::mta_sts;
 
 /// Without its final dot.
 const NAME_MAX_LEN: usize = DOMAIN_NAME_MAX_BYTES;
@@ -25,7 +26,6 @@ const TYPED_MAX_CHARS: usize = 4 * (NAME_MAX_LEN + 1);
 const A_LABEL_PREFIX: &str = "xn--";
 
 const CONTENT_LABEL: &str = "content";
-const MTA_STS_LABEL: &str = "mta-sts";
 const AUTOCONFIG_LABEL: &str = "autoconfig";
 
 /// A host or domain name: lowercase, in the form the DNS holds, of two
@@ -171,7 +171,7 @@ impl DomainName {
     }
 
     /// The name `label` has below this one.
-    fn child(&self, label: &str) -> Result<Self, InvalidDomainName> {
+    pub(crate) fn child(&self, label: &str) -> Result<Self, InvalidDomainName> {
         Self::parse(&format!("{label}.{self}"))
     }
 }
@@ -314,7 +314,7 @@ impl HostSet {
     /// with what it serves; refused when one is too long.
     pub fn derived(domain: &DomainName) -> Result<[(DomainName, HostRole); 2], InvalidDomainName> {
         Ok([
-            (domain.child(MTA_STS_LABEL)?, HostRole::MtaSts),
+            (mta_sts::policy_host(domain)?, HostRole::MtaSts),
             (domain.child(AUTOCONFIG_LABEL)?, HostRole::Autoconfig),
         ])
     }

@@ -9,9 +9,9 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, Version, header};
 use tabellarius_acme::HttpChallenges;
-use tabellarius_directory::MtaStsMode;
 use tabellarius_http::{MtaStsPolicy, SecureWeb, plain_web};
 use tabellarius_types::host::{DomainName, HostSet};
+use tabellarius_types::mta_sts::MtaStsMode;
 use tokio::sync::watch;
 use tower::ServiceExt;
 

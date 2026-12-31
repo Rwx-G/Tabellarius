@@ -7,13 +7,14 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
-use tabellarius_directory::{ChangeError, Changed, MtaStsMode, Refusal};
+use tabellarius_directory::{ChangeError, Changed, Refusal};
 use tabellarius_dnscheck::{Check, Dnssec, Outcome, RECORDS_NOT_VERIFIED, Report, Subject};
 use tabellarius_http::problem;
 use tabellarius_types::host::DomainName;
 use tabellarius_types::limits::{
     ADMIN_REPLY_MAX_BYTES, CLIENT_HOST_NAMES_MAX, DOMAINS_PER_PAGE_MAX,
 };
+use tabellarius_types::mta_sts::MtaStsMode;
 
 use crate::accounts::{self, ACCOUNT_SUMMARY_MAX_BYTES, AccountSummary};
 use crate::aliases;

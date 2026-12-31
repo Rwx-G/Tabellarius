@@ -7,9 +7,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tabellarius_acme::{
-    Challenge, DEFAULT_DIRECTORY, DEFAULT_KEY_TYPE, Environment, Issuance, LookupError, Settings,
+    Challenge, DEFAULT_DIRECTORY, DEFAULT_KEY_TYPE, Environment, Issuance, Settings,
 };
 use tabellarius_directory::{AccountChange, Directory};
+use tabellarius_dns::LookupError;
 use tabellarius_store::Store;
 use tabellarius_store::test_families::test_master_keys;
 use tabellarius_tls::{Certificates, ClientTls, PolicyText, ServerTls};

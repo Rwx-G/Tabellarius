@@ -6,12 +6,12 @@ use std::str::FromStr;
 
 use clap::builder::{NonEmptyStringValueParser, PossibleValuesParser};
 use clap::{ArgGroup, Args, Parser, Subcommand};
-use tabellarius_directory::MtaStsMode;
 use tabellarius_dnscheck::outbound::CheckName;
 use tabellarius_dnscheck::preflight::NamedBlocklist;
 use tabellarius_sandbox::Role;
 use tabellarius_spam::{RefusalReason, TextHash};
 use tabellarius_types::egress::reputation::{Provider, Service};
+use tabellarius_types::mta_sts::MtaStsMode;
 use tabellarius_types::utc::Utc;
 use tabellarius_types::week::Week;
 

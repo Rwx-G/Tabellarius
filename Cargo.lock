@@ -2489,7 +2489,6 @@ dependencies = [
  "serde_json",
  "tabellarius-acme",
  "tabellarius-content",
- "tabellarius-directory",
  "tabellarius-types",
  "thiserror",
  "tokio",

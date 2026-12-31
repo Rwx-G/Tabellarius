@@ -3,14 +3,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use tabellarius_directory::MtaStsMode;
 use tabellarius_types::host::DomainName;
-
-/// The path of the policy document (RFC 8461, section 3.3).
-pub(crate) const POLICY_PATH: &str = "/.well-known/mta-sts.txt";
-
-/// The media type of the policy document (RFC 8461, section 3.2).
-pub(crate) const POLICY_TYPE: &str = "text/plain";
+use tabellarius_types::mta_sts::{MtaStsMode, VERSION};
 
 /// What the policy of a Hosted domain says beside the mail host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,7 +24,7 @@ impl MtaStsPolicy {
     pub(crate) fn document(&self, mail_host: &DomainName) -> String {
         let max_age = self.max_age.as_secs();
         [
-            "version: STSv1",
+            &format!("version: {VERSION}"),
             &format!("mode: {}", self.mode),
             &format!("mx: {mail_host}"),
             &format!("max_age: {max_age}"),
