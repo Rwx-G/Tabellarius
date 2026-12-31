@@ -22,6 +22,10 @@ use rustls::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 
+/// The key [`Certificate::from_chain`](crate::Certificate::from_chain) takes,
+/// for the test server of a crate that does not depend on `crypto`.
+pub use tabellarius_crypto::{SigningKey, SigningKeyType};
+
 /// The certificate the server at the other end of `stream` answers a
 /// challenge for `host` with, in DER, once it closed the connection without
 /// another byte.
