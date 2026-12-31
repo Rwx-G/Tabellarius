@@ -1000,10 +1000,8 @@ async fn a_commit_that_fails_publishes_nothing() {
     let failed = add(&directory, &store, "example.org")
         .await
         .expect_err("failed");
-    assert!(matches!(
-        failed,
-        ChangeError::Store(StoreError::WriterStopped { .. })
-    ));
+    assert!(matches!(&failed, ChangeError::Unknown(error)
+        if matches!(**error, StoreError::WriterStopped { .. })));
     assert_eq!(listed(&directory.snapshot()), []);
     assert!(!hosts.has_changed().expect("open"));
 }

@@ -497,6 +497,10 @@ pub(crate) fn acting(
 
 const NOT_CHANGED: &str = "the Hosted domains were not changed";
 
+/// What is said of a commit that failed when the change may be stored.
+pub(crate) const NOT_KNOWN: &str =
+    "it is not known whether the change was stored, which the next start of the server tells";
+
 /// The answer to a change about `name`.
 fn answer(changed: Result<(), ChangeError>, name: &DomainName) -> Response {
     match changed {
@@ -511,6 +515,7 @@ pub(crate) fn failed(error: &ChangeError, what: &str) -> Response {
     match error {
         ChangeError::Refused(reason) => refusal(reason),
         ChangeError::Store(error) => store_failure(error, what),
+        ChangeError::Unknown(error) => store_failure(error, NOT_KNOWN),
         ChangeError::Intent(_) | ChangeError::NoUidValidity | ChangeError::StoreAskedBefore => {
             problem(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -727,6 +732,11 @@ mod tests {
                 "were not changed; the log",
             ),
             // It may have been committed: the answer must not deny it.
+            (
+                ChangeError::Unknown(StoreError::BlockingJobPanicked.into()),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "not known whether",
+            ),
             (
                 ChangeError::Died,
                 StatusCode::INTERNAL_SERVER_ERROR,
