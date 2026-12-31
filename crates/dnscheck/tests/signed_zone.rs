@@ -51,6 +51,7 @@ async fn the_preflight_passes_the_signed_zone() {
     let host = Host {
         mail_host: name("mail.example.com"),
         addresses: Vec::new(),
+        sources: Default::default(),
         blocklists: Vec::new(),
         clock_is_synchronized: Ok(true),
     };

@@ -29,7 +29,7 @@ impl Egress {
         name: "dns",
         owner: "dns",
         destination: "the DNS resolvers the host is configured with in resolv.conf",
-        when: "at the start and at intervals, to check that DNSSEC validation works, and for each name the server looks up",
+        when: "at the start and at intervals, to check that DNSSEC validation works, at intervals for the reverse DNS of the IPv6 address mail leaves from, and for each name the server looks up",
         discloses: "the names looked up, those of the server among them, and with a blocklist named to `tabellarius preflight` the address of the server",
     };
 
@@ -52,12 +52,12 @@ impl Egress {
         discloses: "the contact address, and the names of the server, which the certification authority also publishes in the public logs of certificates",
     };
 
-    /// The mail servers `tabellarius preflight` connects to on port 25.
+    /// The mail servers the Preflight connects to on port 25.
     pub const PREFLIGHT_PORT_25: Egress = Egress {
         name: "preflight-port-25",
         owner: "dnscheck",
         destination: "the mail exchangers of the large providers shipped in the list of `dnscheck`",
-        when: "each time `tabellarius preflight` runs, never by the server itself",
+        when: "each time `tabellarius preflight` or `tabellarius admin outbound enable` runs, never by the server itself",
         discloses: "nothing more: the connection ends after their greeting, with QUIT alone",
     };
 

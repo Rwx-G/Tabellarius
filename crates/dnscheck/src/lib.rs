@@ -1,6 +1,7 @@
 //! The DNS records of a Hosted domain (layer L2, FR-9): whether mail for it
 //! reaches this server, and whether its host names lead here. And whether a
-//! host is fit to send mail at all ([`preflight`], FR-2).
+//! host is fit to send mail at all ([`preflight`], FR-2), and what follows from
+//! it for the mail that leaves ([`outbound`], FR-41).
 //!
 //! # The addresses of the server
 //!
@@ -27,9 +28,12 @@
 
 #![forbid(unsafe_code)]
 
+pub mod outbound;
 pub mod preflight;
 mod report;
 
+#[cfg(test)]
+mod outbound_tests;
 #[cfg(test)]
 mod preflight_tests;
 #[cfg(test)]
@@ -44,12 +48,14 @@ use tabellarius_types::host::{DomainName, HostSet};
 use tokio::task::JoinSet;
 
 pub use report::{Check, Dnssec, Outcome, RECORDS_NOT_VERIFIED, Report, Subject};
-pub use tabellarius_dns::{Answer, RecordType};
+/// What a [`Lookup`] answers with.
+pub use tabellarius_dns::{Absence, Answer, Found, RData, RecordType, rdata};
 
 /// The future of an [`Answer`].
 pub type Answering<'a> = Pin<Box<dyn Future<Output = Answer> + Send + 'a>>;
 
-/// What answers the questions of a verification.
+/// What answers the questions of a verification, or of one look at the reverse
+/// DNS of an address.
 pub trait Lookup: Send + Sync {
     /// The `record_type` records of `name`, a complete name in ASCII form.
     fn lookup<'a>(&'a self, name: &'a str, record_type: RecordType) -> Answering<'a>;
