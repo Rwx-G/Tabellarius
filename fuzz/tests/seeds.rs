@@ -72,8 +72,9 @@ use tabellarius_store::{
 use tabellarius_tls::Certificate;
 use tabellarius_types::SystemClock;
 use tabellarius_types::address::Address;
+use tabellarius_types::bounce::BounceToken;
 use tabellarius_types::host::DomainName;
-use tabellarius_types::id::{AccountId, AllocatedId, MessageId};
+use tabellarius_types::id::{AccountId, AllocatedId, DeliveryId, MessageId};
 use tabellarius_types::limits::{
     IMAP_BAD_COMMANDS_MAX, IMAP_COMMAND_MAX_BYTES, MIME_DEPTH_MAX, MIME_ENCODED_NESTING_MAX,
     MIME_PARTS_MAX, PIM_ADDRESS_MAX_BYTES, QUERY_DEPTH_MAX, QUERY_KEYS_MAX, QUERY_TEXT_KEYS_MAX,
@@ -1506,8 +1507,6 @@ fn answer_seeds() -> BTreeMap<String, Vec<u8>> {
     )
 }
 
-/// The mail fixtures of `mime`, and its hostile messages just past the
-/// limits, where a small change goes either way.
 /// A name, the end of a line and the start of a file.
 fn file_kind_seeds() -> BTreeMap<String, Vec<u8>> {
     let office = mime_files::office(&["word/vbaProject.bin"]);
@@ -1575,6 +1574,44 @@ fn archive_seeds() -> BTreeMap<String, Vec<u8>> {
     wanted
 }
 
+fn mail_fixtures() -> BTreeMap<String, Vec<u8>> {
+    let dir = manifest_dir().join(MAIL_FIXTURES);
+    let mail = |name: String| {
+        let path = dir.join(format!("{name}.eml"));
+        let mail = fs::read(&path)
+            .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
+        (name, mail)
+    };
+    entry_names(&dir, true).into_iter().map(mail).collect()
+}
+
+/// The fixtures of `mime` that are reports.
+fn report_seeds() -> BTreeMap<String, Vec<u8>> {
+    let mut wanted = mail_fixtures();
+    wanted.retain(|_, mail| tabellarius_mime::delivery_report(mail).is_some());
+    assert!(!wanted.is_empty());
+    wanted
+}
+
+fn bounce_token_seeds() -> BTreeMap<String, Vec<u8>> {
+    let delivery = DeliveryId::from_allocated(NonZeroU64::MIN);
+    let mac = [0xa5; BounceToken::MAC_BYTES];
+    let token = BounceToken::signed(1, delivery, |_| mac).to_string();
+    let quoted = format!("\"{token}\"");
+    let upper = token.to_uppercase();
+    for text in [&token, &quoted, &upper] {
+        assert!(BounceToken::read(text).is_some(), "{text}");
+    }
+    named([
+        ("token", token.into_bytes()),
+        ("quoted", quoted.into_bytes()),
+        ("upper-case", upper.into_bytes()),
+        ("ordinary", b"b+news".to_vec()),
+    ])
+}
+
+/// The mail fixtures of `mime`, and its hostile messages just past the
+/// limits, where a small change goes either way.
 fn mime_seeds() -> BTreeMap<String, Vec<u8>> {
     let encoded = |encoding, encode| {
         mime_shapes::encoded_chain(MIME_ENCODED_NESTING_MAX + 1, encoding, encode)
@@ -1596,13 +1633,7 @@ fn mime_seeds() -> BTreeMap<String, Vec<u8>> {
             encoded("quoted-printable", mime_shapes::quoted_printable),
         ),
     ]);
-    let dir = manifest_dir().join(MAIL_FIXTURES);
-    for name in entry_names(&dir, true) {
-        let path = dir.join(format!("{name}.eml"));
-        let mail = fs::read(&path)
-            .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
-        wanted.insert(name, mail);
-    }
+    wanted.extend(mail_fixtures());
     wanted
 }
 
@@ -1930,6 +1961,8 @@ fn seeds_and_fixtures_mean_what_the_targets_expect() {
     derived_seeds("imap_fetch", &imap_fetch_seeds());
     derived_seeds("imap_signed_in", &imap_signed_in_seeds());
     derived_seeds("mime_message", &mime_seeds());
+    derived_seeds("delivery_report", &report_seeds());
+    derived_seeds("bounce_token", &bounce_token_seeds());
     derived_seeds("file_kind", &file_kind_seeds());
     derived_seeds("archive", &archive_seeds());
     derived_seeds("html", &html_seeds());

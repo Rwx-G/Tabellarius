@@ -1,0 +1,56 @@
+Return-Path: <>
+Date: Thu, 31 Dec 2026 10:00:00 +0000 (UTC)
+From: MAILER-DAEMON@mx.example.org (Mail Delivery System)
+Subject: Undelivered Mail Returned to Sender
+To: shop@example.org
+Auto-Submitted: auto-replied
+MIME-Version: 1.0
+Content-Type: multipart/report; report-type=delivery-status;
+	boundary="4XyZ.1798711200/mx.example.org"
+Message-Id: <4XyZ@mx.example.org>
+
+This is a MIME-encapsulated message.
+
+--4XyZ.1798711200/mx.example.org
+Content-Description: Notification
+Content-Type: text/plain; charset=us-ascii
+
+This is the mail system at host mx.example.org.
+
+I'm sorry to have to inform you that your message could not
+be delivered to one or more recipients. It's attached below.
+
+<user@example.org>: host mail.example.org[192.0.2.10] said: 550 5.1.1
+    <user@example.org>: Recipient address rejected: User unknown (in reply to
+    RCPT TO command)
+
+--4XyZ.1798711200/mx.example.org
+Content-Description: Delivery report
+Content-Type: message/delivery-status
+
+Reporting-MTA: dns; mx.example.org
+X-Postfix-Queue-ID: 4XyZ
+X-Postfix-Sender: rfc822; shop@example.org
+Arrival-Date: Thu, 31 Dec 2026 09:59:58 +0000 (UTC)
+
+Final-Recipient: rfc822; user@example.org
+Original-Recipient: rfc822;first+last@example.org
+Action: failed
+Status: 5.1.1
+Remote-MTA: dns; mail.example.org
+Diagnostic-Code: smtp; 550 5.1.1 <user@example.org>: Recipient address
+    rejected: User unknown
+
+--4XyZ.1798711200/mx.example.org
+Content-Description: Undelivered Message
+Content-Type: message/rfc822
+
+Return-Path: <b+aeaacaaaaaaaaaaafjn676wni2llyuhtzksvovqu5vzq@example.org>
+From: Shop <shop@example.org>
+To: user@example.org
+Subject: The copy that comes back
+Message-ID: <copy@example.org>
+
+The text of the copy.
+
+--4XyZ.1798711200/mx.example.org--
