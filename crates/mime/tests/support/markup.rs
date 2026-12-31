@@ -756,7 +756,9 @@ fn outside_strings(style: &str, given: &[String]) -> String {
         if character != '"' {
             assert!(character != '\'' && character != '<', "{style:?}");
             if character == '\\' {
-                // No letter is written as an escape: a name reads as it is.
+                // No letter is written as an escape: a name reads as it is. But for
+                // the `e` of a unit, which with a digit after it would be read as
+                // the exponent of the number before.
                 let digits: String = characters
                     .clone()
                     .take_while(char::is_ascii_hexdigit)
@@ -766,16 +768,21 @@ fn outside_strings(style: &str, given: &[String]) -> String {
                     .ok()
                     .and_then(char::from_u32);
                 let next = code.or_else(|| characters.peek().copied());
-                assert!(
-                    next.is_some_and(|it| !it.is_ascii_alphabetic()),
-                    "{style:?}"
-                );
                 // What is escaped is no sign of the syntax.
                 let length = digits.len().max(1);
                 characters.nth(length - 1);
                 if !digits.is_empty() {
                     characters.next_if_eq(&' ');
                 }
+                let is_of_a_unit = matches!(next, Some('e' | 'E'))
+                    && outside.ends_with(|it: char| it.is_ascii_digit())
+                    && characters
+                        .peek()
+                        .is_some_and(|it| it.is_ascii_digit() || *it == '-');
+                assert!(
+                    is_of_a_unit || next.is_some_and(|it| !it.is_ascii_alphabetic()),
+                    "{style:?}"
+                );
                 outside.push('_');
             } else {
                 outside.push(character);
