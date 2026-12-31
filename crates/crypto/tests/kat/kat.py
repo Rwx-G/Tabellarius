@@ -2,7 +2,8 @@
 (story 1.7): HKDF per working-key label, one seal per AEAD algorithm, one
 HMAC, and the wrapped-key fixture `../fixtures/wrapped-account-dek-v1.hex`;
 and (story 1.10) the wrapped server lookup key fixture
-`../fixtures/wrapped-lookup-key-v1.hex` with the HMAC its key computes.
+`../fixtures/wrapped-lookup-key-v1.hex` with the HMAC its key computes; and
+(story 5.9a) a token of a return path.
 
 Needs Python 3 and pyca/cryptography (`pip install cryptography`); HKDF and
 HMAC come from the standard library, AEAD from cryptography on OpenSSL.
@@ -11,6 +12,7 @@ Written from the format description, not from the Rust code.
 Run: `python3 crates/crypto/tests/kat/kat.py`. It prints every answer; the
 expected values in `crates/crypto/src/tests.rs` and the fixture's hex must
 match what it prints. It writes nothing."""
+import base64
 import hashlib
 import hmac
 
@@ -38,12 +40,21 @@ LABELS = [
     "tabellarius audit pseudonym v1",
     "tabellarius activation link v1",
     "tabellarius app password v1",
+    "tabellarius greylist v1",
+    "tabellarius bounce token v1",
 ]
 DEK = bytes(range(0x20, 0x40))
 SCOPE = b"kat scope"
 for label in LABELS:
     out = hkdf(b"tabellarius dek", DEK, label.encode() + b"\0" + SCOPE)
     print(f"hkdf {label!r} {out.hex()}")
+
+# The token of the delivery 42 under version 1 of its key (story 5.9a).
+VERSION = (1).to_bytes(2, "big")
+signed = b"\1" + VERSION + (42).to_bytes(8, "big")
+token_key = hkdf(b"tabellarius dek", DEK, b"tabellarius bounce token v1\0" + VERSION)
+token = signed + hmac.new(token_key, signed, hashlib.sha256).digest()[:16]
+print("bounce token", "b+" + base64.b32encode(token).decode().rstrip("=").lower())
 
 KEY = bytes(range(0x40, 0x60))
 NONCE = bytes(range(0x60, 0x6C))

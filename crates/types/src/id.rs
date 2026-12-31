@@ -191,13 +191,24 @@ allocated_id! {
     SendingIdentityId
 }
 
+allocated_id! {
+    /// The id of a Delivery record: one message on its way to one recipient.
+    /// Never drawn again, it names both for as long as somebody may ask.
+    DeliveryId
+}
+
 /// Bytes of a 256-bit id: a [`QueueBlobId`] here, and the content-keyed
 /// blob id of `crypto`, which share one external form.
 pub const ID256_BYTES: usize = 32;
 
 /// Characters in the external form of a 256-bit id: its bits in 5-bit
 /// characters, rounded up.
-pub const ID256_TEXT_LEN: usize = (8 * ID256_BYTES).div_ceil(BITS_PER_CHARACTER as usize);
+pub const ID256_TEXT_LEN: usize = base32_len(ID256_BYTES);
+
+/// Characters of `bytes` bytes in lowercase base32, without padding.
+pub(crate) const fn base32_len(bytes: usize) -> usize {
+    (8 * bytes).div_ceil(BITS_PER_CHARACTER as usize)
+}
 
 /// Bytes of a [`QueueBlobId`].
 pub const QUEUE_BLOB_ID_BYTES: usize = ID256_BYTES;
@@ -229,6 +240,12 @@ pub enum Id256Error {
 /// [`ID256_TEXT_LEN`] lowercase base32 characters (RFC 4648 alphabet, no
 /// padding), the padding bits of the last one clear.
 pub fn write_id256(bytes: &[u8; ID256_BYTES], output: &mut impl fmt::Write) -> fmt::Result {
+    write_base32(bytes, output)
+}
+
+/// Writes `bytes` in lowercase base32, [`base32_len`] characters, the padding
+/// bits of the last one clear.
+pub(crate) fn write_base32(bytes: &[u8], output: &mut impl fmt::Write) -> fmt::Result {
     let mut accumulator = 0u16;
     let mut pending_bits = 0;
     for &byte in bytes {
@@ -253,7 +270,22 @@ pub fn parse_id256(text: &str) -> Result<[u8; ID256_BYTES], Id256Error> {
     if text.len() != ID256_TEXT_LEN {
         return Err(Id256Error::Length(text.len()));
     }
-    let mut bytes = [0u8; ID256_BYTES];
+    parse_base32(text).map_err(|error| match error {
+        Base32Error::Character { position } => Id256Error::Character { position },
+        Base32Error::Padding => Id256Error::Padding,
+    })
+}
+
+/// Why a text of the right length is not what [`write_base32`] writes.
+pub(crate) enum Base32Error {
+    Character { position: usize },
+    Padding,
+}
+
+/// The bytes [`write_base32`] writes as `text`, which has [`base32_len`]
+/// characters for them: the caller checks it.
+pub(crate) fn parse_base32<const LENGTH: usize>(text: &str) -> Result<[u8; LENGTH], Base32Error> {
+    let mut bytes = [0u8; LENGTH];
     let mut next = bytes.iter_mut();
     let mut accumulator = 0u16;
     let mut pending_bits = 0;
@@ -261,7 +293,7 @@ pub fn parse_id256(text: &str) -> Result<[u8; ID256_BYTES], Id256Error> {
         let value = ALPHABET
             .iter()
             .position(|&letter| letter == character)
-            .ok_or(Id256Error::Character { position })?;
+            .ok_or(Base32Error::Character { position })?;
         accumulator = (accumulator << BITS_PER_CHARACTER) | value as u16;
         pending_bits += BITS_PER_CHARACTER;
         if pending_bits >= 8 {
@@ -273,7 +305,7 @@ pub fn parse_id256(text: &str) -> Result<[u8; ID256_BYTES], Id256Error> {
         accumulator &= (1 << pending_bits) - 1;
     }
     if accumulator != 0 {
-        return Err(Id256Error::Padding);
+        return Err(Base32Error::Padding);
     }
     Ok(bytes)
 }
@@ -404,6 +436,23 @@ mod tests {
     }
 
     #[test]
+    fn base32_round_trips_at_any_length() {
+        fn round_trip<const LENGTH: usize>() {
+            for bytes in [[0; LENGTH], [0xa5; LENGTH], [u8::MAX; LENGTH]] {
+                let mut text = String::new();
+                write_base32(&bytes, &mut text).expect("a String takes the text");
+                assert_eq!(text.len(), base32_len(LENGTH));
+                assert_eq!(parse_base32(&text).ok(), Some(bytes), "{text}");
+            }
+        }
+        round_trip::<1>();
+        round_trip::<27>();
+        round_trip::<ID256_BYTES>();
+        // No bit to spare in the last character.
+        round_trip::<35>();
+    }
+
+    #[test]
     fn the_external_form_round_trips_at_the_edges() {
         for value in [1, 2, 31, 32, 1 << 32, u64::MAX - 1, u64::MAX] {
             let text = id(value).to_string();
@@ -412,6 +461,7 @@ mod tests {
             assert_eq!(text.parse::<AccountId>(), Ok(id(value)), "{text}");
             same_form::<AliasId>(&text, value);
             same_form::<AppPasswordId>(&text, value);
+            same_form::<DeliveryId>(&text, value);
             same_form::<DomainId>(&text, value);
             same_form::<MailboxId>(&text, value);
             same_form::<MessageId>(&text, value);

@@ -10,7 +10,7 @@ use std::fmt;
 use crate::host::{DomainName, InvalidDomainName};
 
 /// The longest local part (RFC 5321, section 4.5.3.1.1).
-const LOCAL_PART_MAX_LEN: usize = 64;
+pub(crate) const LOCAL_PART_MAX_LEN: usize = 64;
 
 /// The longest address: a path has 256 characters, two of which are its angle
 /// brackets (RFC 5321, section 4.5.3.1.3).

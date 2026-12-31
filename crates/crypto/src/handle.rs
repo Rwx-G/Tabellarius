@@ -9,7 +9,7 @@
 //! buffer that is dropped once the handle exists.
 
 use aws_lc_rs::aead::{AES_256_GCM, AES_256_GCM_SIV, Aad, LessSafeKey, Nonce, UnboundKey};
-use aws_lc_rs::{hmac, rand};
+use aws_lc_rs::{constant_time, hmac, rand};
 use zeroize::Zeroizing;
 
 use crate::closed::closed_enum;
@@ -27,6 +27,9 @@ pub const NONCE_LEN: usize = 12;
 pub const TAG_LEN: usize = 16;
 /// Length of an HMAC-SHA-256 tag.
 pub const MAC_TAG_LEN: usize = 32;
+/// Length of an HMAC-SHA-256 tag cut to its start (RFC 2104, section 5), for a
+/// text with little room: 128 bits, out of reach of guesses.
+pub const SHORT_MAC_TAG_LEN: usize = 16;
 
 closed_enum! {
     /// The AEAD algorithm of a [`SealKey`], fixed by its label. The value
@@ -266,6 +269,24 @@ impl MacKey {
     /// [`CryptoError::Authentication`].
     pub fn verify(&self, data: &[u8], tag: &[u8]) -> Result<(), CryptoError> {
         hmac::verify(&self.key, data, tag).map_err(|_| CryptoError::Authentication)
+    }
+
+    /// The first [`SHORT_MAC_TAG_LEN`] bytes of [`MacKey::sign`].
+    pub fn sign_short(&self, data: &[u8]) -> [u8; SHORT_MAC_TAG_LEN] {
+        let mut tag = [0u8; SHORT_MAC_TAG_LEN];
+        tag.copy_from_slice(&self.sign(data)[..SHORT_MAC_TAG_LEN]);
+        tag
+    }
+
+    /// Checks a tag of [`MacKey::sign_short`] as [`MacKey::verify`] checks a
+    /// whole one, which refuses those that are cut.
+    pub fn verify_short(
+        &self,
+        data: &[u8],
+        tag: &[u8; SHORT_MAC_TAG_LEN],
+    ) -> Result<(), CryptoError> {
+        constant_time::verify_slices_are_equal(&self.sign_short(data), tag)
+            .map_err(|_| CryptoError::Authentication)
     }
 
     /// Starts an HMAC-SHA-256 over data that arrives in pieces: the tag of

@@ -9,10 +9,13 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use aws_lc_rs::rand;
+use tabellarius_types::bounce::BounceToken;
+use tabellarius_types::id::{AllocatedId, DeliveryId};
 use zeroize::Zeroizing;
 
 use crate::error::{CredentialError, CryptoError, MalformedLine};
@@ -788,7 +791,7 @@ fn each_label_is_derived_only_from_its_kinds_and_with_its_scope() {
         (SealLabel::PageEncryption, EVERY_DEK, true),
         (SealLabel::BlobSealing, EVERY_DEK, true),
     ];
-    let mac_table: [(MacLabel, &[KeyKind], bool); 9] = [
+    let mac_table: [(MacLabel, &[KeyKind], bool); 10] = [
         (MacLabel::WalFrameMask, EVERY_DEK, true),
         (MacLabel::AuditMac, SERVER_DEK, false),
         (MacLabel::ServerTokenKey, SERVER_DEK, false),
@@ -798,6 +801,7 @@ fn each_label_is_derived_only_from_its_kinds_and_with_its_scope() {
         (MacLabel::ActivationLink, SERVER_DEK, true),
         (MacLabel::AppPassword, SERVER_DEK, true),
         (MacLabel::Greylist, SERVER_DEK, false),
+        (MacLabel::BounceToken, SERVER_DEK, true),
     ];
     assert_eq!(
         seal_table.iter().map(|row| row.0).collect::<Vec<_>>(),
@@ -966,17 +970,24 @@ fn expected_working_key(rule: LabelRule) -> &'static str {
         "tabellarius greylist v1" => {
             "e479cecdb7a83d9cd3c78b85c8141ced753a0a25ce878704c1703c84ec105f10"
         }
+        "tabellarius bounce token v1" => {
+            "a081339b991317ab1dbc3783adb62fd68ba58a476e172ddefd82630ed2090e2f"
+        }
         other => panic!("no known answer for the label `{other}`"),
     }
 }
 
-#[test]
-fn every_label_derives_its_known_answer() {
-    let dek = Dek::new(
+fn kat_dek() -> Dek {
+    Dek::new(
         KeyKind::ServerDek,
         generation(1),
         Box::new(Zeroizing::new(kat_dek_bytes())),
-    );
+    )
+}
+
+#[test]
+fn every_label_derives_its_known_answer() {
+    let dek = kat_dek();
     for (name, rule) in label_rules() {
         assert_eq!(
             hex(&derived(&dek, rule, KAT_SCOPE)),
@@ -984,6 +995,79 @@ fn every_label_derives_its_known_answer() {
             "{name}"
         );
     }
+}
+
+fn bounce_key(dek: &Dek, version: u16) -> MacKey {
+    dek.mac_key(MacLabel::BounceToken, &version.to_be_bytes())
+        .expect("derived")
+}
+
+fn bounce_token(key: &MacKey, version: u16) -> BounceToken {
+    let delivery = DeliveryId::from_allocated(NonZeroU64::new(42).expect("not zero"));
+    BounceToken::signed(version, delivery, |signed| key.sign_short(signed))
+}
+
+fn verified(token: &BounceToken, key: &MacKey) -> Option<u64> {
+    let delivery = token.verified(|signed, mac| key.verify_short(signed, mac).is_ok());
+    delivery.map(|delivery| delivery.allocated().get())
+}
+
+/// Tokens are out in the mail for as long as a bounce may take.
+#[test]
+fn the_token_of_a_return_path_keeps_its_known_answer() {
+    let key = bounce_key(&kat_dek(), 1);
+    let text = "b+aeaacaaaaaaaaaaafjn676wni2llyuhtzksvovqu5vzq";
+    assert_eq!(bounce_token(&key, 1).to_string(), text);
+    for form in [text.to_owned(), text.to_uppercase(), format!("\"{text}\"")] {
+        let token = BounceToken::read(&form).expect("a token");
+        assert_eq!(verified(&token, &key), Some(42), "{form}");
+    }
+}
+
+#[test]
+fn a_token_with_one_bit_altered_is_refused() {
+    const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+    let key = bounce_key(&kat_dek(), 1);
+    let text = bounce_token(&key, 1).to_string().into_bytes();
+    let start = text.len() - (8 * (BounceToken::SIGNED_BYTES + BounceToken::MAC_BYTES)).div_ceil(5);
+    let mut with_the_structure = 0;
+    for at in start..text.len() {
+        for bit in 0..5 {
+            let mut altered = text.clone();
+            let value = ALPHABET.iter().position(|letter| *letter == text[at]);
+            altered[at] = ALPHABET[value.expect("of the alphabet") ^ (1 << bit)];
+            let altered = String::from_utf8(altered).expect("ASCII");
+            if let Some(token) = BounceToken::read(&altered) {
+                with_the_structure += 1;
+                let key = bounce_key(&kat_dek(), token.key_version());
+                assert_eq!(verified(&token, &key), None, "{altered}");
+            }
+        }
+    }
+    // All but those of the format and of the padding.
+    let bits = 8 * (BounceToken::SIGNED_BYTES + BounceToken::MAC_BYTES);
+    assert_eq!(with_the_structure, bits - 8);
+}
+
+#[test]
+fn a_token_of_one_version_of_the_key_is_refused_under_another() {
+    let dek = kat_dek();
+    let token = bounce_token(&bounce_key(&dek, 1), 1);
+    assert_eq!(verified(&token, &bounce_key(&dek, 1)), Some(42));
+    assert_eq!(verified(&token, &bounce_key(&dek, 2)), None);
+    // The version is signed too: naming the other one does not help.
+    let renamed = bounce_token(&bounce_key(&dek, 1), 2);
+    assert_eq!(verified(&renamed, &bounce_key(&dek, 2)), None);
+}
+
+#[test]
+fn a_short_tag_is_the_start_of_the_whole_one() {
+    let key = MacKey::new(&counting_from(0x40));
+    let short = key.sign_short(KAT_PLAINTEXT);
+    assert_eq!(short, key.sign(KAT_PLAINTEXT)[..crate::SHORT_MAC_TAG_LEN]);
+    key.verify_short(KAT_PLAINTEXT, &short).expect("its tag");
+    assert!(key.verify_short(b"another", &short).is_err());
+    assert!(key.verify(KAT_PLAINTEXT, &short).is_err());
 }
 
 #[test]

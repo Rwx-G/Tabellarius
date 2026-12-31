@@ -139,6 +139,14 @@ closed_enum! {
             dek: DekRule::ServerDekOnly,
             scope: ScopeRule::Optional,
         },
+        /// The tokens of the return paths, from the server DEK; the scope is
+        /// the version of the key, two bytes big-endian, so a token of one
+        /// version is refused under another.
+        BounceToken => LabelRule {
+            info: "tabellarius bounce token v1",
+            dek: DekRule::ServerDekOnly,
+            scope: ScopeRule::Required,
+        },
     }
 }
 

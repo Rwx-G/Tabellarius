@@ -270,7 +270,10 @@ pub use error::{
     MalformedLine,
 };
 pub use file_digest::{FileDigest, FileHasher};
-pub use handle::{IncrementalMac, MAC_TAG_LEN, MacKey, NONCE_LEN, SealAlgorithm, SealKey, TAG_LEN};
+pub use handle::{
+    IncrementalMac, MAC_TAG_LEN, MacKey, NONCE_LEN, SHORT_MAC_TAG_LEN, SealAlgorithm, SealKey,
+    TAG_LEN,
+};
 pub use keyring::Keyring;
 pub use master_key::{
     CREDENTIAL_NAME, CredentialName, KekGeneration, MAX_CREDENTIAL_LEN, MAX_CREDENTIAL_NAME_LEN,
