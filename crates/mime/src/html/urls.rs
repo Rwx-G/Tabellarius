@@ -485,7 +485,8 @@ fn host(text: &str) -> Option<String> {
     let decoded = String::from_utf8_lossy(&decoded);
     let name = idna::domain_to_ascii_cow(decoded.as_bytes(), AsciiDenyList::URL).ok()?;
     let labels = name.strip_suffix('.').unwrap_or(&name);
-    if labels.is_empty() {
+    // No name of the DNS has an empty label.
+    if labels.split('.').any(str::is_empty) {
         return None;
     }
     let last = labels.rsplit('.').next().unwrap_or_default();
@@ -758,6 +759,9 @@ mod tests {
             "https://h example/",
             "https://@/",
             "https://./",
+            "https://h.example../",
+            "https://h..example/",
+            "https://.h.example/",
             "https://[::1/",
             "https://1.2.3.4.5/",
             "https://256.1.1.1/",
