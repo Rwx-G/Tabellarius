@@ -59,6 +59,7 @@ tabellarius-content = { path = "../crates/content", features = ["fuzzing"] }
 tabellarius-crypto = { path = "../crates/crypto" }
 tabellarius-delivery = { path = "../crates/delivery" }
 tabellarius-directory = { path = "../crates/directory" }
+tabellarius-fetch = { path = "../crates/fetch" }
 tabellarius-imap = { path = "../crates/imap" }
 tabellarius-mime = { path = "../crates/mime" }
 tabellarius-pim = { path = "../crates/pim" }
@@ -361,6 +362,13 @@ bench = false
 [[bin]]
 name = "dmarc_record"
 path = "fuzz_targets/dmarc_record.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mta_sts"
+path = "fuzz_targets/mta_sts.rs"
 test = false
 doc = false
 bench = false

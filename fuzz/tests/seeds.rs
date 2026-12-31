@@ -46,6 +46,7 @@ use tabellarius_crypto::{
     open_blob, open_item, open_queue_blob, seal_blob, seal_item, seal_queue_blob,
 };
 use tabellarius_directory::{DirectoryFamily, RESERVED_LOCAL_PARTS, Step};
+use tabellarius_fetch::{InvalidPolicy, Policy, PolicyId};
 use tabellarius_fuzz::recipients::{Answer, expected, resolved};
 use tabellarius_fuzz::sent;
 use tabellarius_fuzz::strict_reader::{Event, assert_read_strictly};
@@ -80,6 +81,7 @@ use tabellarius_types::limits::{
     MIME_PARTS_MAX, PIM_ADDRESS_MAX_BYTES, QUERY_DEPTH_MAX, QUERY_KEYS_MAX, QUERY_TEXT_KEYS_MAX,
 };
 use tabellarius_types::lookalike::{DomainKey, NameKey, ShownDomain, addresses_in, names_before};
+use tabellarius_types::mta_sts::{MtaStsMode, VERSION};
 
 const WRITE_SEEDS: &str = "TABELLARIUS_WRITE_SEEDS";
 const WRITE_DERIVED: &str = "derived";
@@ -866,6 +868,64 @@ fn domain_name_seeds() -> BTreeMap<String, Vec<u8>> {
     typed_seeds("name", &accepted, &refused, |text| {
         DomainName::parse_typed(text).is_ok()
     })
+}
+
+/// Records, a policy of each mode as it is written, and one refused for each
+/// reason but the bytes that are no text.
+fn mta_sts_seeds() -> BTreeMap<String, Vec<u8>> {
+    let record = |id: &str| format!("v={VERSION}; id={id};");
+    let mut seeds = BTreeMap::new();
+    for (name, records, is_one) in [
+        ("record", record("20261231T000000"), true),
+        (
+            "record-beside",
+            format!("v=spf1 -all\n{}", record("1")),
+            true,
+        ),
+        ("record-extended", format!("v={VERSION};a=b ;\tid=1"), true),
+        (
+            "record-longest",
+            record(&"a".repeat(PolicyId::MAX_LEN)),
+            true,
+        ),
+        ("record-twice", format!("{0}\n{0}", record("1")), false),
+        (
+            "record-too-long",
+            record(&"a".repeat(PolicyId::MAX_LEN + 1)),
+            false,
+        ),
+    ] {
+        let id = PolicyId::of_records(records.as_bytes().split(|&byte| byte == b'\n'));
+        assert_eq!(id.is_some(), is_one, "{name}");
+        seeds.insert(name.to_owned(), records.into_bytes());
+    }
+    let document = |mode: MtaStsMode| {
+        let mx = "mx: mx.example.org\nmx: *.example.net";
+        format!("version: {VERSION}\nmode: {mode}\n{mx}\nmax_age: 604800\n")
+    };
+    for mode in MtaStsMode::ALL {
+        let policy = Policy::parse(document(mode).as_bytes()).expect("a policy");
+        seeds.insert(format!("policy-{mode}"), policy.to_string().into_bytes());
+    }
+    let enforce = document(MtaStsMode::Enforce);
+    for (name, from, to, reason) in [
+        ("line", "mode", "mode\nmode", InvalidPolicy::NotAField),
+        ("version", VERSION, "STSv2", InvalidPolicy::Version),
+        ("mode", "enforce", "Enforce", InvalidPolicy::Mode),
+        ("max-age", "604800", "7d", InvalidPolicy::MaxAge),
+        ("mx", "*.example.net", "*.net", InvalidPolicy::Mx),
+        (
+            "no-mx",
+            "mx: mx.example.org\nmx: *.example.net\n",
+            "",
+            InvalidPolicy::NoMx,
+        ),
+    ] {
+        let refused = enforce.replacen(from, to, 1).into_bytes();
+        assert_eq!(Policy::parse(&refused), Err(reason), "{name}");
+        seeds.insert(format!("refused-{name}"), refused);
+    }
+    seeds
 }
 
 /// The texts of `accepted`, which `reads` reads and whose seeds are named
@@ -1982,6 +2042,7 @@ fn seeds_and_fixtures_mean_what_the_targets_expect() {
     for target in ["spf_record", "dkim_signature", "dmarc_record", "arc_chain"] {
         derived_seeds(target, &sent_seeds(target));
     }
+    derived_seeds("mta_sts", &mta_sts_seeds());
     derived_seeds("authentication_results", &results_seeds());
     derived_seeds("blob_seal", &seal_seeds());
     derived_seeds(

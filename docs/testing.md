@@ -427,6 +427,7 @@ The fuzz crate, `tabellarius-fuzz` under `fuzz/`, is not a member of the root wo
 | `spf_record` | The records of a DNS a stranger wrote, and what SPF makes of them for one client (`mail-auth-tab`, `spam`). For this target and the next three, the layer ends, asks no more questions than its limits allow, and writes one header, which reads back to its results |
 | `dkim_signature` | The signatures of a message, with the records of their keys |
 | `dmarc_record` | The DMARC records above an author some labels below the public suffix |
+| `mta_sts` | The MTA-STS records and the policy of another domain (`fetch`), any bytes: what reads is written in a form that reads to the same, and a policy matches the hosts it names |
 | `arc_chain` | A message with its ARC seals, one sealer of which is a Trusted forwarder |
 | `authentication_results` | The value of an `Authentication-Results` header (`mime`), as a stranger sends it: what is read of a plain one is read again the same once written in the plainest way |
 | `links` | Where a link leads past the redirectors it names (`spam`): the hosts it gives are hosts, and nothing is left to follow |
