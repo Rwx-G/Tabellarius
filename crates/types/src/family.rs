@@ -110,6 +110,12 @@ impl FamilyId {
         name: "pim",
     };
 
+    /// The Sending identities of `identity` in `global.db` (AD-4).
+    pub const IDENTITY: FamilyId = FamilyId {
+        code: 14,
+        name: "identity",
+    };
+
     /// Every family of production code.
     pub const REGISTERED: &'static [FamilyId] = &[
         FamilyId::KEYRING,
@@ -125,6 +131,7 @@ impl FamilyId {
         FamilyId::SEARCH,
         FamilyId::SPAM,
         FamilyId::PIM,
+        FamilyId::IDENTITY,
     ];
 
     /// A test family of `store` (codes from `0xff00` are test families).
