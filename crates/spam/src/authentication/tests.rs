@@ -1588,6 +1588,29 @@ async fn a_silent_sender_leaves_the_time_for_the_policy() {
     assert_eq!(verdict.findings.author_proof(), expected);
 }
 
+/// The blanks before a colon are none of what is signed (RFC 6376, section
+/// 3.4.2), in a signature and in an ARC chain.
+#[tokio::test]
+async fn an_author_with_blanks_before_the_colon_is_proved_as_another() {
+    let zone = Zone::default()
+        .dmarc("example.com", "p=reject")
+        .signer("example.com");
+    let judge = Judge::over("blanks", zone, "").await;
+    let text = signed(&message("a@example.com"), "example.com", &["From"]);
+    let (_, verdict) = judge.fate(&text, None).await;
+    let proof = AuthorProof::Aligned(AlignedBy::Dkim);
+    assert_eq!(verdict.findings.author_proof(), proof);
+    let blank = text.replace("\r\nFrom:", "\r\nFrom \t:");
+    assert_ne!(blank, text);
+    let (fate, verdict) = judge.fate(&blank, None).await;
+    assert_eq!(verdict.findings.author_proof(), proof);
+    assert_eq!(fate, Fate::Filed(Decision::Inbox));
+    // Another one above it, which nobody signed.
+    let twice = format!("From : ceo@example.com\r\n{blank}");
+    let (_, verdict) = judge.fate(&twice, None).await;
+    assert_ne!(verdict.findings.author_proof(), proof);
+}
+
 /// The other mailbox hides none, and what can be read is still judged.
 #[tokio::test]
 async fn an_author_that_cannot_be_read_beside_another_goes_to_junk() {

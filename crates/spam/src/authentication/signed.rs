@@ -6,6 +6,7 @@ use std::task::{Context, Poll, Waker};
 
 use mail_auth_tab::arc::ArcError;
 use mail_auth_tab::dkim::DkimError;
+use mail_auth_tab::dkim::verify::is_name_of;
 use mail_auth_tab::dmarc::verify::DmarcParameters;
 use mail_auth_tab::stream::{MessageStream, StreamedMessage};
 use mail_auth_tab::{AuthenticatedMessage, DkimResult, Error, MessageAuthenticator, SpfOutput};
@@ -301,14 +302,16 @@ fn key_name(selector: &str, domain: &str) -> String {
 ///
 /// A name covers one field, the last first, and one more than there are
 /// covers none (RFC 6376, section 5.4.2): one put above the others is then
-/// covered by nothing. `fields` may read one the verifier does not, such as
-/// `From :`, which no signature covers.
+/// covered by nothing. `fields` may read one the verifier does not, such as one
+/// with a form feed before its colon, which no signature covers.
 fn covers(message: &AuthenticatedMessage<'_>, covered: &[String], name: &str) -> bool {
     let there = values(message.raw_headers(), name).count();
     let headers = message.headers().iter();
-    let is_one = |field: &[u8]| field.eq_ignore_ascii_case(name.as_bytes());
-    let seen = headers.filter(|(field, _)| is_one(field)).count();
-    let names = covered.iter().filter(|covered| is_one(covered.as_bytes()));
+    let seen = headers.filter(|(field, _)| is_name_of(field, name.as_bytes()));
+    let seen = seen.count();
+    let names = covered
+        .iter()
+        .filter(|covered| covered.eq_ignore_ascii_case(name));
     let names = names.count();
     seen == there && names > 0 && names >= there
 }
@@ -420,6 +423,45 @@ impl From<&DkimResult> for Outcome {
             DkimResult::PermError(_) => Self::PermError,
             DkimResult::TempError(_) => Self::TempError,
             DkimResult::None => Self::None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_signature_covers_the_fields_its_verifier_finds_and_no_more() {
+        for name in ["From", "List-Id"] {
+            for (fields, names, expected) in [
+                (&["N: a"][..], 1, true),
+                (&["N: a"], 0, false),
+                // One more, so that none can be added.
+                (&["N: a"], 2, true),
+                // RFC 6376, section 3.4.2, deletes these blanks.
+                (&["N : a"], 1, true),
+                (&["n \t : a"], 1, true),
+                (&["N: a", "N : b"], 1, false),
+                (&["N : b", "N: a"], 1, false),
+                (&["N : b", "N: a"], 2, true),
+                // The verifier takes it for another field, and some readers do not.
+                (&["N\x0c: a"], 1, false),
+                (&["N: a", "N\x0c: b"], 2, false),
+                (&["X: a"], 1, true),
+            ] {
+                let fields: Vec<String> = fields
+                    .iter()
+                    .map(|field| field.replace('N', name).replace('n', &name.to_lowercase()))
+                    .collect();
+                let text = format!("{}\r\nX-Other: c\r\n\r\nd\r\n", fields.join("\r\n"));
+                let mut stream = MessageStream::new().strict(false);
+                stream.write(text.as_bytes());
+                let read = stream.finish().expect("a header");
+                let covered = vec![name.to_lowercase(); names];
+                let found = covers(&read.message(), &covered, name);
+                assert_eq!(found, expected, "{text:?} under {names}");
+            }
         }
     }
 }
