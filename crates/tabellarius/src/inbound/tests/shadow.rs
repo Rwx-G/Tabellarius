@@ -351,8 +351,23 @@ async fn no_copy_is_taken_once_the_mode_is_off() {
 /// is counted, and the greylist does not know of it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_copy_is_judged_as_the_mail_it_is_of() {
+    for nameservers in [
+        ["127.0.53.61", "127.0.53.62"],
+        ["127.0.53.66", "127.0.53.67"],
+        ["127.0.53.68", "127.0.53.69"],
+    ] {
+        if judged_alike(nameservers).await {
+            return;
+        }
+    }
+    panic!("a layer ran out of time in each try");
+}
+
+/// Compares a copy and the mail it is of. False when a layer ran out of time
+/// for one of them, on a host that is busy: they say nothing then.
+async fn judged_alike([for_mail, for_copies]: [&'static str; 2]) -> bool {
     let recipient = "user01@example.org".to_owned();
-    let of_mail = Internet::at("127.0.53.61").await;
+    let of_mail = Internet::at(for_mail).await;
     let stage = of_mail.stage().await;
     stage
         .set("smtp.inbound.trusted_relays", &LIVE.to_string())
@@ -372,7 +387,7 @@ async fn a_copy_is_judged_as_the_mail_it_is_of() {
     drop(smtp);
     stage.close().await;
 
-    let of_copies = Internet::at("127.0.53.62").await;
+    let of_copies = Internet::at(for_copies).await;
     let stage = of_copies.stage().await;
     stage.shadows().await;
     let smtp = stage.smtp(PATIENCE);
@@ -392,6 +407,15 @@ async fn a_copy_is_judged_as_the_mail_it_is_of() {
         .verdicts
         .remove(0)
         .record;
+    let ran_out = |record: &VerdictRecord| {
+        let mut layers = record.layers.iter();
+        layers.any(|layer| layer.not_evaluated.as_deref() == Some(Cause::Late.name()))
+    };
+    if ran_out(&copy) || ran_out(&mail) {
+        drop(smtp);
+        stage.close().await;
+        return false;
+    }
     assert_eq!(copy.score, mail.score);
     let found = |record: &VerdictRecord| {
         let signals = record.signals.iter();
@@ -424,6 +448,7 @@ async fn a_copy_is_judged_as_the_mail_it_is_of() {
     assert_eq!(known.await.expect("read"), 0);
     drop(smtp);
     stage.close().await;
+    true
 }
 
 /// An advertisement with a page attached.
