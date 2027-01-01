@@ -24,7 +24,8 @@ use std::time::Duration;
 
 use memory::private_memory;
 use peers::{
-    END, Gate, MAIL_HOST, Net, Peer, Say, der, message, name, nobody_signs, registry, shows, token,
+    END, Gate, MAIL_HOST, Net, Peer, Say, Shake, der, message, name, nobody_signs, registry, shows,
+    token,
 };
 use tabellarius_crypto::sha256;
 use tabellarius_dns::rdata::{MX, TLSA};
@@ -42,9 +43,9 @@ use tabellarius_types::dkim::DkimKeyType;
 use tabellarius_types::host::DomainName;
 use tabellarius_types::limits::{
     DKIM_SIGNATURE_MAX_BYTES, DNS_ANSWER_MAX_BYTES, DNS_ANSWER_RECORDS_MAX, GLIBC_MALLOC_ARENAS,
-    MTA_STS_FAILURE_MAX_CHARS, OUTBOUND_ANSWER_TEXT_MAX_BYTES, OUTBOUND_ATTEMPT_ROWS_BYTES,
-    OUTBOUND_RECIPIENTS_MAX, OUTBOUND_SIGNING_BYTES, OUTBOUND_SIGNINGS_MAX,
-    OUTBOUND_SPOOL_MEMORY_PER_MESSAGE_BYTES, OUTBOUND_TRANSACTION_BYTES,
+    MTA_STS_FAILURE_MAX_CHARS, OUTBOUND_ADDRESSES_PER_TRY_MAX, OUTBOUND_ANSWER_TEXT_MAX_BYTES,
+    OUTBOUND_ATTEMPT_ROWS_BYTES, OUTBOUND_RECIPIENTS_MAX, OUTBOUND_SIGNING_BYTES,
+    OUTBOUND_SIGNINGS_MAX, OUTBOUND_SPOOL_MEMORY_PER_MESSAGE_BYTES, OUTBOUND_TRANSACTION_BYTES,
     OUTBOUND_TRANSACTIONS_BYTES, OUTBOUND_TRANSACTIONS_MAX, SENDING_DOMAIN_MAX_LEN,
     TRUST_ANCHORS_BYTES,
 };
@@ -76,18 +77,27 @@ const HELD_UP: Duration = Duration::from_secs(3);
 /// What a server says at most in one reply.
 const LONGEST_ID: usize = 4_000;
 
-/// The servers of every domain: one that puts each recipient off, then one that
-/// takes or refuses them, and has the message once it is told.
-const SERVERS: [(u16, IpAddr); 2] = [
-    (1, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
-    (2, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))),
-];
+/// The servers of every domain by their preference, each with as many addresses:
+/// one whose handshakes all fail, then one that puts each recipient off, and one
+/// that takes or refuses them, and has the message once it is told. An attempt
+/// goes to no more addresses than these.
+const SERVERS: [(u16, usize); 3] = [(1, OUTBOUND_ADDRESSES_PER_TRY_MAX - 2), (2, 1), (3, 1)];
+
+/// The addresses of the server with this preference, which the third byte has.
+fn addresses(preference: u16, count: usize) -> Vec<IpAddr> {
+    let [_, server] = preference.to_be_bytes();
+    let all = (1..=count).map(|number| {
+        let number = u8::try_from(number).expect("few");
+        Ipv4Addr::new(192, 0, server, number).into()
+    });
+    all.collect()
+}
 
 /// Reads at once, more than the store has connections for.
 const READS: usize = 64;
 
 /// Where the servers are, and the TLSA records of each.
-struct ToTheServers([SocketAddr; 2], Vec<TLSA>);
+struct ToTheServers([SocketAddr; 3], Vec<TLSA>);
 
 /// As many records as an answer has, and as long: the last one vouches for the
 /// certificate with this `digest`, and the others could vouch for another.
@@ -128,12 +138,12 @@ impl Network for ToTheServers {
     }
 
     async fn addresses_of(&self, host: &DomainName) -> HostAddresses {
-        let of = |(preference, _): &&(u16, IpAddr)| {
+        let of = |(preference, _): &&(u16, usize)| {
             host.as_str().starts_with(&format!("mx{preference}."))
         };
-        let server = SERVERS.iter().find(of).expect("one of them");
+        let &(preference, count) = SERVERS.iter().find(of).expect("one of them");
         HostAddresses {
-            found: vec![server.1],
+            found: addresses(preference, count),
             missing: None,
         }
     }
@@ -167,7 +177,9 @@ impl Network for ToTheServers {
     }
 
     async fn connect(&self, to: IpAddr, _: Option<IpAddr>) -> io::Result<TcpStream> {
-        let at = SERVERS.iter().position(|(_, address)| *address == to);
+        let at = SERVERS
+            .iter()
+            .position(|&(preference, count)| addresses(preference, count).contains(&to));
         let server = self.0[at.expect("one of them")];
         TcpSocket::new_v4()?.connect(server).await
     }
@@ -218,6 +230,7 @@ async fn serve_mail(root: &Path) {
         let is_recipient = line.starts_with("RCPT");
         is_recipient.then(|| Say::Reply(later.clone()))
     });
+    let fails = Peer::new(&offers).with(tls.clone().by_length(Shake::Cut, Shake::Cut));
     let holds = Peer::new(&offers).with(tls);
     let of_the_last = format!("<{}r", OUTBOUND_RECIPIENTS_MAX - 1);
     // Each connection has come to its last recipient, or not.
@@ -241,7 +254,7 @@ async fn serve_mail(root: &Path) {
     };
     let net = Net::default();
     let mut ports = Vec::new();
-    for (peer, holds) in [(puts_off, false), (holds, true)] {
+    for (peer, holds) in [(fails, false), (puts_off, false), (holds, true)] {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await;
         let listener = listener.expect("bound");
         ports.push(
@@ -389,10 +402,10 @@ async fn measure(root: &Path) {
         .split(' ')
         .map(|number| number.parse().expect("a number"))
         .collect();
-    let digest = ports[2..].iter().map(|&byte| byte.try_into());
+    let digest = ports[SERVERS.len()..].iter().map(|&byte| byte.try_into());
     let digest: Result<Vec<u8>, _> = digest.collect();
     let records = largest_records(digest.expect("bytes"));
-    let servers_at = [ports[0], ports[1]].map(|port| (Ipv4Addr::LOCALHOST, port).into());
+    let servers_at = [ports[0], ports[1], ports[2]].map(|port| (Ipv4Addr::LOCALHOST, port).into());
 
     let store = open(root).await;
     let clock = Arc::new(tabellarius_types::ManualClock::new(
@@ -405,6 +418,7 @@ async fn measure(root: &Path) {
     let worker = Delivery::new(
         Arc::clone(&store),
         Arc::clone(&outbound),
+        Arc::default(),
         Arc::clone(&clock_of_all),
         ClientTls::new(Arc::new(PolicyText::default), clock_of_all),
         ToTheServers(servers_at, records),
@@ -461,7 +475,9 @@ async fn measure(root: &Path) {
     println!("{held} bytes for each attempt, {OUTBOUND_TRANSACTION_BYTES} reserved");
     // The addresses of the recipients alone.
     assert!(held > 30_000, "nothing was measured");
-    assert!(held <= OUTBOUND_TRANSACTION_BYTES, "{held}");
+    // Before the reserve is passed.
+    let most = OUTBOUND_TRANSACTION_BYTES - OUTBOUND_TRANSACTION_BYTES / 32;
+    assert!(held <= most, "{held} bytes of {most}");
     assert_eq!(
         OUTBOUND_TRANSACTIONS_BYTES,
         OUTBOUND_TRANSACTIONS_MAX as u64

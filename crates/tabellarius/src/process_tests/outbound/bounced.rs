@@ -13,7 +13,7 @@ use super::super::submission::{self, Desk};
 use super::sent::{LOG, OVER_TLS, let_it_leave, queue, read, records, taken, text_of};
 use super::*;
 
-fn delivery(number: u64) -> DeliveryId {
+pub(super) fn delivery(number: u64) -> DeliveryId {
     DeliveryId::from_allocated(NonZeroU64::new(number).expect("from 1"))
 }
 

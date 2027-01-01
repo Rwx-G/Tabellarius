@@ -10,11 +10,11 @@ use tabellarius_dns::{Dane, Undecided};
 use tabellarius_fetch::{FailureKind, Found as Policy, KeptPolicy};
 use tabellarius_queue::{
     Answer, AnsweredCommand, AppliedPolicy, Attempt as AttemptRow, AttemptDetail, AttemptResult,
-    Claim, OwnCause, PolicyMode, Protection, QueueError, Reply, TlsFailure, TlsFailureKind,
-    record_attempts,
+    Claim, FallbackCause, OwnCause, PolicyMode, Protection, QueueError, Reply, TlsFailure,
+    TlsFailureKind, TlsFallback, TlsWay, record_attempts,
 };
 use tabellarius_store::{JOURNAL_COMMIT_INTERVAL, StoreError};
-use tabellarius_tls::{TrustAnchors, UsableRecords};
+use tabellarius_tls::{Groups, TrustAnchors, UsableRecords};
 use tabellarius_types::host::DomainName;
 use tabellarius_types::id::DeliveryId;
 use tabellarius_types::limits::{
@@ -28,9 +28,10 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{sleep, timeout};
 
 use super::connections::{Connection, Found, Place, Way};
+use super::order::{Fault, Order, groups_of};
 use super::release::release;
 use super::route::{Group, Network, Nowhere, Route, Server};
-use super::session::{ClientSession, Deadline, Failure, NotOpened, Opening, Verdict};
+use super::session::{ClientSession, Deadline, Failure, NotOpened, Opening, Transaction, Verdict};
 use super::signing::Outgoing;
 use super::transport::{Asked, Basis, Choice, Demands, Known, Tlsa, Unmet, decide};
 use super::{Event, Shared};
@@ -89,11 +90,11 @@ impl Standing {
     }
 
     /// Notes `answer`. What a server said is not forgotten for a reason of our
-    /// own: that none of the others was reached tells less.
+    /// own, and no reason is for one that took no connection, which tells less.
     fn put_off(&mut self, answer: Answer) {
         if matches!(
             (&self.later, &answer),
-            (Some(Answer::Reply(_)), Answer::Own(_))
+            (Some(Answer::Reply(_)), Answer::Own(_)) | (Some(_), Answer::Own(OwnCause::NotReached))
         ) {
             return;
         }
@@ -105,9 +106,17 @@ impl Standing {
 /// it. The rows of the recipients are made when they are written.
 struct Dialed {
     detail: AttemptDetail,
-    /// The recipients that were left, by index. One without an answer of its own
-    /// has that of `detail`, or else the one that decided.
-    recipients: Vec<(usize, Option<Answer>)>,
+    recipients: Concerned,
+}
+
+/// The recipients that were left when an address was tried, by index.
+enum Concerned {
+    /// Each has the answer for the address. The addresses that failed one after
+    /// the other share their list, for there can be many.
+    Alike(Arc<[usize]>),
+    /// One without an answer of its own has that for the address, or else the one
+    /// that decided.
+    Each(Vec<(usize, Option<Answer>)>),
 }
 
 /// How a server was used.
@@ -129,6 +138,67 @@ struct Records {
 struct Terms {
     demands: Demands,
     policy: AppliedPolicy,
+    way: TlsWay,
+    /// Since when the server is remembered by this way once the way worked, if it
+    /// is to be: the time of the handshake that failed.
+    learned_at_unix_ms: Option<i64>,
+}
+
+/// A connection that gave no session.
+struct Missed<S> {
+    tried: Tried,
+    /// Why the recipients wait, if nothing else reaches the address.
+    reason: Answer,
+    place: Place<S>,
+    /// Why not. None when there was no connection.
+    failure: Option<Failure>,
+    fault: Option<Fault>,
+}
+
+impl<S> Missed<S> {
+    /// Whether `way` failed, by which the server is remembered: nothing says so
+    /// that would have come whatever the way.
+    fn speaks_against(&self, way: TlsWay) -> bool {
+        match (way, &self.failure) {
+            (TlsWay::Classical(FallbackCause::Memory), _) => self.fault.is_some(),
+            (TlsWay::Plaintext(FallbackCause::Memory), Some(Failure::Refused(reply))) => {
+                reply.command != AnsweredCommand::Connect
+            }
+            (TlsWay::Plaintext(FallbackCause::Memory), failure) => failure.is_some(),
+            (
+                TlsWay::Offered
+                | TlsWay::Classical(FallbackCause::Failure)
+                | TlsWay::Plaintext(FallbackCause::Failure),
+                _,
+            ) => false,
+        }
+    }
+}
+
+/// What the first thing said in a session without TLS, after TLS failed, shows of
+/// its server.
+#[derive(Clone, Copy)]
+enum Lesson {
+    /// It can be had so.
+    Works,
+    /// It cannot, though it is remembered by that.
+    Fails,
+}
+
+impl Lesson {
+    /// That of `sent` over a connection made by `way`, if there is one: the first
+    /// transaction of the session, or one after none whose sender was taken.
+    fn of(sent: &Transaction, way: TlsWay) -> Option<Self> {
+        match way {
+            TlsWay::Plaintext(_) if sent.took_sender => Some(Self::Works),
+            TlsWay::Plaintext(FallbackCause::Memory)
+                if sent.broken.is_some() || sent.verdicts.iter().any(is_of_sender) =>
+            {
+                Some(Self::Fails)
+            }
+            TlsWay::Offered | TlsWay::Classical(_) | TlsWay::Plaintext(_) => None,
+        }
+    }
 }
 
 /// What a server was to the attempt.
@@ -141,8 +211,6 @@ enum Tried {
 pub(super) struct Attempt<'a, N: Network> {
     shared: &'a Arc<Shared<N>>,
     claim: &'a Claim,
-    /// Whether a handshake failed.
-    has_failed: bool,
     /// Whether DNSSEC proves which servers the domain has.
     is_secure: bool,
     /// The names of the domain a certificate may have under DANE.
@@ -202,7 +270,6 @@ impl<'a, N: Network> Attempt<'a, N> {
         Self {
             shared,
             claim,
-            has_failed: false,
             is_secure: false,
             names: Arc::default(),
             servers: Vec::new(),
@@ -509,7 +576,6 @@ impl<'a, N: Network> Attempt<'a, N> {
     fn choose(&self, server: &DomainName, records: &Records) -> Choice {
         decide(Known {
             requirement: self.claim.tls,
-            has_failed: self.has_failed,
             is_secure: self.is_secure,
             tlsa: &records.tlsa,
             asked: self.asked_of(server),
@@ -530,6 +596,8 @@ impl<'a, N: Network> Attempt<'a, N> {
                 Basis::MtaSts(_) => self.policy.clone(),
             },
             demands,
+            way: TlsWay::Offered,
+            learned_at_unix_ms: None,
         }
     }
 
@@ -547,6 +615,7 @@ impl<'a, N: Network> Attempt<'a, N> {
             mx: server.name.to_string(),
             address: None,
             source: None,
+            way: TlsWay::Offered,
             protection: Protection::Undecided,
             policy: match unmet.is_of_records() {
                 true => records.policy.clone(),
@@ -560,17 +629,26 @@ impl<'a, N: Network> Attempt<'a, N> {
     }
 
     /// Notes `answer` for the recipients that are left, and returns them.
-    fn put_off_all(&mut self, answer: &Answer) -> Vec<(usize, Option<Answer>)> {
-        let left = self.standings.iter_mut().enumerate();
-        let left = left.filter(|(_, standing)| standing.ended.is_none());
-        let put_off = left.map(|(index, standing)| {
-            standing.put_off(answer.clone());
-            (index, None)
-        });
-        put_off.collect()
+    fn put_off_all(&mut self, answer: &Answer) -> Concerned {
+        let left = self.left();
+        for &index in left.iter() {
+            self.standings[index].put_off(answer.clone());
+        }
+        Concerned::Alike(left)
     }
 
-    fn push(&mut self, detail: AttemptDetail, recipients: Vec<(usize, Option<Answer>)>) {
+    /// The recipients that are left.
+    fn left(&self) -> Arc<[usize]> {
+        let left = self.standings.iter().enumerate();
+        let left = left.filter(|(_, standing)| standing.ended.is_none());
+        let left: Vec<usize> = left.map(|(index, _)| index).collect();
+        match self.dialed.last().map(|last| &last.recipients) {
+            Some(Concerned::Alike(last)) if **last == *left => Arc::clone(last),
+            _ => left.into(),
+        }
+    }
+
+    fn push(&mut self, detail: AttemptDetail, recipients: Concerned) {
         self.dialed.push(Dialed { detail, recipients });
     }
 
@@ -630,7 +708,7 @@ impl<'a, N: Network> Attempt<'a, N> {
             drop(policy);
             choice = self.choose(&server.name, &records);
         }
-        let terms = match choice {
+        let mut terms = match choice {
             Choice::Go(demands) => self.terms(demands, &records),
             Choice::Leave(unmet) => {
                 self.leave(server, &records, unmet);
@@ -640,6 +718,8 @@ impl<'a, N: Network> Attempt<'a, N> {
             Choice::Ask => return Ok(Tried::Server),
         };
         self.has_unreachable |= server.has_unreachable;
+        let (mut order, first) = self.begin_order(&server.name, &terms).await;
+        terms.way = first;
         let addresses = server.ways((self.shared.site.sources)());
         let mut ways: Vec<Way> = addresses
             .into_iter()
@@ -648,6 +728,7 @@ impl<'a, N: Network> Attempt<'a, N> {
                 address,
                 source,
                 transport: terms.demands.transport.clone(),
+                groups: groups_of(first),
                 may_be_ourselves: self.is_hosted,
             })
             .collect();
@@ -680,28 +761,121 @@ impl<'a, N: Network> Attempt<'a, N> {
         if self.message().await?.is_none() {
             return Ok(Tried::Server);
         }
-        for way in ways {
+        for (at, way) in ways.into_iter().enumerate() {
             if !self.may_go_on() {
                 break;
             }
-            // What came of the one before may have changed it.
-            let Choice::Go(demands) = self.choose(&server.name, &records) else {
-                break;
-            };
-            let terms = self.terms(demands, &records);
+            if at > 0 {
+                (order, terms.way) = self.begin_order(&server.name, &terms).await;
+                terms.learned_at_unix_ms = None;
+            }
             self.addresses += 1;
-            let transport = terms.demands.transport.clone();
-            let way = Way { transport, ..way };
-            match self.open(way, &terms, place).await {
-                Ok(connection) => {
-                    self.hand_over(connection, &terms, has_next).await?;
-                    return Ok(Tried::Server);
+            // Why each way failed, which is of no account once one does not.
+            let mut reasons = Vec::new();
+            loop {
+                let way = Way {
+                    groups: groups_of(terms.way),
+                    ..way.clone()
+                };
+                let missed = match self.open(way, &terms, place).await {
+                    Ok(connection) => {
+                        let protection = connection.session.protection();
+                        if matches!(protection, Protection::Tls { .. }) {
+                            let way = TlsFallback::Classical;
+                            self.learn(&server.name, way, &terms).await;
+                            if terms.way == TlsWay::Offered && order.is_known_without_tls() {
+                                self.forget(&server.name).await;
+                            }
+                        }
+                        self.hand_over(connection, &terms, has_next).await?;
+                        return Ok(Tried::Server);
+                    }
+                    Err(missed) => missed,
+                };
+                if missed.speaks_against(terms.way) {
+                    self.forget(&server.name).await;
                 }
-                Err((Tried::Ourselves, _)) => return Ok(Tried::Ourselves),
-                Err((Tried::Server, given_back)) => place = given_back,
+                if matches!(missed.tried, Tried::Ourselves) {
+                    // What failed before may be why it is taken for this one.
+                    for reason in &reasons {
+                        self.put_off_all(reason);
+                    }
+                    return Ok(Tried::Ourselves);
+                }
+                place = missed.place;
+                reasons.push(missed.reason);
+                let next = missed.fault.and_then(|fault| order.after(fault));
+                let Some(next) = next.filter(|_| !self.deadline.is_over()) else {
+                    break;
+                };
+                terms.way = next;
+                let is_kept = match next {
+                    TlsWay::Offered => false,
+                    TlsWay::Classical(_) => true,
+                    TlsWay::Plaintext(_) => order.is_version_refused(),
+                };
+                let now = self.shared.clock.now_unix_ms();
+                terms.learned_at_unix_ms = is_kept.then_some(now);
+            }
+            for reason in &reasons {
+                self.put_off_all(reason);
             }
         }
         Ok(Tried::Server)
+    }
+
+    /// The order of the connections to an address of `server`, for a message that
+    /// goes there as `terms` ask, and what the first one is made with.
+    async fn begin_order(&self, server: &DomainName, terms: &Terms) -> (Order, TlsWay) {
+        let Shared {
+            store,
+            clock,
+            tls,
+            fallbacks,
+            ..
+        } = &**self.shared;
+        let read = fallbacks.read(store, server, clock.now_unix_ms()).await;
+        let remembered = read.unwrap_or_else(|error| {
+            let message = self.claim.message;
+            tracing::error!(%message, %error, "what a mail server is remembered by cannot be read");
+            None
+        });
+        let allows_plaintext = terms.demands.transport.allows_plaintext;
+        let offer = tls.offer(Groups::AsSet, allows_plaintext);
+        let has_post_quantum = offer.is_ok_and(|offer| offer.has_post_quantum());
+        Order::begin(remembered, allows_plaintext, has_post_quantum)
+    }
+
+    /// Learns `lesson` of `server`, from a session as `terms` ask.
+    async fn learn_plaintext(&self, server: &DomainName, lesson: Lesson, terms: &Terms) {
+        match lesson {
+            Lesson::Works => self.learn(server, TlsFallback::Plaintext, terms).await,
+            Lesson::Fails => self.forget(server).await,
+        }
+    }
+
+    /// Remembers `server` by `way`, if `terms` have it learned.
+    async fn learn(&self, server: &DomainName, way: TlsFallback, terms: &Terms) {
+        let Some(since) = terms.learned_at_unix_ms else {
+            return;
+        };
+        let Shared {
+            store, fallbacks, ..
+        } = &**self.shared;
+        if let Err(error) = fallbacks.remember(store, server, way, since).await {
+            let message = self.claim.message;
+            tracing::error!(%message, %error, "a mail server may not be remembered by what reached it");
+        }
+    }
+
+    async fn forget(&self, server: &DomainName) {
+        let Shared {
+            store, fallbacks, ..
+        } = &**self.shared;
+        if let Err(error) = fallbacks.forget(store, server).await {
+            let message = self.claim.message;
+            tracing::error!(%message, %error, "what a mail server is remembered by may not be forgotten");
+        }
     }
 
     /// The message, which is read when a server has room for it. Without one
@@ -729,14 +903,14 @@ impl<'a, N: Network> Attempt<'a, N> {
         Ok(self.message.clone())
     }
 
-    /// Opens a session by `way`, which is as `terms` ask. What fails is noted
+    /// Opens a session by `way`, which is as `terms` ask. What fails is recorded
     /// for the recipients that are left, and returned with what the server is.
     async fn open(
         &mut self,
         way: Way,
         terms: &Terms,
         place: Place<N::Stream>,
-    ) -> Result<Connection<N::Stream>, (Tried, Place<N::Stream>)> {
+    ) -> Result<Connection<N::Stream>, Missed<N::Stream>> {
         let Shared {
             network, site, tls, ..
         } = &**self.shared;
@@ -745,13 +919,14 @@ impl<'a, N: Network> Attempt<'a, N> {
             .deadline
             .within(OUTBOUND_CONNECT_TIMEOUT, connecting)
             .await;
-        let (answer, failure, protection, tls) = match connected {
+        let (answer, failure, protection, tls, fault) = match connected {
             Some(Ok(stream)) => {
                 self.is_connected = true;
                 let opening = Opening {
                     mail_host: &site.mail_host,
                     server: &way.server,
                     transport: &way.transport,
+                    groups: way.groups,
                     tls,
                     may_be_ourselves: way.may_be_ourselves,
                 };
@@ -769,6 +944,7 @@ impl<'a, N: Network> Attempt<'a, N> {
                             failure,
                             protection,
                             tls,
+                            fault,
                         } = *not_opened;
                         let answer = match (&tls, terms.demands.basis.unmet()) {
                             // The policy has the message wait, whatever words
@@ -778,36 +954,40 @@ impl<'a, N: Network> Attempt<'a, N> {
                             }
                             _ => failure.clone().into_answer(),
                         };
-                        (answer, failure, protection, tls)
+                        (answer, Some(failure), protection, tls, fault)
                     }
                 }
             }
             Some(Err(_)) | None => (
                 Answer::Own(OwnCause::NotReached),
-                Failure::Lost,
+                None,
                 Protection::Undecided,
+                None,
                 None,
             ),
         };
-        (site.happened)(Event::Connected(&protection));
-        self.has_failed |= matches!(protection, Protection::Failed { .. });
+        (site.happened)(Event::Connected(&protection, terms.way));
         // What a server calls itself may come from who stands between, and ends
         // no message that is not to be trusted to them.
-        let tried = match failure == Failure::Ourselves && way.transport.allows_plaintext {
+        let tried = match failure == Some(Failure::Ourselves) && way.transport.allows_plaintext {
             true => Tried::Ourselves,
             false => Tried::Server,
         };
-        let recipients = match tried {
-            Tried::Server => self.put_off_all(&answer),
-            Tried::Ourselves => {
-                let left = self.standings.iter().enumerate();
-                let left = left.filter(|(_, standing)| standing.ended.is_none());
-                left.map(|(index, _)| (index, None)).collect()
+        let reason = match &failure {
+            Some(Failure::Refused(reply)) if is_plaintext(terms.way) && is_early(reply) => {
+                Answer::Own(OwnCause::TlsFailed)
             }
+            _ => answer.clone(),
         };
         let detail = self.detail(&way, terms, protection, tls, Some(answer));
-        self.push(detail, recipients);
-        Err((tried, place))
+        self.push(detail, Concerned::Alike(self.left()));
+        Err(Missed {
+            tried,
+            reason,
+            place,
+            failure,
+            fault,
+        })
     }
 
     /// What is known of an address that was connected to by `way`, as `terms`
@@ -831,6 +1011,7 @@ impl<'a, N: Network> Attempt<'a, N> {
             mx: way.server.to_string(),
             address: Some(way.address),
             source: way.source,
+            way: terms.way,
             protection,
             policy: terms.policy.clone(),
             failure,
@@ -866,7 +1047,9 @@ impl<'a, N: Network> Attempt<'a, N> {
             let of_one_path = left.iter().filter(|index| Some(path_of(index)) == path);
             let chosen: Vec<usize> = of_one_path.copied().collect();
             let session = &mut connection.session;
+            let may_want_tls = is_plaintext(terms.way) && !session.has_taken_sender();
             let sent = session.send(&message, &chosen, &mut self.deadline).await;
+            let lesson = Lesson::of(&sent, terms.way).filter(|_| may_want_tls);
             let took_sender = session.is_in_transaction() || sent.was_sent;
             let is_over = self.deadline.is_over();
             let is_put_off = |verdict: &Verdict| matches!(verdict, Verdict::Later(_));
@@ -886,28 +1069,36 @@ impl<'a, N: Network> Attempt<'a, N> {
                     self.addresses += usize::from(is_reused);
                     self.is_connected = true;
                     let protection = connection.session.protection().clone();
+                    (self.shared.site.happened)(Event::Connected(&protection, terms.way));
                     // Without a policy nobody asked for more.
                     let shortfall = connection.session.shortfall();
                     let shortfall = shortfall.filter(|_| terms.demands.basis != Basis::Nothing);
                     let shortfall = shortfall.cloned();
                     let way = &connection.way;
                     let detail = self.detail(way, terms, protection, shortfall, None);
-                    self.push(detail, Vec::new());
+                    self.push(detail, Concerned::Each(Vec::new()));
                     *dialed.insert(self.dialed.len() - 1)
                 }
             };
             connection.used += 1;
-            (self.shared.site.happened)(Event::Connected(connection.session.protection()));
             for (index, verdict) in chosen.into_iter().zip(sent.verdicts) {
-                let answer = self.note(index, verdict, sent.was_sent);
-                if !self.standings[index].waits_for_turn {
-                    self.dialed[row].recipients.push((index, answer));
+                let answer = self.note(index, verdict, sent.was_sent, may_want_tls);
+                if let Concerned::Each(each) = &mut self.dialed[row].recipients
+                    && !self.standings[index].waits_for_turn
+                {
+                    each.push((index, answer));
                 }
             }
+            let server = connection.way.server.clone();
             let mut kept = Some(connection);
             let goes_on = has_next && self.may_go_on();
             self.is_unasked |= has_next && !goes_on;
             self.settle(goes_on, &mut kept).await?;
+            // Not before: until the results are committed a restart sends the
+            // message again.
+            if let Some(lesson) = lesson {
+                self.learn_plaintext(&server, lesson, terms).await;
+            }
             // Gone when the results could not be committed at once.
             let Some(next) = kept else {
                 return Ok(Used::Well);
@@ -945,10 +1136,22 @@ impl<'a, N: Network> Attempt<'a, N> {
 
     /// Notes what a transaction gave the recipient `index`, and returns it when
     /// that does not decide.
-    fn note(&mut self, index: usize, verdict: Verdict, was_sent: bool) -> Option<Answer> {
+    fn note(
+        &mut self,
+        index: usize,
+        verdict: Verdict,
+        was_sent: bool,
+        may_want_tls: bool,
+    ) -> Option<Answer> {
         let standing = &mut self.standings[index];
         standing.waits_for_turn = false;
         match verdict {
+            Verdict::Refused(Answer::Reply(reply)) | Verdict::Later(Failure::Refused(reply))
+                if may_want_tls && is_early(&reply) =>
+            {
+                standing.put_off(Answer::Own(OwnCause::TlsFailed));
+                Some(Answer::Reply(reply))
+            }
             Verdict::Delivered(reply) => {
                 standing.ended = Some(AttemptResult::Delivered(Answer::Reply(reply)));
                 None
@@ -1088,8 +1291,15 @@ impl<'a, N: Network> Attempt<'a, N> {
         if dialed.is_empty() || !standings.iter().any(|standing| standing.is_committed) {
             return;
         }
-        for Dialed { detail, .. } in &dialed {
-            (self.shared.site.happened)(Event::Judged(detail));
+        for (at, Dialed { detail, .. }) in dialed.iter().enumerate() {
+            // The last connection to an address says how the server was had.
+            let next = dialed.get(at + 1).map(|next| &next.detail);
+            let is_followed = next.is_some_and(|next| {
+                detail.address.is_some() && (&next.mx, next.address) == (&detail.mx, detail.address)
+            });
+            if !is_followed {
+                (self.shared.site.happened)(Event::Judged(detail));
+            }
         }
         let message = self.claim.message;
         let wanted = bytes_of(&standings, &dialed);
@@ -1112,6 +1322,10 @@ impl<'a, N: Network> Attempt<'a, N> {
                 // It is given back with the last row.
                 let _held = &room;
                 let (of, standings) = (of.clone(), Arc::clone(&standings));
+                let recipients = match recipients {
+                    Concerned::Alike(all) => all.iter().map(|&index| (index, None)).collect(),
+                    Concerned::Each(each) => each,
+                };
                 recipients.into_iter().filter_map(move |(index, answer)| {
                     let standing = &standings[index];
                     let (delivery, tried) = of[index];
@@ -1135,6 +1349,30 @@ impl<'a, N: Network> Attempt<'a, N> {
     }
 }
 
+/// Whether `way` is without TLS, which failed before.
+fn is_plaintext(way: TlsWay) -> bool {
+    matches!(way, TlsWay::Plaintext(_))
+}
+
+/// Whether `reply` is to what comes before the recipients. From a server that took
+/// no mail yet over a connection made without TLS because TLS failed, a refusal
+/// there may be for that alone, and ends no message.
+fn is_early(reply: &Reply) -> bool {
+    matches!(
+        reply.command,
+        AnsweredCommand::Hello | AnsweredCommand::MailFrom
+    )
+}
+
+/// Whether `verdict` is what the server said of the sender.
+fn is_of_sender(verdict: &Verdict) -> bool {
+    matches!(
+        verdict,
+        Verdict::Refused(Answer::Reply(reply)) | Verdict::Later(Failure::Refused(reply))
+            if reply.command == AnsweredCommand::MailFrom
+    )
+}
+
 /// What `policy`, that of the domain, asks of `server`. Without one it could not
 /// be told.
 fn asked(policy: Option<&Policy>, server: &DomainName) -> Asked {
@@ -1148,10 +1386,11 @@ fn bytes_of(standings: &[Standing], dialed: &[Dialed]) -> usize {
         Some(result.answer())
     });
     let said = dialed.iter().flat_map(|one| {
-        let of_each = one
-            .recipients
-            .iter()
-            .filter_map(|(_, answer)| answer.as_ref());
+        let of_each = match &one.recipients {
+            Concerned::Alike(_) => &[][..],
+            Concerned::Each(each) => each,
+        };
+        let of_each = of_each.iter().filter_map(|(_, answer)| answer.as_ref());
         one.detail.answer.iter().chain(of_each)
     });
     let mut last: Option<&Arc<Reply>> = None;
@@ -1185,7 +1424,10 @@ fn bytes_of(standings: &[Standing], dialed: &[Dialed]) -> usize {
             + detail.mx.len()
             + of_policy
             + reasons
-            + size_of_val(one.recipients.as_slice())
+            + match &one.recipients {
+                Concerned::Alike(all) => size_of_val(&**all),
+                Concerned::Each(each) => size_of_val(each.as_slice()),
+            }
     });
     bytes + of_dialed.sum::<usize>()
 }

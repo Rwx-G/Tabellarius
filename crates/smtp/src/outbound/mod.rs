@@ -39,6 +39,22 @@
 //! alert, and [`Network::ready`] has the first attempt wait for its first check,
 //! or the second one when that fails.
 //!
+//! # A handshake that fails
+//!
+//! The first message of the hybrid key exchange is longer than some servers and
+//! some of what stands before them let through, and some servers know no TLS that
+//! is still safe. After a handshake that failed a server is connected to again
+//! with classical groups alone, and after that in plaintext, where [`decide`]
+//! allowed it before the first connection: [`Fault`] says which failure has which
+//! of them, and each comes once. What reached the server is remembered
+//! ([`TlsFallbacks`]), plaintext only if the server itself refused the version:
+//! whoever cuts a handshake has the mail of that attempt in plaintext, and not
+//! that of a week.
+//!
+//! A server that wants no session or no sender without TLS, after TLS with it
+//! failed, ends no message: this server has the fault as much. Once it took a
+//! sender, what it says of the next one counts as it always does.
+//!
 //! # At least once
 //!
 //! What a server said is committed before its connection does anything else. A
@@ -93,6 +109,7 @@ mod command;
 mod connections;
 mod internet;
 mod kept;
+mod order;
 mod release;
 mod route;
 mod session;
@@ -104,7 +121,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tabellarius_queue::{
-    AttemptDetail, AttemptResult, Claim, Outbound, Protection, WaitingRecipients,
+    AttemptDetail, AttemptResult, Claim, Outbound, Protection, TlsFallbacks, TlsWay,
+    WaitingRecipients,
 };
 use tabellarius_store::{Store, StoreError};
 use tabellarius_tls::ClientTls;
@@ -129,6 +147,7 @@ use connections::{Connection, Connections};
 
 pub use internet::Internet;
 pub use kept::KeptInQueue;
+pub use order::Fault;
 pub use release::{Receiver, ReleaseError, ReturnPath, Unsigned};
 pub use route::{Network, Nowhere, Route, Sources};
 pub use session::{ClientSession, Deadline, Failure, NotOpened, Opening, Transaction, Verdict};
@@ -150,8 +169,8 @@ pub enum Event<'a> {
     /// identity has it, and that is committed.
     Suppressed,
     /// An address was connected to, or a message went over a connection that
-    /// was there, and this is how it was protected.
-    Connected(&'a Protection),
+    /// was there, and this is how it was protected, and what it was made with.
+    Connected(&'a Protection, TlsWay),
     /// A message whose author this server vouches for is about to leave with
     /// these.
     Signed(Signatures),
@@ -201,6 +220,8 @@ struct Shared<N: Network> {
     network: N,
     site: Site,
     connections: Arc<Connections<N::Stream>>,
+    /// What reached the servers that TLS did not.
+    fallbacks: Arc<TlsFallbacks>,
     /// The room for the rows of the attempts that wait for the journal, in
     /// bytes.
     rows: Arc<Semaphore>,
@@ -266,6 +287,7 @@ impl<N: Network> Delivery<N> {
     pub fn new(
         store: Arc<Store>,
         outbound: Arc<Outbound>,
+        fallbacks: Arc<TlsFallbacks>,
         clock: Arc<dyn Clock>,
         tls: ClientTls,
         network: N,
@@ -281,6 +303,7 @@ impl<N: Network> Delivery<N> {
                 network,
                 site,
                 connections,
+                fallbacks,
                 rows: Arc::new(Semaphore::new(OUTBOUND_ATTEMPT_ROWS_BYTES)),
                 policy_waits: Semaphore::new(OUTBOUND_POLICY_WAITS_MAX),
             }),

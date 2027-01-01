@@ -1,0 +1,17 @@
+# How mail reaches each server of `run.sh tls`, by its domain below `test`: what
+# the connections to it were made with, in their order, then the version of TLS
+# and the group of the key exchange of the one that took the mail. A test holds
+# the server to it: a line is changed with the reason it has to be.
+#
+# hybrid        Postfix 3.10 with OpenSSL 3.5, of Debian 13, which has the hybrid group
+# tls12         Postfix 3.7 with OpenSSL 3.0, of Debian 12, TLS 1.2 alone
+# plain         the same without STARTTLS
+# *-boxed       the same server behind a middlebox that drops a first message of
+#               TLS above 1,000 bytes
+#
+# domain	ways	version	group
+hybrid	offered	TLSv1.3	X25519MLKEM768
+hybrid-boxed	offered classical	TLSv1.3	X25519
+tls12	offered	TLSv1.2	X25519
+tls12-boxed	offered classical	TLSv1.2	X25519
+plain	offered	-	-

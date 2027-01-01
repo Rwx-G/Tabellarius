@@ -8,8 +8,8 @@ use std::time::Duration;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{
-    CertificateError, ClientConfig, ConfigBuilder, RootCertStore, SupportedProtocolVersion,
-    WantsVerifier,
+    AlertDescription, CertificateError, ClientConfig, ConfigBuilder, PeerIncompatible,
+    RootCertStore, SupportedProtocolVersion, WantsVerifier,
 };
 use tabellarius_types::Clock;
 use tabellarius_types::limits::TRUST_ANCHORS_AGE_MAX;
@@ -205,6 +205,25 @@ impl ConnectError {
             Some(rustls::Error::InvalidCertificate(error)) => error.into(),
             _ => CertificateFault::Other,
         })
+    }
+
+    /// Whether the server knows no version of TLS this one offers, by its own
+    /// words: no list of groups would change that.
+    pub fn refuses_version(&self) -> bool {
+        let Self::Handshake(error) = self else {
+            return false;
+        };
+        matches!(
+            of_rustls(error),
+            Some(
+                rustls::Error::AlertReceived(AlertDescription::ProtocolVersion)
+                    | rustls::Error::PeerIncompatible(
+                        PeerIncompatible::ServerDoesNotSupportTls12Or13
+                            | PeerIncompatible::ServerTlsVersionIsDisabledByOurConfig
+                            | PeerIncompatible::SupportedVersionsExtensionRequired
+                    )
+            )
+        )
     }
 }
 

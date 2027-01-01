@@ -54,7 +54,8 @@
 //! not make up for one that matches no record.
 //!
 //! [`ClientTls::connect_to_mail_server`] has the certificate checked as its
-//! caller says ([`CertificateCheck`]), which may be not at all.
+//! caller says ([`CertificateCheck`]), which may be not at all, and offers what
+//! the settings say or the classical groups among it alone ([`Offer`]).
 
 #![forbid(unsafe_code)]
 
@@ -88,7 +89,9 @@ pub use client::{
     TrustAnchorsError,
 };
 pub use dane::{MatchesNoRecord, UsableRecords};
-pub use mail_client::{CertificateCheck, MailStream, versions_offered_to_mail_servers};
+pub use mail_client::{
+    CertificateCheck, Groups, MailStream, Offer, versions_offered_to_mail_servers,
+};
 pub use policy::{
     DEFAULT_FLOOR, DEFAULT_GROUPS, DEFAULT_SUITES, InvalidPolicy, Policy, PolicySource, PolicyText,
     allows_floor, allows_groups, allows_suites, describe_floor, describe_groups, describe_suites,

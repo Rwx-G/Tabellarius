@@ -218,6 +218,17 @@ statements! {
     SHORTEN_POLICIES = "UPDATE mta_sts_policies
          SET fetched_at = ?1, expires_at = ?1 + expires_at - fetched_at WHERE expires_at > ?2";
 
+    /// What a mail server is remembered by.
+    KEPT_FALLBACK = "SELECT way, since FROM tls_fallbacks WHERE host = ?1";
+    KEEP_FALLBACK = "INSERT OR REPLACE INTO tls_fallbacks (host, way, since)
+         VALUES (?1, ?2, ?3)";
+    FORGET_FALLBACK = "DELETE FROM tls_fallbacks WHERE host = ?1";
+    /// Whether one is from before a time, or from after another.
+    FALLBACKS_TO_PRUNE = "SELECT EXISTS (SELECT 1 FROM tls_fallbacks WHERE since <= ?1)
+                OR EXISTS (SELECT 1 FROM tls_fallbacks WHERE since > ?2)";
+    PRUNE_OLD_FALLBACKS = "DELETE FROM tls_fallbacks WHERE since <= ?1";
+    PRUNE_LATE_FALLBACKS = "DELETE FROM tls_fallbacks WHERE since > ?1";
+
     /// The messages closed before a time, in the order they closed, each with
     /// the number of its events, counted as its row is read.
     MESSAGES_CLOSED_BEFORE = "SELECT closed_at, position,

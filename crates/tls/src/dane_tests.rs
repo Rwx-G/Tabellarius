@@ -11,6 +11,7 @@ use rcgen::{
     date_time_ymd,
 };
 use rustls::client::danger::ServerCertVerifier;
+use rustls::crypto::SupportedKxGroup;
 use rustls::crypto::aws_lc_rs::{default_provider, kx_group, sign::any_supported_type};
 use rustls::pki_types::{
     AlgorithmIdentifier, CertificateDer, InvalidSignature, PrivateKeyDer, ServerName,
@@ -30,8 +31,8 @@ use tokio_rustls::TlsConnector;
 use crate::dane::Verifier;
 use crate::verifier::sha256;
 use crate::{
-    CertificateCheck, CertificateFault, ClientStream, ClientTls, ConnectError, MatchesNoRecord,
-    PolicyText, UsableRecords,
+    CertificateCheck, CertificateFault, ClientStream, ClientTls, ConnectError, Groups,
+    MatchesNoRecord, Policy, PolicyText, UsableRecords,
 };
 
 /// In December 2026.
@@ -136,26 +137,36 @@ pub(crate) struct Server {
 }
 
 impl Server {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "a server that shows what no policy of the crate would"
-    )]
     pub(crate) fn new(
         version: &'static SupportedProtocolVersion,
         chain: &[&Made],
         key: &KeyPair,
     ) -> Self {
         let key = PrivateKeyDer::try_from(key.serialize_der()).expect("a key");
+        // As a server that knows no post-quantum group.
+        Self::with_group(kx_group::X25519, version, chain, &key)
+    }
+
+    /// One that knows `group` alone.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a server that shows what no policy of the crate would"
+    )]
+    pub(crate) fn with_group(
+        group: &'static dyn SupportedKxGroup,
+        version: &'static SupportedProtocolVersion,
+        chain: &[&Made],
+        key: &PrivateKeyDer<'_>,
+    ) -> Self {
         let shows = Arc::new(Shows {
             chain: Arc::new(CertifiedKey::new(
                 chain.iter().map(|made| made.der.clone()).collect(),
-                any_supported_type(&key).expect("a key"),
+                any_supported_type(key).expect("a key"),
             )),
             asked: Mutex::default(),
         });
         let mut provider = default_provider();
-        // As a server that knows no post-quantum group.
-        provider.kx_groups = vec![kx_group::X25519];
+        provider.kx_groups = vec![group];
         let config = ServerConfig::builder_with_provider(Arc::new(provider))
             .with_protocol_versions(&[version])
             .expect("a version")
@@ -227,7 +238,10 @@ async fn connect(
         names: names.iter().map(|&name| name.to_owned()).collect(),
     };
     let host = "alias.example.net";
-    let connected = client.connect_to_mail_server(&check, host, near).await?;
+    let offer = client.offer(Groups::AsSet, false)?;
+    let connected = client
+        .connect_to_mail_server(&offer, &check, host, near)
+        .await?;
     assert!(connected.refused.is_none());
     Ok(connected.stream)
 }
@@ -565,7 +579,8 @@ async fn the_base_domain_is_asked_for_and_no_session_is_resumed() {
         let connected = server.connect(&client, &records, &["example.org"]).await;
         connected.expect("accepted");
         // Sessions are kept with a configuration: the same one connects twice.
-        let config = client.configuration_with_dane(&usable, &[BASE.to_owned()]);
+        let policy = Policy::read(&PolicyText::default()).expect("the default");
+        let config = client.configuration_with_dane(&policy, &usable, &[BASE.to_owned()]);
         let connector = TlsConnector::from(Arc::new(config.expect("made")));
         for _ in 0..2 {
             let name = ServerName::try_from(BASE).expect("a name");

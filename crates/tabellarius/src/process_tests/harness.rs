@@ -67,10 +67,15 @@ pub(super) fn now() -> Duration {
 
 /// Waits until `ready` holds.
 #[track_caller]
-pub(super) fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
-    let deadline = now() + PATIENCE;
+pub(super) fn wait_until(what: &str, ready: impl FnMut() -> bool) {
+    wait_for(PATIENCE, what, ready);
+}
+
+/// The same for what takes longer.
+pub(super) fn wait_for(patience: Duration, what: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = now() + patience;
     while !ready() {
-        assert!(now() < deadline, "{what}: not within {PATIENCE:?}");
+        assert!(now() < deadline, "{what}: not within {patience:?}");
         sleep(Duration::from_millis(5));
     }
 }

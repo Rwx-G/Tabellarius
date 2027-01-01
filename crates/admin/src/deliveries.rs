@@ -167,6 +167,9 @@ pub struct DeliveryAttemptView {
     pub address: Option<String>,
     /// The address of this server the connection left from, where one is set.
     pub source: Option<String>,
+    /// Why the server was tried with less than the TLS that is offered first;
+    /// none when it was not.
+    pub fallback: Option<CauseView>,
     /// How the connection was protected.
     pub protection: ProtectionView,
     /// The policy that held.
@@ -214,6 +217,8 @@ pub enum PlaintextReason {
     NotOffered,
     /// The server knows no extension.
     NoExtensions,
+    /// None was tried: the [`fallback`](DeliveryAttemptView::fallback) says why.
+    Fallback,
 }
 
 /// The policy of a domain that held for a server.
@@ -357,7 +362,7 @@ const LIST_MAX_BYTES: usize = FIELDS_MAX_BYTES
 /// of an attempt, with its answer.
 const STEP_MAX_BYTES: usize = 8 * 1024;
 
-/// A cause names a host its answer has.
+/// A cause names a host its answer has, and a fallback that of its attempt.
 const TIMES_SHOWN: usize = 2;
 
 const RECORD_MAX_BYTES: usize = (1 + 1 + DELIVERY_STEPS_PER_PAGE) * FIELDS_MAX_BYTES
@@ -473,6 +478,7 @@ impl From<TlsFailure> for TlsFailureView {
 impl From<Attempt> for DeliveryAttemptView {
     fn from(attempt: Attempt) -> Self {
         let detail = attempt.detail;
+        let fallback = detail.fallback().map(|why| CauseView::of(why, false));
         let (answer, cause) = answered(detail.answer);
         Self {
             attempt: attempt.tried,
@@ -480,12 +486,14 @@ impl From<Attempt> for DeliveryAttemptView {
             host: detail.mx,
             address: detail.address.map(|address| address.to_string()),
             source: detail.source.map(|address| address.to_string()),
+            fallback,
             protection: match detail.protection {
                 Protection::Undecided => ProtectionView::Undecided,
                 Protection::Plaintext(reason) => ProtectionView::Plaintext {
                     reason: match reason {
                         Downgrade::NotOffered => PlaintextReason::NotOffered,
                         Downgrade::NoExtensions => PlaintextReason::NoExtensions,
+                        Downgrade::Fallback => PlaintextReason::Fallback,
                     },
                 },
                 Protection::Tls { version, group } => ProtectionView::Tls { version, group },

@@ -1,7 +1,8 @@
 //! Mail that leaves for another mail server in wide use, the Postfix of the
 //! end-to-end harness, at addresses of a range of the documentation: one that
-//! offers TLS, one that does not, and one whose certificate is as an MTA-STS
-//! policy asks. The tests of `smtp` are their own servers.
+//! offers TLS, one that does not, one whose certificate is as an MTA-STS policy
+//! asks, one that has TLS 1.1 alone, and the first behind a middlebox. The tests of
+//! `smtp` are their own servers.
 
 use std::collections::BTreeMap;
 use std::io::Cursor;
@@ -9,16 +10,16 @@ use std::num::NonZeroU64;
 
 use tabellarius_admin::{DkimKeyView, DkimRecordView};
 use tabellarius_queue::{
-    Answer, AppliedPolicy, AttemptDetail, DeliveryRecord, DeliveryStatus, Envelope, Findings,
-    OutboundMessage, OutboundRecipient, OwnCause, PolicyMode, Protection, Recipient, Route, Source,
-    TlsFailureKind, TlsRequirement, attempts, delivery_record, submit,
+    Answer, AppliedPolicy, AttemptDetail, DeliveryRecord, DeliveryStatus, Envelope, FallbackCause,
+    Findings, OutboundMessage, OutboundRecipient, OwnCause, PolicyMode, Protection, Recipient,
+    Route, Source, TlsFailureKind, TlsRequirement, TlsWay, attempts, delivery_record, submit,
 };
 use tabellarius_store::DatabaseName;
 use tabellarius_types::clock::DAY_MS;
 use tabellarius_types::dkim::{DkimKeyType, DkimRecord, Selector};
 use tabellarius_types::host::DomainName;
 use tabellarius_types::id::{DeliveryId, SendingIdentityId};
-use tabellarius_types::limits::OUTBOUND_RETRY_PAUSES;
+use tabellarius_types::limits::{OUTBOUND_HANDSHAKE_TIMEOUT, OUTBOUND_RETRY_PAUSES};
 
 use super::super::inbound::mail_in;
 use super::super::submission::{self, Desk};
@@ -29,6 +30,7 @@ use crate::admin_client::DkimKeyReport;
 pub(super) const LOG: &str = "TABELLARIUS_E2E_PEER_LOG";
 const PLAIN_LOG: &str = "TABELLARIUS_E2E_PLAIN_LOG";
 const CHECKED_LOG: &str = "TABELLARIUS_E2E_CHECKED_LOG";
+const OLD_LOG: &str = "TABELLARIUS_E2E_OLD_LOG";
 /// What another verifier finds of the signatures of the mail for [`VERIFIED`].
 const DKIM_LOG: &str = "TABELLARIUS_E2E_DKIM_LOG";
 const VERIFIED: &str = "verified@over-tls.test";
@@ -38,6 +40,11 @@ const ITS_NAMESERVERS: [&str; 2] = ["10.253.53.53", "10.253.53.54"];
 /// The domains they take mail for.
 pub(super) const OVER_TLS: &str = "over-tls.test";
 const PLAIN: &str = "plain.test";
+
+/// How long mail may take whose first handshake nobody answers, and the one that
+/// follows it.
+pub(super) const A_HANDSHAKE_LATER: Duration =
+    Duration::from_secs(harness::PATIENCE.as_secs() + OUTBOUND_HANDSHAKE_TIMEOUT.as_secs());
 
 /// A message of `lines` lines, whose id has `number`.
 pub(super) fn text_of(number: usize, lines: usize) -> String {
@@ -495,6 +502,115 @@ fn mail_is_held_to_the_policies_of_the_domains() {
             assert_eq!(detail.policy, applied, "{domain}");
             assert_eq!(detail.policy_failure, None, "{domain}");
         }
+    }
+}
+
+/// Each message goes out as the first one taught: the second one is sent once the
+/// first is there.
+#[test]
+#[ignore = "needs the mail servers of the harness: sh tests/e2e/run.sh mail"]
+fn mail_finds_its_way_where_the_first_handshake_fails() {
+    struct Case {
+        domain: &'static str,
+        /// The log of the server that has the messages. None when they wait.
+        taken_by: Option<&'static str>,
+        /// What the connections for each message were made with.
+        ways: [&'static [TlsWay]; 2],
+    }
+    const TO_CLASSICAL: TlsWay = TlsWay::Classical(FallbackCause::Failure);
+    const TO_PLAINTEXT: TlsWay = TlsWay::Plaintext(FallbackCause::Failure);
+    let cases = [
+        // A middlebox drops the long first message.
+        Case {
+            domain: "boxed.test",
+            taken_by: Some(LOG),
+            ways: [
+                &[TlsWay::Offered, TO_CLASSICAL],
+                &[TlsWay::Classical(FallbackCause::Memory)],
+            ],
+        },
+        // TLS 1.1 alone.
+        Case {
+            domain: "old-tls.test",
+            taken_by: Some(OLD_LOG),
+            ways: [
+                &[TlsWay::Offered, TO_PLAINTEXT],
+                &[TlsWay::Plaintext(FallbackCause::Memory)],
+            ],
+        },
+        // The same server, under a policy that is enforced. What is remembered of
+        // it counts for nothing there.
+        Case {
+            domain: "old-enforced.test",
+            taken_by: None,
+            ways: [&[TlsWay::Offered], &[TlsWay::Offered]],
+        },
+    ];
+    let site = Site::new();
+    let recipients: Vec<String> = cases
+        .iter()
+        .map(|case| format!("user01@{}", case.domain))
+        .collect();
+    let from = [LOG, OLD_LOG].map(|log| (log, read(log).len()));
+    for round in 0..2 {
+        if round > 0 {
+            site.take_back();
+        }
+        queue(&site, &recipients, |number| {
+            text_of(round * recipients.len() + number, 20)
+        });
+        let mut server = site.serve();
+        server.wait_ready();
+        if round == 0 {
+            let_it_leave(&site);
+        }
+        wait_for(A_HANDSHAKE_LATER, "every recipient has an answer", || {
+            server.log().matches("delivery tried").count() >= recipients.len()
+        });
+        for (number, case) in cases.iter().enumerate() {
+            let id =
+                super::bounced::delivery((round * cases.len() + number + 1) as u64).to_string();
+            let show = || site.administer(&["delivery", "show", &id]);
+            wait_until("the record has the attempt", || {
+                show().contains("  attempt 1: ")
+            });
+            let less = case.ways[round]
+                .iter()
+                .filter(|way| **way != TlsWay::Offered);
+            let shown = show();
+            assert_eq!(
+                shown.matches("    fallback: ").count(),
+                less.count(),
+                "{shown}"
+            );
+        }
+        let log = server.stop();
+        for case in &cases {
+            assert!(!log.contains(case.domain), "{}: {log}", case.domain);
+        }
+    }
+    for (log, from) in from {
+        let here = (0..2 * cases.len())
+            .filter(|number| cases[number % cases.len()].taken_by == Some(log))
+            .map(|number| (format!("<{number}@sent.example>"), 1));
+        let expected: BTreeMap<String, usize> = here.collect();
+        wait_until("the other server has them", || {
+            taken(log, from).len() >= expected.len()
+        });
+        assert_eq!(taken(log, from), expected, "{log}");
+    }
+
+    let found = records(&site, 2 * recipients.len() as u64);
+    for (number, (record, tried)) in found.iter().enumerate() {
+        let case = &cases[number % cases.len()];
+        let domain = case.domain;
+        let expected = match case.taken_by {
+            Some(_) => DeliveryStatus::Delivered,
+            None => DeliveryStatus::Deferred,
+        };
+        assert_eq!(record.status, expected, "{domain}");
+        let ways: Vec<TlsWay> = tried.iter().map(|detail| detail.way).collect();
+        assert_eq!(ways, case.ways[number / cases.len()], "{domain}");
     }
 }
 

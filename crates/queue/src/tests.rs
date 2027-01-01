@@ -6,6 +6,7 @@ mod attempts;
 mod bodies;
 mod bounces;
 mod failure_classes;
+mod fallbacks;
 mod history;
 mod known_answers;
 mod outbound;

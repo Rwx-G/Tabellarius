@@ -40,7 +40,11 @@
   "delivery.own.no-turn": "The attempt ended before its turn came.",
   "delivery.own.not-reached": "No server of the domain took a connection.",
   "delivery.own.only-ourselves": "The DNS says that the domain takes its mail at this server, which does not host it.",
-  "delivery.own.tls-failed": "The message was to leave over TLS alone, and TLS failed.",
+  "delivery.own.tls-failed": "The message could not leave over TLS. Without TLS it was not to leave, was refused, or could not be tried.",
   "delivery.own.utf8-missing": "An address or a header has characters past ASCII, and no server of the domain takes them.",
-  "delivery.suppressed.invalid-address": "The recipient was on the Suppression list of the identity, because its server had said that the address does not exist or takes no mail. Nothing was sent to it."
+  "delivery.suppressed.invalid-address": "The recipient was on the Suppression list of the identity, because its server had said that the address does not exist or takes no mail. Nothing was sent to it.",
+  "delivery.tls.classical-after-failure": "The TLS handshake with {host} failed just before, so it was tried with the classical key exchange alone, without the post-quantum one.",
+  "delivery.tls.classical-remembered": "TLS worked with {host} in an earlier attempt only with the classical key exchange, so it was tried with that alone from the start, without the post-quantum one.",
+  "delivery.tls.plaintext-after-failure": "TLS with {host} failed just before, and nothing requires it for this message, so the server was tried without TLS.",
+  "delivery.tls.plaintext-remembered": "{host} refused every version of TLS this server allows in an earlier attempt, and nothing requires TLS for this message, so it was tried without TLS from the start."
 }

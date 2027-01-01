@@ -347,7 +347,8 @@ coded! {
     /// The connection ended, was silent for too long, or had replies that are
     /// none.
     ConnectionLost = 9,
-    /// The message could not leave over TLS, and was not to leave without.
+    /// The message could not leave over TLS, and without it was not to leave, was
+    /// refused, or was not tried.
     TlsFailed = 10,
     /// An address or a header needs `SMTPUTF8`, and no receiver has it.
     Utf8Missing = 11,

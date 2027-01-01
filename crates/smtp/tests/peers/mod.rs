@@ -21,8 +21,8 @@ use tabellarius_fetch::{
 use tabellarius_identity::{DkimKeys, IdentityFamily};
 use tabellarius_queue::{
     Attempt, DeliveryRecord, DeliveryStatus, Envelope, Findings, Outbound, OutboundMessage,
-    OutboundRecipient, QueueFamily, Recipient, Route, Source, TlsRequirement, attempts,
-    delivery_record, submit,
+    OutboundRecipient, QueueFamily, Recipient, Route, Source, TlsFallbacks, TlsRequirement, TlsWay,
+    attempts, delivery_record, submit,
 };
 use tabellarius_smtp::outbound::{Delivery, Event, Network, ReturnPath, Signer, Site, Sources};
 use tabellarius_store::{
@@ -38,12 +38,14 @@ use tabellarius_types::alert::NoAlerts;
 use tabellarius_types::bounce::BounceToken;
 use tabellarius_types::host::DomainName;
 use tabellarius_types::id::{AllocatedId, DeliveryId, SendingIdentityId};
+use tabellarius_types::limits::OUTBOUND_HANDSHAKE_TIMEOUT;
 use tabellarius_types::mta_sts::MtaStsMode;
 use tabellarius_types::peer::OriginalClient;
 use tabellarius_types::{Clock, ManualClock, SystemClock};
 use tokio::io::{
     AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, DuplexStream,
 };
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -117,6 +119,63 @@ pub enum Tls {
     Works(Arc<ServerTls>),
     /// It offers a version that is too old, as far as a client can see.
     Old,
+    /// How it goes depends on the first message of the client, which may be
+    /// `long` ([`LONG`]) or `short`.
+    ByLength {
+        server: Arc<ServerTls>,
+        long: Shake,
+        short: Shake,
+    },
+}
+
+/// The first message from which a middlebox of the tests drops it, in bytes: that
+/// of a hybrid key exchange is longer, and that of classical groups is not.
+pub const LONG: usize = 1_000;
+
+/// How a handshake goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shake {
+    Works,
+    /// The connection ends.
+    Cut,
+    /// Nobody answers, and the time a handshake may take passes at once, for
+    /// whatever else is under way too.
+    Silent,
+    /// The server refuses the version.
+    Version,
+    /// It refuses for another reason.
+    Alert,
+    /// It works, and the connection ends with the first command over it.
+    CutAfter,
+    /// It works, and nobody answers the first command over it. The time passes as
+    /// with [`Shake::Silent`].
+    SilentAfter,
+}
+
+impl Shake {
+    pub const ALL: [Self; 7] = [
+        Self::Works,
+        Self::Cut,
+        Self::Silent,
+        Self::Version,
+        Self::Alert,
+        Self::CutAfter,
+        Self::SilentAfter,
+    ];
+}
+
+impl Tls {
+    /// The same server of TLS, whose handshakes go so.
+    pub fn by_length(self, long: Shake, short: Shake) -> Self {
+        let Self::Works(server) = self else {
+            panic!("it has no TLS that works");
+        };
+        Self::ByLength {
+            server,
+            long,
+            short,
+        }
+    }
 }
 
 type Rule = Arc<dyn Fn(&str) -> Option<Say> + Send + Sync>;
@@ -211,13 +270,27 @@ pub fn shows(host: &str, change: impl FnOnce(&mut CertificateParams)) -> (Tls, S
     (serves(certificate), pem)
 }
 
+/// The same, which knows the groups `groups` alone.
+pub fn shows_with_groups(host: &str, groups: &str) -> (Tls, String) {
+    let (certificate, pem) = issue_with(&name(host), |_| ());
+    let policy = PolicyText {
+        groups: groups.to_owned(),
+        ..PolicyText::default()
+    };
+    (serves_by(policy, certificate), pem)
+}
+
 fn serves(certificate: Certificate) -> Tls {
+    serves_by(PolicyText::default(), certificate)
+}
+
+fn serves_by(policy: PolicyText, certificate: Certificate) -> Tls {
     let certificates = Arc::new(Certificates::default());
     // Whatever name it is asked for.
     certificates.replace([(name(PEER_HOST), certificate)]);
     // It shows one whose time is over by now, too.
     let clock = Arc::new(ManualClock::new(YEAR_2000_UNIX_MS));
-    let tls = ServerTls::new(Arc::new(PolicyText::default), clock, certificates);
+    let tls = ServerTls::new(Arc::new(move || policy.clone()), clock, certificates);
     Tls::Works(Arc::new(tls))
 }
 
@@ -241,6 +314,8 @@ pub struct Conversation {
     /// The messages, without their last dot.
     pub bodies: Vec<String>,
     pub is_over_tls: bool,
+    /// Whether the first message of its handshake was long, where that counts.
+    pub was_long: Option<bool>,
 }
 
 impl Conversation {
@@ -621,20 +696,90 @@ async fn converse(
     let mut stream = stream.into_inner();
     match &peer.tls {
         Tls::None => {}
-        Tls::Works(server) => {
-            let serves = Serves::Smtp {
-                mail_host: &name(PEER_HOST),
-            };
-            if let Ok(Accepted::Stream(stream)) = server.accept(stream, serves).await {
-                net.note(number, |heard| heard.is_over_tls = true);
-                let _ = talk(&net, number, &peer, BufReader::new(*stream)).await;
+        Tls::Works(server) => talk_over_tls(&net, number, &peer, server, stream).await,
+        Tls::ByLength {
+            server,
+            long,
+            short,
+        } => {
+            // The type of a record, its version and its length, and the record.
+            let mut record = vec![0; 5];
+            if stream.read_exact(&mut record).await.is_err() {
+                return;
             }
+            let length = usize::from(u16::from_be_bytes([record[3], record[4]]));
+            record.resize(5 + length, 0);
+            if stream.read_exact(&mut record[5..]).await.is_err() {
+                return;
+            }
+            let shake = if length > LONG { long } else { short };
+            net.note(number, |heard| heard.was_long = Some(length > LONG));
+            let alert = match shake {
+                Shake::Cut => return,
+                Shake::Silent => {
+                    pass_the_handshake_time().await;
+                    return std::future::pending().await;
+                }
+                Shake::Version => 70,
+                Shake::Alert => 40,
+                Shake::Works | Shake::CutAfter | Shake::SilentAfter => {
+                    let (read, write) = tokio::io::split(stream);
+                    let stream = tokio::io::join(Cursor::new(record).chain(read), write);
+                    let asked = Arc::new(Notify::new());
+                    let peer = match shake {
+                        Shake::CutAfter => peer.clone().but(|_| Some(Say::Close)),
+                        Shake::SilentAfter => {
+                            let asked = Arc::clone(&asked);
+                            peer.clone().but(move |_| {
+                                asked.notify_one();
+                                Some(Say::Silence)
+                            })
+                        }
+                        _ => peer.clone(),
+                    };
+                    let time_passes = async {
+                        asked.notified().await;
+                        pass_the_handshake_time().await;
+                        std::future::pending::<()>().await;
+                    };
+                    tokio::select! {
+                        () = talk_over_tls(&net, number, &peer, server, stream) => {}
+                        () = time_passes => {}
+                    }
+                    return;
+                }
+            };
+            let _ = stream.write_all(&[21, 3, 1, 0, 2, 2, alert]).await;
         }
         Tls::Old => {
             // Once the client said hello. An alert, fatal: protocol_version.
             let _ = stream.read(&mut [0; 1_024]).await;
             let _ = stream.write_all(&[21, 3, 1, 0, 2, 2, 70]).await;
         }
+    }
+}
+
+/// Has the time go by that a handshake may take. The client waits for an answer,
+/// in the same thread.
+async fn pass_the_handshake_time() {
+    tokio::time::pause();
+    tokio::time::advance(OUTBOUND_HANDSHAKE_TIMEOUT).await;
+    tokio::time::resume();
+}
+
+async fn talk_over_tls(
+    net: &Net,
+    number: usize,
+    peer: &Peer,
+    server: &ServerTls,
+    stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+) {
+    let serves = Serves::Smtp {
+        mail_host: &name(PEER_HOST),
+    };
+    if let Ok(Accepted::Stream(stream)) = server.accept(stream, serves).await {
+        net.note(number, |heard| heard.is_over_tls = true);
+        let _ = talk(net, number, peer, BufReader::new(*stream)).await;
     }
 }
 
@@ -745,6 +890,16 @@ impl Counts {
         events.iter().filter(|event| *event == "Suppressed").count()
     }
 
+    /// How many connections failed that were made with `way`.
+    pub fn failed_with(&self, way: TlsWay) -> usize {
+        let events = self.0.lock().unwrap();
+        let ends = format!(", {way:?})");
+        let failed = events
+            .iter()
+            .filter(|event| event.starts_with("Connected(Failed") && event.ends_with(&ends));
+        failed.count()
+    }
+
     /// How many recipients ended because their time was over.
     pub fn expired(&self) -> usize {
         let events = self.0.lock().unwrap();
@@ -761,6 +916,7 @@ pub struct Stage {
     pub net: Net,
     pub clock: Arc<ManualClock>,
     pub outbound: Arc<Outbound>,
+    pub fallbacks: Arc<TlsFallbacks>,
     pub counts: Counts,
     pub is_on: Arc<Mutex<bool>>,
     pub sources: Arc<Mutex<Sources>>,
@@ -771,6 +927,8 @@ pub struct Stage {
     pub shares_return_path: Arc<AtomicBool>,
     /// Whether a key signs the bounce tokens.
     pub has_key: Arc<AtomicBool>,
+    /// What the settings say of TLS.
+    pub policy: Arc<Mutex<PolicyText>>,
     stop: CancellationToken,
     patience: Arc<Mutex<Duration>>,
     worker: Option<JoinHandle<()>>,
@@ -879,6 +1037,7 @@ impl Stage {
             scratch,
             net: Net::default(),
             outbound: Arc::new(Outbound::new(Arc::clone(&clock) as _)),
+            fallbacks: Arc::default(),
             clock,
             counts: Counts::default(),
             is_on: Arc::new(Mutex::new(true)),
@@ -887,6 +1046,7 @@ impl Stage {
             signer: nobody_signs(),
             shares_return_path: Arc::default(),
             has_key: Arc::new(AtomicBool::new(true)),
+            policy: Arc::default(),
             stop: CancellationToken::new(),
             patience: Arc::default(),
             worker: None,
@@ -934,11 +1094,13 @@ impl Stage {
             }),
         };
         let clock = Arc::clone(&self.clock) as Arc<dyn Clock>;
+        let policy = Arc::clone(&self.policy);
         let worker = Delivery::new(
             Arc::clone(&self.scratch.store),
             Arc::clone(&self.outbound),
+            Arc::clone(&self.fallbacks),
             Arc::clone(&clock),
-            ClientTls::new(Arc::new(PolicyText::default), clock),
+            ClientTls::new(Arc::new(move || policy.lock().unwrap().clone()), clock),
             network,
             site,
         );
@@ -982,17 +1144,15 @@ impl Stage {
 
     /// The record of `number` once it is not `status` any more.
     pub async fn once_not(&self, number: u64, status: DeliveryStatus) -> DeliveryRecord {
-        let waited = async {
-            loop {
-                let record = self.record(number).await;
-                if record.status != status {
-                    return record;
-                }
-                tokio::time::sleep(Duration::from_millis(2)).await;
+        // A minute at least, whatever a peer does to the time ([`Shake::Silent`]).
+        for _ in 0..30_000 {
+            let record = self.record(number).await;
+            if record.status != status {
+                return record;
             }
-        };
-        let waited = tokio::time::timeout(Duration::from_secs(60), waited).await;
-        waited.expect("it changes in time")
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        panic!("{number} stays {status:?}")
     }
 
     /// The record of `number` once an attempt was made.

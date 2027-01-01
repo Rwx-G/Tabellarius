@@ -7,6 +7,8 @@ use super::*;
 mod bounced;
 #[path = "outbound/sent.rs"]
 mod sent;
+#[path = "outbound/tls_ways.rs"]
+mod tls_ways;
 
 const SENDING: &str = "outbound.sending";
 

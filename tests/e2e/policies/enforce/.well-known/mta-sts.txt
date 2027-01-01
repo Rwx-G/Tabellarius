@@ -6,4 +6,5 @@ mode: enforce
 mx: mx.checked.test
 mx: mx.over-tls.test
 mx: mx.untls.test
+mx: mx.old-tls.test
 max_age: 86400

@@ -186,19 +186,19 @@ impl ClientTls {
     /// of `names`.
     pub(crate) fn configuration_with_dane(
         &self,
+        policy: &Policy,
         records: &Arc<UsableRecords>,
         names: &[String],
     ) -> Result<ClientConfig, ConnectError> {
         // The end of an alias may be no name a certificate can carry, which
         // takes nothing from the others.
         let names = names.iter().filter_map(|name| dns_name(name).ok());
-        let policy = Policy::read(&(self.policy)())?.for_smtp();
         let verifier = Verifier {
             records: Arc::clone(records),
             names: names.collect(),
             algorithms: policy.provider().signature_verification_algorithms,
         };
-        let mut config = configuration(&policy, VERSIONS, &self.clock)?
+        let mut config = configuration(policy, VERSIONS, &self.clock)?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(verifier))
             .with_no_client_auth();

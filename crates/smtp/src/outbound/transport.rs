@@ -12,7 +12,8 @@ use tabellarius_types::mta_sts::MtaStsMode;
 /// made under another decision is not used in its place.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Transport {
-    /// Whether the message may go in plaintext to a server that offers no TLS.
+    /// Whether the message may go in plaintext, to a server that offers no TLS or
+    /// has none that works.
     pub allows_plaintext: bool,
     /// How its certificate is checked.
     pub certificate: CertificateCheck,
@@ -176,9 +177,6 @@ impl Unmet {
 pub struct Known<'a> {
     /// What the message asks for.
     pub requirement: TlsRequirement,
-    /// Whether a handshake failed in the same attempt. Whoever can make one
-    /// fail gains nothing by it: no other server gets the message in plaintext.
-    pub has_failed: bool,
     /// Whether DNSSEC proves that the domain has this server.
     pub is_secure: bool,
     /// What the TLSA records of the server ask for.
@@ -286,7 +284,7 @@ pub fn decide(known: Known<'_>) -> Choice {
 /// The same for a server whose TLSA records say nothing.
 fn by_policy(known: Known<'_>, asked: Asked) -> Choice {
     let opportunistic = |certificate| Transport {
-        allows_plaintext: known.requirement == TlsRequirement::Opportunistic && !known.has_failed,
+        allows_plaintext: known.requirement == TlsRequirement::Opportunistic,
         certificate,
     };
     let (mode, is_named) = match asked {
@@ -389,19 +387,16 @@ mod tests {
         let every_ask: Vec<_> = every_ask.collect();
         for tlsa in &every_tlsa() {
             for &requirement in TlsRequirement::ALL {
-                for has_failed in [false, true] {
-                    for is_secure in [false, true] {
-                        for authorities in [None, Some(&anchors)] {
-                            for &asked in &every_ask {
-                                check(Known {
-                                    requirement,
-                                    has_failed,
-                                    is_secure,
-                                    tlsa,
-                                    asked,
-                                    authorities,
-                                });
-                            }
+                for is_secure in [false, true] {
+                    for authorities in [None, Some(&anchors)] {
+                        for &asked in &every_ask {
+                            check(Known {
+                                requirement,
+                                is_secure,
+                                tlsa,
+                                asked,
+                                authorities,
+                            });
                         }
                     }
                 }
@@ -500,8 +495,7 @@ mod tests {
             };
             // What a message has without a policy.
             let free = Transport {
-                allows_plaintext: known.requirement == TlsRequirement::Opportunistic
-                    && !known.has_failed,
+                allows_plaintext: known.requirement == TlsRequirement::Opportunistic,
                 certificate: CertificateCheck::Nothing,
             };
             let authorities = known.authorities;

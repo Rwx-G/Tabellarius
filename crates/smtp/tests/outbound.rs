@@ -35,7 +35,9 @@ use tabellarius_smtp::outbound::{
     Unsigned, Verdict,
 };
 use tabellarius_store::{DatabaseKind, DatabaseName, OpFamily};
-use tabellarius_tls::{CertificateCheck, ClientTls, PolicyText, versions_offered_to_mail_servers};
+use tabellarius_tls::{
+    CertificateCheck, ClientTls, Groups, PolicyText, versions_offered_to_mail_servers,
+};
 use tabellarius_types::actor::{Actor, Principal};
 use tabellarius_types::alert::NoAlerts;
 use tabellarius_types::host::HostSet;
@@ -358,12 +360,15 @@ async fn mail_goes_over_tls_where_it_is_offered_whatever_the_certificate() {
 }
 
 #[tokio::test]
-async fn a_handshake_that_fails_sends_nothing_in_plaintext() {
+async fn a_handshake_that_fails_sends_nothing_in_plaintext_where_the_message_requires_tls() {
     let mut stage = Stage::start("old-tls").await;
     stage
         .net
         .domain("example.net", 1, Peer::new(MODERN).with(Tls::Old));
-    let number = stage.send(&["user01@example.net"], TEXT).await;
+    let now = stage.clock.now_unix_ms();
+    let to = ["user01@example.net"];
+    let required = message(&to, TEXT.as_bytes(), TlsRequirement::Required, now);
+    let number = stage.queue(required).await;
     let record = stage.tried(number).await;
     assert_eq!(
         (record.status, own(&record)),
@@ -1164,20 +1169,24 @@ async fn many_domains_that_wait_for_one_server_hold_no_other_up() {
 }
 
 #[tokio::test]
-async fn after_a_handshake_that_failed_no_server_of_the_attempt_has_plaintext() {
-    let mut stage = Stage::start("no-way-back").await;
-    let peers = vec![Peer::new(MODERN).with(Tls::Old), Peer::new(MODERN)];
-    servers(&stage.net, "example.net", peers);
+async fn a_server_after_one_whose_tls_failed_is_had_as_any_other() {
+    let mut stage = Stage::start("next-in-plaintext").await;
+    let wants_tls = Peer::new(MODERN).with(Tls::Old).but(|line| match line {
+        line if line.starts_with("MAIL") => reply("530 5.7.0 STARTTLS first"),
+        _ => None,
+    });
+    servers(
+        &stage.net,
+        "example.net",
+        vec![wants_tls, Peer::new(MODERN)],
+    );
     let number = stage.send(&["user01@example.net"], TEXT).await;
     let record = stage.tried(number).await;
-    assert_eq!(
-        (record.status, own(&record)),
-        (DeliveryStatus::Deferred, OwnCause::TlsFailed)
-    );
+    assert_eq!(record.status, DeliveryStatus::Delivered);
     stage.stop().await;
-    let heard = stage.net.heard();
-    assert_eq!(heard.len(), 2);
-    assert!(heard.iter().all(|heard| heard.count("MAIL") == 0));
+    let bodies = stage.net.heard();
+    let bodies: Vec<_> = bodies.iter().map(|heard| heard.bodies.len()).collect();
+    assert_eq!(bodies, [0, 0, 1], "twice to the first one");
 }
 
 #[tokio::test]
@@ -1891,6 +1900,7 @@ async fn a_server_that_cannot_get_rid_of_its_replies_has_the_commands_in_parts()
         mail_host: &name(MAIL_HOST),
         server: &name("mx.example.net"),
         transport: &transport,
+        groups: Some(Groups::AsSet),
         tls: &ClientTls::new(Arc::new(PolicyText::default), Arc::new(SystemClock)),
         may_be_ourselves: false,
     };
@@ -1921,6 +1931,7 @@ async fn session_with(
         mail_host: &name(MAIL_HOST),
         server: &name("mx.example.net"),
         transport: &transport,
+        groups: Some(Groups::AsSet),
         tls: &tls,
         may_be_ourselves: false,
     };
@@ -2006,6 +2017,7 @@ async fn a_server_that_goes_on_for_ever_is_left_after_an_hour() {
             mail_host: &name(MAIL_HOST),
             server: &name("mx.example.net"),
             transport: &transport,
+            groups: Some(Groups::AsSet),
             tls: &tls,
             may_be_ourselves: false,
         };

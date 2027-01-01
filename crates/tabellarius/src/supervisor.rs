@@ -39,7 +39,7 @@ use tabellarius_dnscheck::{Lookup, Verifier, published_dkim_through};
 use tabellarius_fetch::{Fetcher, Policies};
 use tabellarius_http::SecureWeb;
 use tabellarius_identity::{BounceKeys, DkimKeys, Identities};
-use tabellarius_queue::{MtaStsPolicies, Outbound, SendingCounts};
+use tabellarius_queue::{MtaStsPolicies, Outbound, SendingCounts, TlsFallbacks};
 use tabellarius_sandbox::{Program, Role, Sandbox};
 use tabellarius_smtp::outbound::{self as outbound_mail, Delivery, Internet, KeptInQueue};
 use tabellarius_smtp::{Bounces, SubmissionServer};
@@ -702,9 +702,11 @@ impl Server {
         serving.spawn(service.run(admin_socket, stop.child_token(), patience.clone()));
         listeners.start(web, smtp, submission, imap, &mut serving, &stop);
         let policies = Arc::new(MtaStsPolicies::default());
+        let fallbacks = Arc::new(TlsFallbacks::default());
         let sent = Delivery::new(
             Arc::clone(store),
             Arc::clone(&outbound),
+            Arc::clone(&fallbacks),
             Arc::clone(&self.clock),
             ClientTls::new(self.tls.source(), Arc::clone(&self.clock)),
             self.internet(store, &dns, &policies),
@@ -731,6 +733,7 @@ impl Server {
                     outbound,
                     sending_counts: Arc::clone(&sending_counts),
                     policies,
+                    fallbacks,
                     history_retention: self.outbound.history_retention(),
                     expired: {
                         let metrics = Arc::clone(&self.metrics);

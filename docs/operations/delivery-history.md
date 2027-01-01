@@ -32,8 +32,17 @@ The id is the first word of a line of the search.
 It shows the identity, the sender, the recipient, the size, and the id the application got with the `250` that took the message. Then comes what happened, in order:
 
 - the events: `submitted`, `queued`, `deferred` with the time of the next attempt, `delivered`, `bounced-sync` when the server refused it during the attempt, `bounced-async` when it took the message and gave it up later, `expired` when its time in the queue was over, with why the last attempt failed, `dropped` when the local accounts were gone, `suppressed` when the recipient was on the Suppression list of the identity, with the entry as it was then. One refused at `RCPT` has a record of its own, without a message when none was taken for the others;
-- before the result of each attempt, every server it went to: the name and the address, the address the connection left from, the version of TLS with the group of its key exchange, or why there was none, the policy that held (DANE, MTA-STS or none), and what was not as the policy asks;
+- before the result of each attempt, every connection it made: the name and the address of the server, the address the connection left from, the version of TLS with the group of its key exchange, or why there was none, why it was made with less than usual (`fallback`, below), the policy that held (DANE, MTA-STS or none), and what was not as the policy asks;
 - what the server answered, as it wrote it, and what that means where it is known.
+
+### When TLS fails
+
+Some servers cannot do the TLS that is offered first, with the post-quantum key exchange. The attempt then connects to the same address again, up to twice, so one address can be there three times in an attempt: a connection whose TLS failed, with the reason, then one limited to the classical key exchange, then one without TLS. Each of the last two has a line `fallback` that says what it was made with and why:
+
+- a handshake **failed just before**, which is the connection above it;
+- one failed **in an earlier attempt**, for this message or another. The server remembers that for 7 days and begins with what worked then. Plaintext is remembered only for a server that refused every version of TLS this one allows.
+
+A message goes in plaintext only when nothing requires TLS for it: no DANE, no MTA-STS policy in the mode `enforce`, no requirement of its own. Otherwise it waits, and the cause says so. A classical group such as `X25519` without a line `fallback` is what the server chose itself: it was offered the post-quantum one too, unless the settings leave that out. Before a message would go in plaintext the server is offered every default classical group and suite, those that `tls.groups` and `tls.suites` leave out too.
 
 An answer is the text of a stranger: characters that would move the cursor or turn a line are shown as codes. The result for a recipient is written as soon as it is known, the details of the attempt when all of it has ended: when the recipients of the same message at that domain have their results too, from whichever of its servers. That is a matter of seconds, or of many minutes when a server is slow. Until then the record says that the details are not on record, and it goes on saying so when the server stopped in between.
 

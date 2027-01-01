@@ -13,7 +13,7 @@ use tokio_rustls::TlsConnector;
 
 use crate::client::{ClientStream, ClientTls, ConnectError, TrustAnchors, configuration, refusal};
 use crate::dane::{UsableRecords, VERSIONS, dns_name, refusal_with_dane};
-use crate::policy::Policy;
+use crate::policy::{InvalidPolicy, Policy};
 use crate::server::version_name;
 
 /// How the certificate of a mail server is checked.
@@ -65,6 +65,30 @@ impl PartialEq for CertificateCheck {
 
 impl Eq for CertificateCheck {}
 
+/// The groups of the key exchange a mail server is offered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Groups {
+    /// Those of the settings in their order, and classical ones if they have
+    /// none.
+    AsSet,
+    /// The classical ones alone. The first message is a few hundred
+    /// bytes then, where some servers and what stands before them drop a longer
+    /// one.
+    Classical,
+}
+
+/// What one connection to a mail server offers, by the settings of the moment it
+/// was asked for ([`ClientTls::offer`]).
+pub struct Offer(Policy);
+
+impl Offer {
+    /// Whether a post-quantum group is among those offered. A classical one
+    /// always is.
+    pub fn has_post_quantum(&self) -> bool {
+        self.0.has_post_quantum()
+    }
+}
+
 /// The versions of TLS a mail server is offered, whatever the floor of the
 /// settings, by the names a trace has for them.
 pub fn versions_offered_to_mail_servers() -> Vec<&'static str> {
@@ -82,11 +106,32 @@ pub struct MailStream<S> {
 }
 
 impl ClientTls {
-    /// Makes the handshake with the mail server `host` over `stream`, whose
-    /// certificate is checked as `check` says. By TLSA records, their base domain
-    /// is asked for in its place. The caller bounds the time.
+    /// What a mail server is offered now, with these `groups`.
+    ///
+    /// Where a message goes in plaintext if this fails, as `or_plaintext` says, an
+    /// offer that no other with TLS can better has every default suite and classical
+    /// group after those of the settings.
+    pub fn offer(&self, groups: Groups, or_plaintext: bool) -> Result<Offer, InvalidPolicy> {
+        let policy = Policy::read(&(self.policy)())?.for_mail_servers();
+        let policy = match groups {
+            Groups::AsSet => policy,
+            Groups::Classical => policy.with_classical_groups_alone(),
+        };
+        // One with a post-quantum group is followed by classical ones alone.
+        let is_last = !policy.has_post_quantum();
+        Ok(Offer(match or_plaintext && is_last {
+            true => policy.before_plaintext(),
+            false => policy,
+        }))
+    }
+
+    /// Makes the handshake with the mail server `host` over `stream`, which is
+    /// offered `offer` and whose certificate is checked as `check` says. By TLSA
+    /// records, their base domain is asked for in its place. The caller bounds
+    /// the time.
     pub async fn connect_to_mail_server<S>(
         &self,
+        offer: &Offer,
         check: &CertificateCheck,
         host: &str,
         stream: S,
@@ -103,7 +148,7 @@ impl ClientTls {
             }
         };
         let found = Arc::default();
-        let config = self.configuration_for_mail(check, &found)?;
+        let config = self.configuration_for_mail(&offer.0, check, &found)?;
         let connecting = TlsConnector::from(Arc::new(config)).connect(host, stream);
         let stream = connecting.await.map_err(refusal_with_dane)?;
         let found = found.lock().unwrap_or_else(PoisonError::into_inner).take();
@@ -115,14 +160,14 @@ impl ClientTls {
 
     fn configuration_for_mail(
         &self,
+        policy: &Policy,
         check: &CertificateCheck,
         found: &Arc<Mutex<Option<rustls::Error>>>,
     ) -> Result<ClientConfig, ConnectError> {
         if let CertificateCheck::Records { records, names } = check {
-            return self.configuration_with_dane(records, names);
+            return self.configuration_with_dane(policy, records, names);
         }
-        let policy = Policy::read(&(self.policy)())?.for_smtp();
-        let builder = configuration(&policy, VERSIONS, &self.clock)?;
+        let builder = configuration(policy, VERSIONS, &self.clock)?;
         let mut config = match check {
             CertificateCheck::Authorities(anchors) => builder
                 .with_root_certificates(anchors.store())

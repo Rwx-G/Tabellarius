@@ -8,7 +8,7 @@ use std::time::Duration;
 use tabellarius_alert::Alerts;
 use tabellarius_auth::Auth;
 use tabellarius_identity::{SuppressionPeriod, prune_suppressions, remove_deleted_lists};
-use tabellarius_queue::{AttemptSweep, MtaStsPolicies, Outbound, SendingCounts};
+use tabellarius_queue::{AttemptSweep, MtaStsPolicies, Outbound, SendingCounts, TlsFallbacks};
 use tabellarius_store::{
     IntentFailed, IntentId, IntentSweep, MaintenanceReport, Store, StoreError,
 };
@@ -29,6 +29,8 @@ pub(crate) struct Tended {
     pub(crate) sending_counts: Arc<SendingCounts>,
     /// The MTA-STS policies of other domains.
     pub(crate) policies: Arc<MtaStsPolicies>,
+    /// What reached the mail servers that TLS did not.
+    pub(crate) fallbacks: Arc<TlsFallbacks>,
     /// How long the Delivery history is kept.
     pub(crate) history_retention: Box<dyn Fn() -> Duration + Send + Sync>,
     /// Told how many recipients on other servers ended, their time over.
@@ -125,6 +127,10 @@ pub(crate) async fn run(
                 (
                     "MTA-STS policies of other domains",
                     tended.policies.prune(&store, now).await,
+                ),
+                (
+                    "ways to the mail servers that TLS did not reach",
+                    tended.fallbacks.prune(&store, now).await,
                 ),
                 (
                     "rows of the rejection log",
@@ -387,6 +393,7 @@ pub(crate) fn tended_by_nobody(clock: &Arc<tabellarius_types::ManualClock>) -> T
         outbound: Arc::new(Outbound::new(Arc::clone(clock) as _)),
         sending_counts: Arc::new(SendingCounts::new(Arc::clone(clock) as _)),
         policies: Arc::default(),
+        fallbacks: Arc::default(),
         history_retention: Box::new(|| tabellarius_types::limits::DELIVERY_HISTORY_RETENTION),
         expired: Box::new(|_| ()),
         suppression_retention: Box::new(|| tabellarius_types::limits::SUPPRESSION_LIST_RETENTION),
@@ -458,7 +465,7 @@ pub(crate) mod tests {
     use tabellarius_queue::{
         AppliedPolicy, Attempt, AttemptDetail, Envelope, Findings, InboundId, InboundMessage,
         OutboundMessage, OutboundRecipient, Outcome, Protection, QueueFamily, Recipient, Route,
-        Source, Target, TlsRequirement, attempts, record_attempts,
+        Source, Target, TlsFallback, TlsRequirement, TlsWay, attempts, record_attempts,
     };
     use tabellarius_spam::SpamFamily;
     use tabellarius_store::test_families::{
@@ -1029,6 +1036,7 @@ pub(crate) mod tests {
             mx: "mx.example.net".to_owned(),
             address: Some(std::net::Ipv4Addr::new(192, 0, 2, 1).into()),
             source: None,
+            way: TlsWay::Offered,
             protection: Protection::Undecided,
             policy: AppliedPolicy::None,
             failure: None,
@@ -1126,6 +1134,53 @@ pub(crate) mod tests {
                 sleep(Duration::from_millis(1)).await;
             }
             assert_eq!(left().await, ["new@example.net"]);
+        };
+        tokio::select! {
+            () = rounds => unreachable!("the store stays open"),
+            done = tokio::time::timeout(PATIENCE, pruned) => done.expect("in time"),
+        }
+    }
+
+    #[tokio::test]
+    async fn what_a_mail_server_is_remembered_by_goes_after_its_time() {
+        use tabellarius_types::limits::TLS_FALLBACK_RETENTION;
+
+        let site = Site::open("fallbacks").await;
+        let tended = tended_by_nobody(&site.clock);
+        let fallbacks = Arc::clone(&tended.fallbacks);
+        for host in ["old.example.net", "new.example.net"] {
+            let host = tabellarius_types::host::DomainName::parse(host).expect("a name");
+            let now = site.clock.now_unix_ms();
+            let kept = fallbacks.remember(&site.store, &host, TlsFallback::Classical, now);
+            kept.await.expect("kept");
+            site.clock.elapse(TLS_FALLBACK_RETENTION / 2);
+            site.store.commit_due_journals().await.expect("committed");
+        }
+        let alerts = site.alerts().await;
+        let rounds = run(
+            Arc::clone(&site.store),
+            alerts,
+            tended,
+            |_| None,
+            scrubber(),
+            Arc::clone(&site.clock) as _,
+            Duration::from_millis(1),
+        );
+        let left = async || -> Vec<String> {
+            let read = site.store.read(DatabaseName::Queue, |connection| {
+                let mut select = connection.prepare("SELECT host FROM tls_fallbacks")?;
+                let rows = select.query_map([], |row| row.get(0))?;
+                rows.collect()
+            });
+            read.await.expect("read")
+        };
+        let pruned = async {
+            while left().await.len() > 1 {
+                // The journal has its turn by this clock.
+                site.clock.elapse(JOURNAL_COMMIT_INTERVAL);
+                sleep(Duration::from_millis(1)).await;
+            }
+            assert_eq!(left().await, ["new.example.net"]);
         };
         tokio::select! {
             () = rounds => unreachable!("the store stays open"),

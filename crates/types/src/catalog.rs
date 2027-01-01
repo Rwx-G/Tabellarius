@@ -158,13 +158,22 @@ messages! {
     NotReached = "delivery.own.not-reached",
     /// The MX records lead here.
     OnlyOurselves = "delivery.own.only-ourselves",
-    /// TLS failed.
+    /// TLS failed, and the message could not go without.
     TlsFailed = "delivery.own.tls-failed",
     /// Nobody takes `SMTPUTF8`.
     Utf8Missing = "delivery.own.utf8-missing",
 
     /// The recipient was suppressed, as an address that is none.
     SuppressedInvalidAddress = "delivery.suppressed.invalid-address",
+
+    /// A connection has classical groups alone, after one that failed.
+    ClassicalAfterFailure { host } = "delivery.tls.classical-after-failure",
+    /// The same, for what an earlier attempt learned.
+    ClassicalRemembered { host } = "delivery.tls.classical-remembered",
+    /// A connection has no TLS, after one that failed.
+    PlaintextAfterFailure { host } = "delivery.tls.plaintext-after-failure",
+    /// The same, for what an earlier attempt learned.
+    PlaintextRemembered { host } = "delivery.tls.plaintext-remembered",
 }
 
 /// The English sentence of the message `code`, where `told` gives its parameters
