@@ -20,8 +20,8 @@ use tabellarius_fuzz::{StreamInput, master_keys, runtime, scratch_dir};
 use tabellarius_identity::DkimKeys;
 use tabellarius_queue::{Answer, Notify, Protection, Reply};
 use tabellarius_smtp::outbound::{
-    ClientSession, Deadline, Failure, NotOpened, Opening, Outgoing, Receiver, ReturnPath, Signer, Transaction,
-    Transport, Unsigned, Verdict,
+    ClientSession, Deadline, Failure, NotOpened, Opening, Outgoing, Receiver, ReturnPath, Signer,
+    Transaction, Transport, Unsigned, Verdict,
 };
 use tabellarius_store::{Registry, Store};
 use tabellarius_tls::{CertificateCheck, ClientTls, PolicyText};
