@@ -614,10 +614,10 @@ mod tests {
     }
 
     #[test]
-    fn no_limit_is_none_and_the_defaults_allow_a_message_a_minute_does_not() {
+    fn no_limit_is_none_and_the_defaults_let_a_message_of_their_size_pass() {
         let default = SendingLimits::default();
         assert_eq!(default.check(), Ok(()));
-        assert!(default.message_exceeds_a_rate());
+        assert!(!default.message_exceeds_a_rate());
         let changed = |change: fn(&mut SendingLimits, u32), to| {
             let mut limits = default;
             change(&mut limits, to);
@@ -629,6 +629,9 @@ mod tests {
             |limits, to| limits.per_day = to,
         ];
         for rate in rates {
+            let mut limits = default;
+            rate(&mut limits, default.per_message - 1);
+            assert!(limits.message_exceeds_a_rate());
             assert_eq!(changed(rate, SENDING_RECIPIENTS_RATE_MAX), Ok(()));
             for wrong in [0, SENDING_RECIPIENTS_RATE_MAX + 1] {
                 assert_eq!(changed(rate, wrong), Err(InvalidSendingLimits::Rate));

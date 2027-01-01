@@ -2988,7 +2988,7 @@ So that each application sends under its own identity without owning a Mailbox.
 
 **Given** an Administrator on the CLI
 **When** they create a Sending identity with a name, a type (Transactional identity or List identity), allowed sender addresses or patterns, an optional source IP allowlist and optional limits
-**Then** it is created with an `audit::entry` in the same batch (AD-18), and limits default to 30 recipients per minute, 300 per hour, 1,000 per day and 50 per message (FR-48 assumption)
+**Then** it is created with an `audit::entry` in the same batch (AD-18), and limits default to 50 recipients per minute, 300 per hour, 1,000 per day and 50 per message (FR-48)
 **And** an allowed sender or pattern outside the Hosted domains is refused with a clear reason [ASSUMPTION: patterns are wildcards on the local part within one Hosted domain]
 
 **Given** a Sending identity
@@ -3078,7 +3078,7 @@ So that it sends mail the way any SMTP client does and cannot impersonate other 
 **When** a Sending identity submits to a recipient outside the Hosted domains
 **Then** that recipient gets a temporary refusal, since mail accepted then could only expire
 
-**Given** a Sending identity at 30 recipients in the current minute
+**Given** a Sending identity at 50 recipients in the current minute
 **When** it submits one more recipient, or a message with more recipients than its per-message maximum
 **Then** the submission is refused with a temporary error naming the limit; limits count recipients and use the journal counters of `queue.db`, so a restart does not reset them
 **And** a message with more recipients than a minute, an hour or a day allows can never pass, so it is refused for good, naming the limit
