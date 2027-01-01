@@ -19,6 +19,9 @@
 //!
 //! [`delivery_report`] reads what a server that gave a message back says of it.
 //!
+//! [`SignedFieldsReader`] and [`RelaxedBody`] give what a DKIM signature covers of a
+//! message, for who signs it.
+//!
 //! [`PictureHeader`] reads what a picture says of itself, without decoding it.
 //!
 //! [`examine`] says what a file is by its bytes and what an archive names, for
@@ -41,6 +44,7 @@ mod charset;
 mod css;
 mod delivery_report;
 mod described;
+mod dkim;
 mod file;
 mod file_name;
 mod growth;
@@ -81,6 +85,9 @@ pub use delivery_report::{
 pub use described::{
     address_entries, fields, unfolded, written_address_entries, written_identifier,
     written_parameters,
+};
+pub use dkim::{
+    COVERED_FIELDS, RelaxedBody, SEALED_FIELDS, SignedFields, SignedFieldsReader, relaxed_field,
 };
 pub use file::{
     Examined, FileKind, FileNames, FileReader, Format, Stopped, Unread, examine, extension,

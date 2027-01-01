@@ -63,17 +63,22 @@ impl Scratch {
             .collect()
     }
 
-    /// Fails unless the spool is empty, once the store had the time to remove
-    /// the files that were dropped.
+    /// Fails unless the spool is empty and holds no memory, once the store had the
+    /// time to remove the files that were dropped: what they took is given back
+    /// after that.
     pub fn assert_spool_is_empty(&self) {
         const TRIES: usize = 60_000;
         for _ in 0..TRIES {
-            if self.spool_files().is_empty() {
+            if self.spool_files().is_empty() && self.store.spool().memory_in_use() == 0 {
                 return;
             }
             std::thread::sleep(Duration::from_millis(1));
         }
-        panic!("the spool holds {:?}", self.spool_files());
+        let memory = self.store.spool().memory_in_use();
+        panic!(
+            "the spool holds {:?} and {memory} bytes",
+            self.spool_files()
+        );
     }
 }
 

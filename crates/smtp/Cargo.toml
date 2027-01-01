@@ -17,6 +17,7 @@ tabellarius-delivery.workspace = true
 tabellarius-directory.workspace = true
 # The servers of a domain.
 tabellarius-dns.workspace = true
+# The DKIM keys of the domains.
 tabellarius-identity.workspace = true
 tabellarius-mime.workspace = true
 tabellarius-queue.workspace = true
@@ -33,8 +34,9 @@ zeroize.workspace = true
 [dev-dependencies]
 # The certificates of the tests.
 rcgen.workspace = true
-# A family the directory writes with.
+# Families the directory and the DKIM keys write with.
 tabellarius-audit.workspace = true
+tabellarius-auth.workspace = true
 # The checks of clients that end as a test says.
 tabellarius-spam = { workspace = true, features = ["test-addresses"] }
 # The keys of a store opened by a test.

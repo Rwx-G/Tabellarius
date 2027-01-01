@@ -30,6 +30,7 @@ use std::net::Ipv4Addr;
 use std::sync::{Mutex, PoisonError};
 
 use crate::egress::reputation::Asked;
+use crate::host::DomainName;
 use crate::intent::IntentKind;
 use crate::limits::INBOUND_OPEN_RECORDS_MAX;
 use crate::utc::Utc;
@@ -192,6 +193,24 @@ pub enum Alert {
         /// When the oldest thing was done that it did not read, UTC Unix milliseconds.
         since_unix_ms: i64,
     },
+    /// No DKIM key signs the mail of a Hosted domain.
+    DomainUnsigned {
+        /// The domain.
+        domain: DomainName,
+        /// What becomes of its mail.
+        effect: UnsignedEffect,
+        /// Whether keys of it wait for their records.
+        has_waiting: bool,
+    },
+}
+
+/// What becomes of the mail of a domain no DKIM key signs for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnsignedEffect {
+    /// It leaves without a signature: the domain has no key that signs.
+    Leaves,
+    /// It waits: none of the keys that sign can be used.
+    Waits,
 }
 
 /// What becomes of the messages that need a spam layer whose threads are lost.
@@ -259,6 +278,7 @@ impl Alert {
             Alert::SpamLayerPanics { layer, .. } => AlertKey::spam_layer_panics(layer),
             Alert::SpamRestart { at_unix_ms } => AlertKey::spam_restart(*at_unix_ms),
             Alert::SpamNotLearning { .. } => AlertKey::spam_learning(),
+            Alert::DomainUnsigned { domain, .. } => AlertKey::domain_unsigned(domain),
         }
     }
 
@@ -272,7 +292,8 @@ impl Alert {
             | Alert::CertificateExpiring { .. }
             | Alert::DnsRecordAwaited { .. }
             | Alert::ReputationTestFailed { .. }
-            | Alert::SpamLayerHeld { .. } => true,
+            | Alert::SpamLayerHeld { .. }
+            | Alert::DomainUnsigned { .. } => true,
             Alert::OpLogGrowthWithoutSnapshot { .. }
             | Alert::ConsumerLagging { .. }
             | Alert::IntentsLeftOpen { .. }
@@ -464,6 +485,28 @@ impl fmt::Display for Alert {
                 "the spam filter learns nothing any more from some accounts, {accounts} when this was found, of what is done there since {} at the latest: the log of the server says why, every few minutes",
                 Utc(*since_unix_ms)
             ),
+            Alert::DomainUnsigned {
+                domain,
+                effect,
+                has_waiting,
+            } => {
+                let (told, command) = match effect {
+                    UnsignedEffect::Leaves => (
+                        "leaves without a DKIM signature, for the domain has no key that signs",
+                        "`tabellarius admin dkim create` makes its keys",
+                    ),
+                    UnsignedEffect::Waits => (
+                        "waits in the queue, for none of the DKIM keys that sign it can be used: the log of the server says why",
+                        "`tabellarius admin dkim rotate` makes others",
+                    ),
+                };
+                let to_do = if *has_waiting {
+                    "Keys wait for their records: publish what `tabellarius admin dkim show` says, then run `tabellarius admin dkim confirm`"
+                } else {
+                    command
+                };
+                write!(formatter, "the mail of {domain} {told}. {to_do}")
+            }
         }
     }
 }
@@ -512,11 +555,13 @@ pub enum AlertKind {
     SpamRestart,
     /// [`Alert::SpamNotLearning`].
     SpamLearning,
+    /// [`Alert::DomainUnsigned`].
+    DomainUnsigned,
 }
 
 impl AlertKind {
     /// Every kind.
-    pub const ALL: [AlertKind; 18] = [
+    pub const ALL: [AlertKind; 19] = [
         AlertKind::OpLogGrowth,
         AlertKind::ConsumerLag,
         AlertKind::IntentOpen,
@@ -535,6 +580,7 @@ impl AlertKind {
         AlertKind::SpamLayerPanics,
         AlertKind::SpamRestart,
         AlertKind::SpamLearning,
+        AlertKind::DomainUnsigned,
     ];
 
     /// The stored name, never changed once an alert may carry it.
@@ -558,6 +604,7 @@ impl AlertKind {
             AlertKind::SpamLayerPanics => "spam-layer-panics",
             AlertKind::SpamRestart => "spam-restart",
             AlertKind::SpamLearning => "spam-learning",
+            AlertKind::DomainUnsigned => "domain-unsigned",
         }
     }
 
@@ -699,6 +746,28 @@ impl AlertKey {
     /// The key of [`Alert::SpamNotLearning`].
     pub fn spam_learning() -> Self {
         Self::new(AlertKind::SpamLearning, "")
+    }
+
+    /// The signatures of the mail of `domain`; [`AlertKey::unsigned_domain`]
+    /// reads it back.
+    pub fn domain_unsigned(domain: &DomainName) -> Self {
+        Self::new(AlertKind::DomainUnsigned, domain.as_str())
+    }
+
+    /// The domain an [`AlertKind::DomainUnsigned`] key names; `None` for any
+    /// other key.
+    ///
+    /// ```
+    /// use tabellarius_types::alert::AlertKey;
+    /// use tabellarius_types::host::DomainName;
+    ///
+    /// let domain = DomainName::parse("example.org").expect("a name");
+    /// assert_eq!(AlertKey::domain_unsigned(&domain).unsigned_domain(), Some(domain));
+    /// assert_eq!(AlertKey::spam_layer("files").unsigned_domain(), None);
+    /// ```
+    pub fn unsigned_domain(&self) -> Option<DomainName> {
+        let is_one = self.kind == AlertKind::DomainUnsigned;
+        is_one.then(|| DomainName::parse(&self.subject).ok())?
     }
 
     /// The key of [`Alert::SpamLayerPanics`] for `layer`.
@@ -948,6 +1017,34 @@ mod tests {
             let judged = alert(effect);
             assert!(judged.contains("they are judged"), "{judged}");
             assert!(!judged.contains("put off"), "{judged}");
+        }
+    }
+
+    #[test]
+    fn the_alert_about_signatures_names_the_command_whatever_the_domain() {
+        let domain = format!("{}example", format!("{}.", "a".repeat(60)).repeat(4));
+        let domain = DomainName::parse(&domain).expect("a name");
+        assert!(domain.as_str().len() > DomainName::MAX_LEN - 64);
+        let alert = |effect, has_waiting| Alert::DomainUnsigned {
+            domain: domain.clone(),
+            effect,
+            has_waiting,
+        };
+        let (leaves, waits) = (UnsignedEffect::Leaves, UnsignedEffect::Waits);
+        for (effect, has_waiting, command) in [
+            (leaves, false, "create"),
+            (leaves, true, "confirm"),
+            (waits, false, "rotate"),
+            (waits, true, "confirm"),
+        ] {
+            let alert = alert(effect, has_waiting);
+            let text = alert.to_string();
+            assert!(text.len() <= ALERT_TEXT_MAX_BYTES, "{text}");
+            let command = format!("`tabellarius admin dkim {command}`");
+            assert!(text.contains(&command), "{text}");
+            assert_eq!(text.contains("waits in the queue"), effect == waits);
+            assert_eq!(alert.key(), AlertKey::domain_unsigned(&domain));
+            assert!(alert.text_follows());
         }
     }
 

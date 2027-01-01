@@ -126,7 +126,10 @@ const SECOND: [&str; 2] = ["tab20261206-2-ed25519", "tab20261206-2-rsa"];
 async fn new_keys_wait_with_their_records_and_sign_once_confirmed() {
     let site = Site::new("dkim-create");
     let server = site.first_start().await;
-    assert!(matches!(server.signing(DOMAIN).await, DkimSigning::NoKey));
+    assert!(matches!(
+        server.signing(DOMAIN).await,
+        DkimSigning::NoKey { has_waiting: false }
+    ));
     let made = server.make().await.expect("made");
     assert_eq!(named_as(&made), FIRST);
     for key in &made {
@@ -138,7 +141,10 @@ async fn new_keys_wait_with_their_records_and_sign_once_confirmed() {
         assert!(key.record.value().starts_with(&tag));
     }
     assert_eq!(server.shown(DOMAIN).await, made);
-    assert!(matches!(server.signing(DOMAIN).await, DkimSigning::NoKey));
+    assert!(matches!(
+        server.signing(DOMAIN).await,
+        DkimSigning::NoKey { has_waiting: true }
+    ));
     assert!(server.make().await.expect("nothing to do").is_empty());
     assert_eq!(server.shown(DOMAIN).await, made);
     server.stop().await;
@@ -412,7 +418,10 @@ async fn a_domain_that_goes_takes_its_keys_and_comes_back_without_any() {
     }
     // Added again before its keys went, as when the server stopped in between.
     server.host(DOMAIN).await;
-    assert!(matches!(server.signing(DOMAIN).await, DkimSigning::NoKey));
+    assert!(matches!(
+        server.signing(DOMAIN).await,
+        DkimSigning::NoKey { has_waiting: false }
+    ));
     assert_eq!(server.keys_of(DOMAIN).await, []);
     server.stop().await;
 
@@ -437,7 +446,10 @@ async fn the_open_keys_of_a_removed_domain_sign_no_more() {
     assert_eq!(server.sign_with().await, ["s1"]);
     server.remove_domain(DOMAIN).await.expect("removed");
     server.forget().await;
-    assert!(matches!(server.signing(DOMAIN).await, DkimSigning::NoKey));
+    assert!(matches!(
+        server.signing(DOMAIN).await,
+        DkimSigning::NotHosted
+    ));
     server.stop().await;
 }
 
@@ -694,7 +706,7 @@ async fn a_key_that_does_not_open_is_shown_signs_nothing_and_goes_by_a_rotation(
     let server = site.start().await;
     assert!(matches!(
         server.signing(DOMAIN).await,
-        DkimSigning::NoneOpens
+        DkimSigning::NoneOpens { has_waiting: false }
     ));
 
     // The keys after those that do not open are sealed again all the same.
@@ -725,6 +737,51 @@ async fn a_key_that_does_not_open_is_shown_signs_nothing_and_goes_by_a_rotation(
     server.stop().await;
 }
 
+/// The other key signs all the same.
+#[tokio::test]
+async fn a_row_this_build_refuses_is_a_key_that_does_not_open() {
+    let site = Site::new("dkim-refused-row");
+    let server = site.first_start().await;
+    server.make().await.expect("made");
+    server.confirm(AT).await.expect("confirmed");
+    let refuse = |key_type: DkimKeyType| {
+        format!("UPDATE dkim_keys SET selector = 'a_' || type WHERE type = '{key_type}'")
+    };
+    let damage = refuse(DkimKeyType::Rsa);
+    server.store.tamper(GLOBAL, &damage).await.expect("written");
+    let DkimSigning::With(signers) = server.signing(DOMAIN).await else {
+        panic!("one key is left");
+    };
+    assert_eq!(signers[0].key.key_type(), DkimKeyType::Ed25519);
+    assert_eq!(signers.len(), 1);
+
+    let damage = refuse(DkimKeyType::Ed25519);
+    server.store.tamper(GLOBAL, &damage).await.expect("written");
+    server.stop().await;
+    let server = site.start().await;
+    assert!(matches!(
+        server.signing(DOMAIN).await,
+        DkimSigning::NoneOpens { has_waiting: false }
+    ));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn whoever_waits_is_told_of_what_has_a_domain_signed_otherwise() {
+    let site = Site::new("dkim-changes");
+    let server = site.first_start().await;
+    let mut changes = server.dkim.changes();
+    changes.borrow_and_update();
+    server.signing(DOMAIN).await;
+    assert!(!changes.has_changed().expect("open"), "nothing changed");
+    server.make().await.expect("made");
+    assert!(changes.has_changed().expect("open"));
+    changes.borrow_and_update();
+    server.confirm(AT).await.expect("confirmed");
+    assert!(changes.has_changed().expect("open"));
+    server.stop().await;
+}
+
 /// Two rows whose sealed keys somebody exchanged, or a public key that was
 /// replaced, would sign what no record verifies.
 #[tokio::test]
@@ -739,7 +796,7 @@ async fn a_private_key_that_is_not_the_one_of_its_record_does_not_sign() {
     server.store.tamper(GLOBAL, other).await.expect("written");
     assert!(matches!(
         server.signing(DOMAIN).await,
-        DkimSigning::NoneOpens
+        DkimSigning::NoneOpens { has_waiting: false }
     ));
     server.stop().await;
 }

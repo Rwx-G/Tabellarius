@@ -281,7 +281,7 @@ pub use blob::{
 };
 pub use blob_id::{BLOB_ID_LEN, BlobId};
 pub use breached::BreachedPasswordHash;
-pub use digest::{sha256, sha512};
+pub use digest::{Sha256Hasher, sha256, sha512};
 pub use dkim::{DkimKey, DkimProbe, DkimPublicKey};
 pub use dkim_file::DkimKeyRefused;
 pub use error::{

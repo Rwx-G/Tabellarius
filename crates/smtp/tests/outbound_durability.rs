@@ -33,7 +33,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use cut_line::drop_cut_line;
-use peers::{MAIL_HOST, message, name, registry};
+use peers::{MAIL_HOST, message, name, nobody_signs, registry};
 use tabellarius_dns::{Absence, Answer, Found, HostAddresses};
 use tabellarius_queue::{DeliveryStatus, Outbound, TlsRequirement, submit};
 use tabellarius_smtp::outbound::{Delivery, Network, Site, Sources};
@@ -189,6 +189,7 @@ fn delivery(store: &Arc<Store>, outbound: &Arc<Outbound>, to: SocketAddr) -> Del
         is_on: Box::new(|| true),
         sources: Box::new(Sources::default),
         is_hosted: Box::new(|_| false),
+        signer: nobody_signs(),
         happened: Box::new(|_| ()),
     };
     let tls = ClientTls::new(Arc::new(PolicyText::default), Arc::clone(&clock));

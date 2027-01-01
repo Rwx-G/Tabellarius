@@ -928,6 +928,18 @@ const _: () = assert!(
     "the one signature of a message is not checked"
 );
 
+/// What one DKIM signature of a message that leaves covers of its header, the
+/// signature itself included, so that a verifier with
+/// [`SIGNED_HEADER_BYTES_MAX`] checks those of every type. A message that needs
+/// more leaves unsigned.
+pub const SIGNED_FIELDS_BYTES_MAX: usize =
+    SIGNED_HEADER_BYTES_MAX / crate::dkim::DkimKeyType::ALL.len();
+
+/// The longest DKIM signature made, as a header field: one that would name more
+/// fields, thousands, is not made, and the message leaves unsigned. Common mail
+/// servers cut a header of some hundred KB. It is held until the message left.
+pub const DKIM_SIGNATURE_MAX_BYTES: usize = 16 * KIB as usize;
+
 /// The distinct domains `From` may name. A message with more goes to Junk:
 /// each costs the lookups of a DMARC policy.
 pub const AUTHOR_DOMAINS_MAX: usize = 4;
@@ -2900,12 +2912,30 @@ pub const OUTBOUND_ATTEMPT_ROWS_BYTES: usize = 512 * KIB as usize;
 /// How long it does before its rows are given up: no row decides anything.
 pub const OUTBOUND_ATTEMPT_ROWS_PATIENCE: Duration = Duration::from_secs(60);
 
-/// The memory of all the attempts under way at once. No line of
-/// [`MEMORY_BUDGET`]: an idle server sends nothing.
+/// The messages read at once to be signed; the others wait for their turn. It
+/// takes the disk and a processor, no server elsewhere. An initial value.
+pub const OUTBOUND_SIGNINGS_MAX: usize = 4;
+
+/// The memory of one of them, the pieces of the message excluded: the fields a
+/// signature covers, in a buffer that grows, and the keys of a domain, which are
+/// held until it is signed even when they left the open ones
+/// ([`DKIM_OPEN_KEYS_BYTES`]). `crates/smtp/tests/signing_memory.rs` measures it.
+pub const OUTBOUND_SIGNING_BYTES: u64 = 2 * SIGNED_FIELDS_BYTES_MAX as u64
+    + crate::dkim::DkimKeyType::ALL.len() as u64 * DKIM_OPEN_KEY_BYTES;
+
+/// The memory of all the attempts under way at once, with the signatures each
+/// sends. No line of [`MEMORY_BUDGET`]: an idle server sends nothing.
 pub const OUTBOUND_TRANSACTIONS_BYTES: u64 = OUTBOUND_TRANSACTIONS_MAX as u64
-    * OUTBOUND_TRANSACTION_BYTES
+    * (OUTBOUND_TRANSACTION_BYTES
+        + (crate::dkim::DkimKeyType::ALL.len() * DKIM_SIGNATURE_MAX_BYTES) as u64)
     + OUTBOUND_SPOOL_MEMORY_BYTES as u64
-    + OUTBOUND_ATTEMPT_ROWS_BYTES as u64;
+    + OUTBOUND_ATTEMPT_ROWS_BYTES as u64
+    + OUTBOUND_SIGNINGS_MAX as u64 * OUTBOUND_SIGNING_BYTES;
+
+/// The domains of which is remembered what the Administrator was last told of
+/// their DKIM keys, so that the alerts are not asked about at each message. Past
+/// it they are asked again. An initial value.
+pub const DKIM_TOLD_DOMAINS_MAX: usize = 1_024;
 
 /// What the connections that wait for a message hold.
 pub const OUTBOUND_IDLE_CONNECTIONS_BYTES: u64 =

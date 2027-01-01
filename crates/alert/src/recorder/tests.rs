@@ -8,8 +8,9 @@ use std::time::Duration;
 use tabellarius_store::test_families::test_master_keys;
 use tabellarius_store::{KeyringFamily, LifecycleRegistry, PausePoint, Registry, SequenceFamily};
 use tabellarius_types::ManualClock;
-use tabellarius_types::alert::HeldEffect;
+use tabellarius_types::alert::{HeldEffect, UnsignedEffect};
 use tabellarius_types::egress::reputation::Asked;
+use tabellarius_types::host::DomainName;
 use tabellarius_types::intent::IntentKind;
 use tabellarius_types::limits::{ALERT_RETENTION, ALERTS_LISTED_MAX};
 
@@ -385,6 +386,11 @@ async fn what_the_server_checks_is_still_open_after_a_start() {
         AlertKind::SpamLearning => Some(Alert::SpamNotLearning {
             accounts: 1,
             since_unix_ms: START_UNIX_MS,
+        }),
+        AlertKind::DomainUnsigned => Some(Alert::DomainUnsigned {
+            domain: DomainName::parse("example.org").expect("a name"),
+            effect: UnsignedEffect::Leaves,
+            has_waiting: false,
         }),
     };
     let raised: Vec<Alert> = AlertKind::ALL.into_iter().filter_map(alert_of).collect();

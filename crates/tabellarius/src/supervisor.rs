@@ -537,6 +537,10 @@ impl Server {
             .map_err(|error| format!("cannot load the Sending identities: {}", describe(&error)))?;
         let identities = Arc::new(identities);
         let dkim = Arc::new(DkimKeys::default());
+        let signer = {
+            let alerts = Arc::clone(alerts) as Arc<dyn AlertSink>;
+            Arc::new(outbound_mail::Signer::new(Arc::clone(&dkim), alerts))
+        };
         let auth = Auth::new(
             Arc::clone(&directory) as Arc<dyn tabellarius_auth::Accounts>,
             Arc::clone(&identities) as Arc<dyn tabellarius_auth::SendingIdentities>,
@@ -674,7 +678,7 @@ impl Server {
             Arc::clone(&self.clock),
             ClientTls::new(self.tls.source(), Arc::clone(&self.clock)),
             Internet::new(Arc::clone(&dns)),
-            self.outbound_site(&settings, &directory, &ipv6),
+            self.outbound_site(&settings, &directory, &ipv6, Arc::clone(&signer)),
         );
         // Not a `job`, which a stop cuts: what a server took is committed.
         let span = tracing::error_span!("job", job = "outbound");
@@ -794,6 +798,8 @@ impl Server {
             stop.child_token(),
             secrets::keep_dkim_keys(
                 Arc::clone(&dkim),
+                signer,
+                Arc::clone(alerts),
                 Arc::clone(store),
                 directory.hosts(),
                 Arc::clone(&self.clock),
@@ -823,6 +829,7 @@ impl Server {
         settings: &Arc<Settings>,
         directory: &Arc<Directory>,
         ipv6: &Arc<Ipv6Watch>,
+        signer: Arc<outbound_mail::Signer>,
     ) -> outbound_mail::Site {
         let [gate, sources] = [(); 2].map(|()| self.outbound.clone());
         let (settings, directory) = (Arc::clone(settings), Arc::clone(directory));
@@ -835,6 +842,7 @@ impl Server {
                 ipv6: ipv6.allowed(),
             }),
             is_hosted: Box::new(move |domain| directory.snapshot().domains().contains_key(domain)),
+            signer,
             happened: Box::new(move |event| metrics.count_outbound(event)),
         }
     }

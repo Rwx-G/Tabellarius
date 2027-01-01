@@ -144,7 +144,7 @@ The server does not make the checks again by itself, and does not stop because o
 
 ### DKIM keys
 
-A signature lets the servers that get the mail of a domain check that it comes from there, and the large providers want one. Each Hosted domain has keys of its own, an Ed25519 and an RSA one. A key signs only once its record is in the DNS: a signature whose record is missing counts as none. This version does not sign yet: what follows prepares the keys.
+A signature lets the servers that get the mail of a domain check that it comes from there, and the large providers want one. Each Hosted domain has keys of its own, an Ed25519 and an RSA one. A key signs only once its record is in the DNS: a signature whose record is missing counts as none. Each message is signed as it leaves, with the keys that sign at that moment, for the domain of its author (`From`).
 
 1. `tabellarius admin dkim create example.org` makes the keys and shows their records. Publish both: `zone` is the line for a zone file, and `name` and `value` are for the form of a DNS provider. The value goes in as it is, in one piece.
 2. `tabellarius admin dkim confirm example.org` asks each nameserver of the domain for the records, and has the keys sign when all of them are right. Otherwise nothing changes, and the command says which nameserver has what. A provider may need some minutes to give a record to all its nameservers. Where the server sees another DNS than the Internet does, `--unchecked` passes over the check, and the audit log says so: look from outside first.
@@ -153,6 +153,11 @@ A signature lets the servers that get the mail of a domain check that it comes f
 - `tabellarius admin dkim discard example.org` deletes new keys that were not confirmed. Take their records away too.
 - `tabellarius admin dkim show` lists the keys of every domain, or of the one you name. One whose private key does not open signs nothing, and the log says why: `rotate` replaces one that signs, and a new one that waits is taken away by `discard` and made again by `create`, or by `rotate` when others sign.
 - A domain that is removed takes its keys with it. Added again, it needs new ones, and their records. When that is on the day the old keys were made, the new ones have the same names and other values: replace the old records, and wait until their TTL is over before `confirm`. A server that still remembers an old record finds the signature wrong until then.
+
+- **A domain without a key that signs** has its mail leave unsigned. The alert `domain-unsigned` says so once for each domain, whatever number of messages leave, and names the command to run: `create`, or `confirm` when keys wait. It ends when a key of the domain signs, or when the domain is removed.
+- **A domain whose keys do not open**, neither of them, has its mail wait: a receiver may refuse unsigned mail for good where the policy of the domain is strict. The alert says that mail waits, and `rotate`, then `confirm`, has the domain sign again. The mail that waits leaves at its next try, unless its time is over before. With one key that opens, mail leaves with that signature alone.
+- **What is not signed.** Mail the server passes on for somebody else keeps the signature it came with and gets none. Nor is a message signed whose `From` names several authors, or whose headers are too long for other servers to check.
+- `tabellarius_outbound_signatures_total` counts what is made ready to leave, at each try, with the label `outcome`: `both`, `one` or `none`. `none` that grows without the alert means authors of domains that are not hosted here, or headers of the kinds above.
 
 No command shows a private key.
 

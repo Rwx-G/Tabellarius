@@ -4,7 +4,8 @@ use std::fmt::Write;
 
 use tabellarius_queue::{Notify, OriginalRecipient, Returned};
 
-use super::release::{Outgoing, Receiver};
+use super::release::Receiver;
+use super::signing::Outgoing;
 
 /// The longest `ENVID` and `ORCPT` (RFC 3461, sections 4.4 and 4.2).
 const ENVELOPE_ID_MAX_BYTES: usize = 100;

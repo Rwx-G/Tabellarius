@@ -4,15 +4,21 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use tabellarius_alert::Alerts;
 use tabellarius_config::Settings;
 use tabellarius_identity::DkimKeys;
+use tabellarius_smtp::outbound::Signer;
 use tabellarius_store::Store;
 use tabellarius_types::Clock;
+use tabellarius_types::alert::AlertKind;
 use tabellarius_types::host::HostSet;
 use tokio::sync::watch;
 use tokio::time::sleep;
 
 use crate::logging::describe;
+
+#[cfg(test)]
+mod tests;
 
 /// Seals again, now and every `interval`, the secrets that an earlier server
 /// DEK seals, so that this one can retire, and forgets the secrets replaced
@@ -44,14 +50,19 @@ pub(crate) async fn keep_sealed(
 
 /// Deletes the DKIM keys of the domains that are hosted no longer, now and after
 /// each change of `hosts`, and seals the others again, every `interval` at the
-/// latest, so that an earlier server DEK can retire.
+/// latest, so that an earlier server DEK can retire. Has `signer` look again then,
+/// and after each change of a key, at the domains nothing signs for, of which
+/// `alerts` has those that were told.
 pub(crate) async fn keep_dkim_keys(
     keys: Arc<DkimKeys>,
+    signer: Arc<Signer>,
+    alerts: Arc<Alerts>,
     store: Arc<Store>,
     mut hosts: watch::Receiver<Arc<HostSet>>,
     clock: Arc<dyn Clock>,
     interval: Duration,
 ) {
+    let mut changes = keys.changes();
     loop {
         hosts.borrow_and_update();
         if let Err(error) = keys.forget_removed(&store, clock.now_unix_ms()).await {
@@ -63,8 +74,12 @@ pub(crate) async fn keep_dkim_keys(
         if let Err(error) = keys.seal_again(&store, clock.now_unix_ms()).await {
             tracing::error!("the DKIM keys cannot be sealed again: {}", describe(&error));
         }
+        changes.borrow_and_update();
+        let open = alerts.open(AlertKind::DomainUnsigned);
+        signer.look_again(&store, &open).await;
         tokio::select! {
             Ok(()) = hosts.changed() => {}
+            Ok(()) = changes.changed() => {}
             () = sleep(interval) => {}
         }
     }

@@ -2,7 +2,7 @@
 title: 'Story 5.5b: Sign outgoing mail at release'
 type: 'feature'
 created: '2026-12-31'
-status: 'ready-for-dev'
+status: done
 baseline_commit: 'c4bf4a1e'
 route: 'dispatch'
 review_loop_iteration: 0
@@ -80,15 +80,15 @@ context:
 ## Tasks & Acceptance
 
 **Execution:**
-- [ ] `crates/mime` -- relaxed canonicalisation of a header and, by pieces, of a body; the two lists; which fields `h=` names, bottom up
-- [ ] `crates/crypto` -- the digest of a body and of a header, by pieces
-- [ ] `crates/smtp` -- the signer and its place in the release, the choice by origin, the deferral, the counters
-- [ ] `crates/types`, `crates/alert` -- `DomainUnsigned` with its reason
-- [ ] `crates/tabellarius` -- the sink, clearing after `confirm` and after a removal
-- [ ] `fuzz/` -- a target that signs any message with both keys and has the fork verify it, its seeds the rows of the matrix, which the PR tier runs
-- [ ] tests -- each row of the matrix; every entry of both lists removed, changed or added again after signing; pieces cut at each byte; the `bh=` of RFC 6376 and RFC 8463
-- [ ] e2e -- keys published in the zone of the harness, a message through the peer MTA, both signatures verified there by a verifier of another project (`python3-dkim` with `python3-nacl`, in the image alone)
-- [ ] `docs/operations/interim-host.md`, `docs/security/threat-model.md`, `CHANGELOG.md`, spine AD-13
+- [x] `crates/mime` -- relaxed canonicalisation of a header and, by pieces, of a body; the two lists; which fields `h=` names, bottom up
+- [x] `crates/crypto` -- the digest of a body and of a header, by pieces
+- [x] `crates/smtp` -- the signer and its place in the release, the choice by origin, the deferral, the counters
+- [x] `crates/types`, `crates/alert` -- `DomainUnsigned` with its reason
+- [x] `crates/tabellarius` -- the sink, clearing after `confirm` and after a removal
+- [x] `fuzz/` -- a target that signs any message with both keys and has the fork verify it, its seeds the rows of the matrix, which the PR tier runs
+- [x] tests -- each row of the matrix; every entry of both lists removed, changed or added again after signing; pieces cut at each byte; the `bh=` of RFC 6376 and RFC 8463
+- [x] e2e -- keys published in the zone of the harness, a message through the peer MTA, both signatures verified there by a verifier of another project (`python3-dkim` with `python3-nacl`, in the image alone)
+- [x] `docs/operations/interim-host.md`, `docs/security/threat-model.md`, `CHANGELOG.md`, spine AD-13
 
 **Acceptance Criteria:**
 - Given any message `submit` accepts, when it is signed and the fork verifies it, then both signatures pass
@@ -99,7 +99,21 @@ context:
 
 ## Implementation Notes
 
+- **The types.** `release` builds an `Unsigned`, whose fields anybody may fill; the client sends an `Outgoing`, whose one field is private to `outbound::signing`. `Signer::finish` is the last call of `release`: it reads the text whole, as 5.4b did to look at its line ends, and takes what a signature covers in the same pass. 5.9b and 5.12 fill `Unsigned` before it. For several copies of one text, `Signer::sign` takes what was read once (`Covered`) and the head of each copy; a test signs three.
+- **`mime::dkim`** reads the fields by pieces and keeps those of the two lists alone, in their relaxed form. `signatures_of` is the same signer without a store or a queue, for the fuzz target and the tests.
+- **`DkimKeys::signing`** tells a domain that is not hosted from one without a key and from one whose keys do not open, and says whether keys wait. A row this build refuses counts as a key that does not open, so the other key goes on signing.
+- **The alert** is raised and cleared through a map of what was last told of each domain, bounded by `DKIM_TOLD_DOMAINS_MAX`, so the sink is not called for each message. The job that keeps the DKIM keys looks again at the open alerts at the start, after each change of a key or of the Hosted domains, and at each interval.
+- **The deferral** is `OwnCause::DkimKeysUnusable`, code 16: story 5.6b takes 14 and 15.
+- **Memory.** `OUTBOUND_SIGNINGS_MAX` messages are read at once to be signed, and the others wait. `OUTBOUND_TRANSACTIONS_BYTES` counts them, the keys of one domain for each, and the signatures each attempt holds. The peak of the budget still holds by its own assertion; `tests/signing_memory.rs` measures the signer.
+- **The metric** is `tabellarius_outbound_signatures_total{outcome}`, for the mail the server vouches for. It counts at each attempt. A deferral for want of a key is counted with the other deferrals, under `dkim_keys_unusable`.
+- **Where the verifier is.** `smtp` may not depend on the fork, in its tests either (`layers.toml`), so what has a verifier is in `fuzz/`: the target `dkim_signed`, and `fuzz/tests/signed.rs`, which takes each field of both lists away, changes it and adds it again.
+
 ## Spec Change Log
+
+- **Each signature covers half of `SIGNED_HEADER_BYTES_MAX` at most** (`SIGNED_FIELDS_BYTES_MAX`), where the spec has the whole. The verifier adds up what all the signatures of a message cover, so two that cover more than half each would not be checked. The header limit of 5.3 has to stay under this one.
+- **A signature longer than `DKIM_SIGNATURE_MAX_BYTES` is not made.** The fields of the two lists may be there thousands of times, and `h=` names each. Such a message leaves unsigned and is counted, as one that is too large.
+- **Two faults of the fork were fixed**, which the spec did not foresee: a field with blanks before its colon was taken for absent, which fails what we sign and lets a second `From` written so pass beside a signed one; and a form feed counted as a blank. Both are in the README of the fork.
+- **A header with a line that is no field** is signed as it is, and readers disagree on where such a header ends. The target passes over it; 5.3 refuses such a message.
 
 ## Review Triage Log
 

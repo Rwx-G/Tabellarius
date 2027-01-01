@@ -27,7 +27,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::{Sleep, sleep};
 
 use super::command;
-use super::release::Outgoing;
+use super::signing::Outgoing;
 use super::transport::Transport;
 
 /// What is read of the replies at a time.

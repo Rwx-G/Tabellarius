@@ -2633,6 +2633,7 @@ dependencies = [
  "rcgen",
  "smtp-proto-tab",
  "tabellarius-audit",
+ "tabellarius-auth",
  "tabellarius-crypto",
  "tabellarius-delivery",
  "tabellarius-directory",
