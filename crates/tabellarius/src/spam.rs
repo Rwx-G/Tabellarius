@@ -401,7 +401,13 @@ impl Stops {
         stored
     }
 
+    /// Whether the store holds the alert of `key` for good. One that was given up a
+    /// moment ago, at the same time of a clock that is behind, may be there until its
+    /// end is stored too.
     async fn is_stored(&self, key: &AlertKey) -> Result<bool, String> {
+        if self.alerts.has_waiting(key) {
+            return Ok(false);
+        }
         let listing = tabellarius_alert::list(&self.store).await;
         let listing = listing.map_err(|error| describe(&error))?;
         let (kind, subject) = (key.kind().as_str(), key.subject());
@@ -826,13 +832,19 @@ mod tests {
         assert!(first.note_one().await.is_err());
         tokio::time::resume();
         assert!(first.may_stop());
-        let recorder = Arc::clone(&first.alerts);
-        let recording = tokio::spawn({
-            let store = Arc::clone(&site.store);
-            async move { recorder.record(store).await }
-        });
-        first.note_one().await.expect("noted");
-        recording.abort();
+        let note_and_record = async |stops: &Stops| {
+            let (recorder, store) = (Arc::clone(&stops.alerts), Arc::clone(&site.store));
+            let recording = tokio::spawn(async move { recorder.record(store).await });
+            stops.note_one().await.expect("noted");
+            recording.abort();
+        };
+        // The alert is there, and its end still waits behind it.
+        let other = start(true).await;
+        note_and_record(&other).await;
+        let (key, _) = other.known().next().expect("noted");
+        assert!(other.is_stored(&key).await.expect("read"));
+        assert!(!first.is_stored(&key).await.expect("read"));
+        note_and_record(&first).await;
 
         // The next one knows of it.
         let next = start(true).await;
