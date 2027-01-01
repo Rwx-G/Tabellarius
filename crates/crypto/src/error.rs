@@ -265,6 +265,11 @@ pub enum CryptoError {
     #[error("the sealed item holds no signing key of a known type")]
     NotASigningKey,
 
+    /// A sealed item opened, and what it holds is not a DKIM key this build
+    /// knows.
+    #[error("the sealed item holds no DKIM key of a known type")]
+    NotADkimKey,
+
     /// A seal ceiling of 0, or above the 2^32 seal budget of a page key.
     #[error("a seal ceiling is between 1 and {MAX} seals, not {0}", MAX = crate::page_key::SealCeiling::MAX)]
     SealCeilingOutOfRange(u64),

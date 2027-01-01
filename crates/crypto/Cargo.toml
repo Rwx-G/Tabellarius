@@ -11,6 +11,9 @@ publish = false
 
 [dependencies]
 aws-lc-rs.workspace = true
+# The private keys for DKIM an Administrator hands in, and the public ones that
+# are published.
+base64.workspace = true
 # `QueueBlobId`, the id a queue blob is sealed under (story 1.15).
 tabellarius-types.workspace = true
 thiserror.workspace = true

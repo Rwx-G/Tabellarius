@@ -188,6 +188,13 @@
 //! a key of its own is lent the PKCS#8 form in a buffer wiped after the
 //! call ([`SigningKey::lend_pkcs8`]).
 //!
+//! The keys that sign mail are a type of their own ([`DkimKey`]), since no
+//! certificate is asked for one: Ed25519 and RSA, sealed the same way under a
+//! label that keeps them apart from the others. One can also be read from a file
+//! ([`DkimKey::from_pem`]). None leaves: a handle signs a digest, gives the public
+//! key, and signs a [`DkimProbe`] that shows whether a DNS record is that of the
+//! key.
+//!
 //! # Secrets that are no keys
 //!
 //! A [`RandomToken`] is a secret a person is handed once, of which the
@@ -248,7 +255,10 @@ mod blob;
 mod blob_id;
 mod breached;
 mod closed;
+mod der;
 mod digest;
+mod dkim;
+mod dkim_file;
 mod error;
 mod file_digest;
 mod handle;
@@ -272,6 +282,8 @@ pub use blob::{
 pub use blob_id::{BLOB_ID_LEN, BlobId};
 pub use breached::BreachedPasswordHash;
 pub use digest::{sha256, sha512};
+pub use dkim::{DkimKey, DkimProbe, DkimPublicKey};
+pub use dkim_file::DkimKeyRefused;
 pub use error::{
     BlobError, BlobIdError, CredentialError, CryptoError, IntegrityError, InvalidCredentialName,
     MalformedLine,
@@ -296,6 +308,8 @@ pub use wrapped::{KEY_GENERATION_BYTES, KeyGeneration, KeyKind, WRAPPED_KEY_LEN,
 
 #[cfg(test)]
 mod blob_tests;
+#[cfg(test)]
+mod dkim_tests;
 #[cfg(test)]
 mod page_key_tests;
 #[cfg(test)]
