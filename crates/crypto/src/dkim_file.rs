@@ -18,6 +18,9 @@ pub enum DkimKeyRefused {
     /// Nothing in the file is PEM.
     #[error("the file has no private key in PEM: no line begins with `-----BEGIN`")]
     NoPem,
+    /// The file is text, but not in the encoding of PEM.
+    #[error("the file is in UTF-16: save it as ASCII or UTF-8")]
+    Utf16,
     /// The file has several blocks.
     #[error("the file has more than one PEM block: keep that of the private key alone")]
     SeveralBlocks,
@@ -79,6 +82,12 @@ pub(crate) fn read(file: &[u8]) -> Result<(Form, Zeroizing<Vec<u8>>), DkimKeyRef
     if file.len() > DKIM_KEY_FILE_MAX_BYTES {
         return Err(DkimKeyRefused::TooLong);
     }
+    // The dashes of a boundary, in either order of the bytes.
+    if file.windows(5).any(|bytes| bytes == b"-\0-\0-") {
+        return Err(DkimKeyRefused::Utf16);
+    }
+    // Some editors begin a file with a mark of its encoding.
+    let file = file.strip_prefix(b"\xef\xbb\xbf").unwrap_or(file);
     let mut lines = file
         .split(|&byte| byte == b'\n' || byte == b'\r')
         .map(<[u8]>::trim_ascii);

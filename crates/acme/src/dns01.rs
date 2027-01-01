@@ -59,7 +59,7 @@ impl DnsRecord {
                     format!("has {}{more} instead", told.join(", "))
                 }
                 ServerSays::Alias(target) => {
-                    format!("has an alias to {target}, which not every nameserver has")
+                    format!("has an alias, which not every nameserver is known to have: {target}")
                 }
                 ServerSays::Silent(reason) => format!("gives no answer: {reason}"),
             };
@@ -144,7 +144,7 @@ mod tests {
                 "ns1.example.org has no such record",
                 "ns2.example.org has \"old\" instead",
                 "ns3.example.org gives no answer: a timeout",
-                "ns4.example.org has an alias to x.example.net, which not every nameserver has",
+                "ns4.example.org has an alias, which not every nameserver is known to have: x.example.net",
             ]
         );
         assert_eq!(lacking([]).len(), 1, "no nameserver has it");

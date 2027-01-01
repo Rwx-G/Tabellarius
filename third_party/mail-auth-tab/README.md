@@ -53,6 +53,7 @@ Deletions alone: the lines kept are those of upstream.
 - `Limits::signed_header_bytes`: past that many bytes of the header, a signature or an ARC chain is not checked, which is a `temperror`.
 - `MessageStream::max_dkim_signatures` and `MessageStream::whole_body`. The second has a signature with `l=` checked against the whole body: one that leaves a part out fails. The body is hashed once for each kind of hash, and not once for each length a stranger wrote.
 - `DomainKey::verify_bytes`: whether the record of a key verifies a signature of any text.
+- `DomainKey::allows_sha256` and `DomainKey::allows_email`: what the tags `h=` and `s=` of the record of a key let it be used for. The parser notes a tag that names nothing it knows, which upstream takes for a tag that is not there. The verifiers of messages look at neither, as upstream.
 - `src/utf8.rs` without `unsafe`, and the size of an RSA key read without the `unstable` feature of `aws-lc-rs`.
 - The name of the crate in the examples of its documentation, and the resolver of its tests.
 - `resources/spf/basic.yml` has addresses for the names of the test that counts lookups, which found nothing before. `resources/spf/void.yml` is ours, as are `tests/`: the vectors of RFC 9989 of spike S6, the resolver and the streams.

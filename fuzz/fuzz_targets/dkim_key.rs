@@ -29,10 +29,8 @@ fuzz_target!(|file: &[u8]| {
         }
     };
     let record = DomainKey::parse(key.public_key().record_text().as_bytes()).expect("a record");
-    // The library may refuse to sign with numbers somebody made up.
-    if let Ok(probe) = key.probe() {
-        record
-            .verify_bytes(probe.signed(), probe.signature(), algorithm)
-            .expect("it verifies");
-    }
+    let probe = key.probe().expect("it signs");
+    record
+        .verify_bytes(probe.signed(), probe.signature(), algorithm)
+        .expect("it verifies");
 });

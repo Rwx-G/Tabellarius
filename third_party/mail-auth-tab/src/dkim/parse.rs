@@ -17,7 +17,8 @@ use crate::{
     crypto::VerifyingKeyType,
     dkim::DomainKey,
     dkim::{
-        RR_EXPIRATION, RR_SIGNATURE, RR_UNKNOWN_TAG, RR_VERIFICATION, record::R_MULTIPLE_RECORDS,
+        RR_EXPIRATION, RR_SIGNATURE, RR_UNKNOWN_TAG, RR_VERIFICATION,
+        record::{R_HASH_UNKNOWN, R_MULTIPLE_RECORDS, R_SVC_UNKNOWN},
     },
     parse::*,
 };
@@ -283,13 +284,23 @@ impl TxtRecordParser for DomainKey {
                         return Err(Error::Dns(DnsError::InvalidRecordType));
                     }
                 }
-                H => flags |= header.flags::<HashAlgorithm>(),
+                H => {
+                    flags |= match header.flags::<HashAlgorithm>() {
+                        0 => R_HASH_UNKNOWN,
+                        hashes => hashes,
+                    }
+                }
                 P => {
                     if let Some(bytes) = header.base64() {
                         public_key = Some(bytes);
                     }
                 }
-                S => flags |= header.flags::<Service>(),
+                S => {
+                    flags |= match header.flags::<Service>() {
+                        0 => R_SVC_UNKNOWN,
+                        services => services,
+                    }
+                }
                 T => flags |= header.flags::<Flag>(),
                 K => {
                     if let Some(ch) = header.next_skip_whitespaces() {
@@ -835,6 +846,29 @@ mod test {
             assert_eq!(
                 DomainKey::parse(record.as_bytes()).unwrap().f,
                 expected_result
+            );
+        }
+    }
+
+    #[test]
+    fn a_key_record_allows_what_its_tags_name() {
+        for (tags, allows_sha256, allows_email) in [
+            ("", true, true),
+            ("h=sha256; s=email; ", true, true),
+            ("h=sha1:sha256; s=tlsrpt:*; ", true, true),
+            ("h=sha1; ", false, true),
+            ("h=sha512; ", false, true),
+            ("h=; ", false, true),
+            ("s=tlsrpt; ", true, false),
+            ("s=; ", true, false),
+        ] {
+            let record =
+                format!("v=DKIM1; {tags}k=ed25519; p=11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=");
+            let key = DomainKey::parse(record.as_bytes()).unwrap();
+            assert_eq!(
+                (key.allows_sha256(), key.allows_email()),
+                (allows_sha256, allows_email),
+                "{tags}"
             );
         }
     }
