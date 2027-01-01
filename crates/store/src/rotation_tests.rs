@@ -3,9 +3,10 @@
 
 use std::collections::BTreeSet;
 
-use tabellarius_crypto::{CredentialLabel, KekGeneration, KeyGeneration, KeyKind};
+use tabellarius_crypto::{CredentialLabel, DkimKey, KekGeneration, KeyGeneration, KeyKind};
 use tabellarius_types::Clock;
 use tabellarius_types::actor::Origin;
+use tabellarius_types::dkim::DkimKeyType;
 use tabellarius_types::family::FamilyId;
 
 use crate::account_tests::{AT_UNIX_MS, Fixture, account, actor, batch};
@@ -114,6 +115,41 @@ fn each_credential_label_has_its_own_hashes_under_every_live_generation() {
             assert!(distinct.insert(hash), "{label:?} shares a hash");
         }
     }
+    fixture.close(store);
+}
+
+/// What the owner of the keys does once the server DEK changed.
+#[test]
+fn a_dkim_key_sealed_again_opens_once_the_older_generation_is_retired() {
+    let fixture = Fixture::new("dkim-keys");
+    let store = fixture.open();
+    let key = DkimKey::generate(DkimKeyType::Ed25519).expect("generated");
+    let first = store.seal_dkim_key(&key, b"row 1").expect("sealed");
+    assert_eq!(
+        store.newest_server_dek_generation().expect("open"),
+        first.generation
+    );
+    assert!(store.open_dkim_key(&first.sealed, b"row 2").is_err());
+    assert!(store.open_signing_key(&first.sealed, b"row 1").is_err());
+
+    let newest = fixture
+        .runtime
+        .block_on(store.rotate_server_dek())
+        .expect("rotated");
+    let opened = store
+        .open_dkim_key(&first.sealed, b"row 1")
+        .expect("opened");
+    let second = store.seal_dkim_key(&opened, b"row 1").expect("sealed");
+    assert_eq!(second.generation, newest);
+    fixture
+        .runtime
+        .block_on(store.retire_server_dek(first.generation))
+        .expect("retired");
+    assert!(store.open_dkim_key(&first.sealed, b"row 1").is_err());
+    let opened = store
+        .open_dkim_key(&second.sealed, b"row 1")
+        .expect("opened");
+    assert_eq!(opened.public_key(), key.public_key());
     fixture.close(store);
 }
 

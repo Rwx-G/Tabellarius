@@ -4,11 +4,12 @@
 //! row found under an older generation with the newest on its next
 //! successful use. The daily key of the log pseudonyms comes from the same
 //! DEK, and so do the keys that check the audit log and those of the URLs the
-//! server signs. The signing keys of the server are sealed under it: a row
-//! names the generation the same way.
+//! server signs. The signing keys of the server and those of its mail (DKIM) are
+//! sealed under it: a row names the generation the same way.
 
 use tabellarius_crypto::{
-    BlobHeader, CredentialLabel, KeyGeneration, MAC_TAG_LEN, MacKey, MacLabel, SigningKey,
+    BlobError, BlobHeader, CredentialLabel, DkimKey, KeyGeneration, Keyring, MAC_TAG_LEN, MacKey,
+    MacLabel, SigningKey,
 };
 
 use crate::Store;
@@ -66,15 +67,7 @@ impl Store {
         key: &SigningKey,
         context: &[u8],
     ) -> Result<SealedSigningKey, StoreError> {
-        let server_deks = lock(&self.state()?.server_deks).clone();
-        key.seal(&server_deks, context)
-            .and_then(|sealed| {
-                Ok(SealedSigningKey {
-                    generation: BlobHeader::parse(&sealed)?.key_generation(),
-                    sealed,
-                })
-            })
-            .map_err(StoreError::SigningKey)
+        self.seal_key(|server_deks| key.seal(server_deks, context))
     }
 
     /// Opens what [`Store::seal_signing_key`] sealed for the row `context`
@@ -88,9 +81,39 @@ impl Store {
         SigningKey::open(&server_deks, context, sealed).map_err(StoreError::SigningKey)
     }
 
-    /// The generation [`Store::seal_signing_key`] seals under: the owner of
-    /// a key sealed under an older one seals it again, which lets the older
-    /// one retire.
+    /// Seals `key`, which signs mail, as [`Store::seal_signing_key`] does.
+    pub fn seal_dkim_key(
+        &self,
+        key: &DkimKey,
+        context: &[u8],
+    ) -> Result<SealedSigningKey, StoreError> {
+        self.seal_key(|server_deks| key.seal(server_deks, context))
+    }
+
+    /// Opens what [`Store::seal_dkim_key`] sealed for the row `context` names.
+    pub fn open_dkim_key(&self, sealed: &[u8], context: &[u8]) -> Result<DkimKey, StoreError> {
+        let server_deks = lock(&self.state()?.server_deks).clone();
+        DkimKey::open(&server_deks, context, sealed).map_err(StoreError::SigningKey)
+    }
+
+    fn seal_key(
+        &self,
+        seal: impl FnOnce(&Keyring) -> Result<Vec<u8>, BlobError>,
+    ) -> Result<SealedSigningKey, StoreError> {
+        let server_deks = lock(&self.state()?.server_deks).clone();
+        seal(&server_deks)
+            .and_then(|sealed| {
+                Ok(SealedSigningKey {
+                    generation: BlobHeader::parse(&sealed)?.key_generation(),
+                    sealed,
+                })
+            })
+            .map_err(StoreError::SigningKey)
+    }
+
+    /// The generation [`Store::seal_signing_key`] and [`Store::seal_dkim_key`]
+    /// seal under: the owner of a key sealed under an older one seals it
+    /// again, which lets the older one retire.
     pub fn newest_server_dek_generation(&self) -> Result<KeyGeneration, StoreError> {
         let state = self.state()?;
         lock(&state.server_deks)
