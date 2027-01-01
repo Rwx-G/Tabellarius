@@ -684,6 +684,10 @@ pub const DNS_TXT_RECORDS_MAX: usize = 64;
 /// See [`DNS_TXT_RECORDS_MAX`]. The value of a DNS-01 challenge has 43.
 pub const DNS_TXT_CHARACTERS_MAX: usize = 64;
 
+/// The bytes of one string of a TXT record (RFC 1035, section 3.3). A longer
+/// text is several strings.
+pub const DNS_STRING_MAX_BYTES: usize = 255;
+
 /// The mechanisms and modifiers of one SPF evaluation that ask the DNS
 /// (RFC 7208, section 4.6.4). One more is a `permerror`.
 pub const SPF_LOOKUPS_MAX: u32 = 10;
@@ -704,6 +708,33 @@ pub const SPF_PTR_NAMES_MAX: usize = 10;
 /// a lookup and of the check of a signature. The rest is ignored. The value
 /// of the author of `mail-auth`.
 pub const DKIM_SIGNATURES_MAX: usize = 16;
+
+/// The size of the RSA key the server makes for DKIM, and the smallest it signs
+/// with, which is that of `aws-lc-rs`, in bits.
+pub const DKIM_RSA_BITS_MIN: u32 = 2_048;
+
+/// The largest RSA key the server signs with: a verifier need not read a larger
+/// one (RFC 8301, section 3.2).
+pub const DKIM_RSA_BITS_MAX: u32 = 4_096;
+
+/// Under this, Gmail refuses the signatures of an RSA key, in bits.
+pub const DKIM_RSA_BITS_GMAIL_MIN: u32 = 1_024;
+
+/// The longest file a private key for DKIM is read from. That of an RSA key of
+/// [`DKIM_RSA_BITS_MAX`] takes a quarter of it.
+pub const DKIM_KEY_FILE_MAX_BYTES: usize = 16 * KIB as usize;
+
+/// How long resolvers keep the record of a DKIM key, in the line given for a
+/// zone file. An initial value.
+pub const DKIM_RECORD_TTL_SECONDS: u32 = 3_600;
+
+/// What is told of one nameserver that lacks the record of a DKIM key, whatever
+/// it answered.
+pub const DKIM_RECORD_TOLD_MAX_CHARS: usize = 400;
+
+/// The nameservers told one by one about the record of a DKIM key they lack:
+/// all that are asked, when their addresses agree.
+pub const DKIM_RECORD_SERVERS_TOLD_MAX: usize = DNS_AUTHORITATIVE_SERVERS_MAX;
 
 /// The ARC sets of one message (RFC 8617, section 4.2.1). A chain of more
 /// does not verify.

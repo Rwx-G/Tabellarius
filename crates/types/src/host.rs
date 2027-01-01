@@ -15,7 +15,7 @@ use crate::mta_sts;
 
 /// Without its final dot.
 const NAME_MAX_LEN: usize = DOMAIN_NAME_MAX_BYTES;
-const LABEL_MAX_LEN: usize = 63;
+pub(crate) const LABEL_MAX_LEN: usize = 63;
 
 /// The most characters a person may type for a name, which bounds the work
 /// of the conversion. A letter typed as a base and its marks counts for
@@ -136,13 +136,7 @@ impl DomainName {
             return Err(InvalidDomainName::TooLong);
         }
         for label in name.split('.') {
-            if label.is_empty() || label.len() > LABEL_MAX_LEN {
-                return Err(InvalidDomainName::LabelLength);
-            }
-            let allowed = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'-';
-            if !label.bytes().all(allowed) || label.starts_with('-') || label.ends_with('-') {
-                return Err(InvalidDomainName::LabelCharacter);
-            }
+            check_label(label)?;
         }
         let (_, last) = name.rsplit_once('.').ok_or(InvalidDomainName::OneLabel)?;
         if last.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -174,6 +168,18 @@ impl DomainName {
     pub(crate) fn child(&self, label: &str) -> Result<Self, InvalidDomainName> {
         Self::parse(&format!("{label}.{self}"))
     }
+}
+
+/// Refuses what is no label of a name.
+pub(crate) fn check_label(label: &str) -> Result<(), InvalidDomainName> {
+    if label.is_empty() || label.len() > LABEL_MAX_LEN {
+        return Err(InvalidDomainName::LabelLength);
+    }
+    let allowed = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'-';
+    if !label.bytes().all(allowed) || label.starts_with('-') || label.ends_with('-') {
+        return Err(InvalidDomainName::LabelCharacter);
+    }
+    Ok(())
 }
 
 /// `text` with its Unicode labels as the DNS holds them, its final dot kept.
