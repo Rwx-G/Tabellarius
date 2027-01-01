@@ -9,7 +9,8 @@ authors.workspace = true
 repository.workspace = true
 publish = false
 
-# The table of the characters that look alike, made from `data/confusables.txt`.
+# The table of the characters that look alike, made from `data/confusables.txt`, and
+# the sentences of `catalog/en.json`.
 build = "build.rs"
 
 [dependencies]
@@ -23,6 +24,9 @@ idna.workspace = true
 # encodes with postcard through serde.
 serde.workspace = true
 thiserror.workspace = true
+
+[build-dependencies]
+serde_json.workspace = true
 
 [features]
 # The family ids of `store`'s test op families and its test intent kinds;

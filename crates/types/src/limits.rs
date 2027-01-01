@@ -2917,6 +2917,20 @@ pub const OUTBOUND_EVENTS_PER_PRUNE: usize = 5_000;
 /// whose record is gone: a page of an index, read with each maintenance.
 pub const OUTBOUND_ATTEMPTS_PER_PRUNE: u32 = 5_000;
 
+/// The Delivery records one page of a search shows.
+pub const DELIVERIES_PER_PAGE: usize = 50;
+
+/// The Delivery records one page of a search looks at: one that finds few goes
+/// on page by page, and holds no reader of `queue.db` for long.
+pub const DELIVERIES_READ_PER_PAGE: u32 = 5_000;
+
+/// The events and attempts one page of a Delivery record shows.
+pub const DELIVERY_STEPS_PER_PAGE: usize = 100;
+
+/// What the stored details of those of one page take together. One step that has
+/// more is shown alone.
+pub const DELIVERY_STEPS_PAGE_MAX_BYTES: usize = 48 * 1024;
+
 /// The attempts to deliver to other servers under way at once, each with the
 /// recipients of one message in one domain. An initial value of story 5.4b, as
 /// the limits after it.
