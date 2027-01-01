@@ -3,9 +3,10 @@
 //! every live generation, newest first, and the owning family re-hashes a
 //! row found under an older generation with the newest on its next
 //! successful use. The daily key of the log pseudonyms comes from the same
-//! DEK, and so do the keys that check the audit log and those of the URLs the
-//! server signs. The signing keys of the server and those of its mail (DKIM) are
-//! sealed under it: a row names the generation the same way.
+//! DEK, and so do the keys that check the audit log, those of the URLs the
+//! server signs and those of the bounce tokens. The signing keys of the server
+//! and those of its mail (DKIM) are sealed under it: a row names the generation
+//! the same way.
 
 use tabellarius_crypto::{
     BlobError, BlobHeader, CredentialLabel, DkimKey, KeyGeneration, Keyring, MAC_TAG_LEN, MacKey,
@@ -180,6 +181,22 @@ impl Store {
         lock(&self.state()?.server_deks)
             .get(generation)
             .and_then(|dek| dek.mac_key(MacLabel::ServerUrlKey, scope))
+            .map_err(StoreError::Key)
+    }
+
+    /// The key `version` of the bounce tokens, under server DEK generation
+    /// `generation`, which the row of that version names
+    /// ([`KeyedHashColumns`](crate::KeyedHashColumns)): the generation is live as
+    /// long as the row is there. One that is not is refused
+    /// ([`StoreError::Key`]).
+    pub fn bounce_key(
+        &self,
+        generation: KeyGeneration,
+        version: u16,
+    ) -> Result<MacKey, StoreError> {
+        lock(&self.state()?.server_deks)
+            .get(generation)
+            .and_then(|dek| dek.mac_key(MacLabel::BounceToken, &version.to_be_bytes()))
             .map_err(StoreError::Key)
     }
 

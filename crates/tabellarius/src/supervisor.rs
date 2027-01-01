@@ -38,11 +38,11 @@ use tabellarius_dnscheck::outbound::{Ipv6Site, Ipv6Watch};
 use tabellarius_dnscheck::{Lookup, Verifier, published_dkim_through};
 use tabellarius_fetch::{Fetcher, Policies};
 use tabellarius_http::SecureWeb;
-use tabellarius_identity::{DkimKeys, Identities};
+use tabellarius_identity::{BounceKeys, DkimKeys, Identities};
 use tabellarius_queue::{MtaStsPolicies, Outbound, SendingCounts};
 use tabellarius_sandbox::{Program, Role, Sandbox};
-use tabellarius_smtp::SubmissionServer;
 use tabellarius_smtp::outbound::{self as outbound_mail, Delivery, Internet, KeptInQueue};
+use tabellarius_smtp::{Bounces, SubmissionServer};
 use tabellarius_spam::learning::Learner;
 use tabellarius_spam::reputation::{self, Reputation};
 use tabellarius_spam::{ClientChecks, SenderChecks};
@@ -253,6 +253,7 @@ struct Running {
     settings: Arc<Settings>,
     directory: Arc<Directory>,
     identities: Arc<Identities>,
+    bounce_keys: Arc<BounceKeys>,
     dkim: Arc<DkimKeys>,
     auth: Arc<Auth>,
     reception: Arc<Reception>,
@@ -511,6 +512,28 @@ impl Server {
             missed: Arc::default(),
             writing: Writing::default(),
         });
+        let identities = Identities::load(store)
+            .await
+            .map_err(|error| format!("cannot load the Sending identities: {}", describe(&error)))?;
+        let identities = Arc::new(identities);
+        let bounce_keys = BounceKeys::load(store, self.clock.now_unix_ms())
+            .await
+            .map_err(|error| {
+                format!(
+                    "cannot load the keys of the bounce tokens: {}",
+                    describe(&error)
+                )
+            })?;
+        let bounce_keys = Arc::new(bounce_keys);
+        let metrics = Arc::clone(&self.metrics);
+        let bounces = Bounces {
+            store: Arc::clone(store),
+            keys: Arc::clone(&bounce_keys),
+            identities: Arc::clone(&identities),
+            delivery: Arc::clone(&delivery),
+            clock: Arc::clone(&self.clock),
+            happened: Box::new(move |outcome| metrics.count_bounce(outcome)),
+        };
         let smtp = Smtp::new(
             InboundSite {
                 directory: Arc::clone(&directory),
@@ -529,14 +552,11 @@ impl Server {
                     Arc::clone(&shadow),
                 )),
             },
+            Arc::new(bounces),
             smtp_tls,
             Arc::clone(&self.clock),
             patience.clone(),
         );
-        let identities = Identities::load(store)
-            .await
-            .map_err(|error| format!("cannot load the Sending identities: {}", describe(&error)))?;
-        let identities = Arc::new(identities);
         let dkim = Arc::new(DkimKeys::default());
         let signer = {
             let alerts = Arc::clone(alerts) as Arc<dyn AlertSink>;
@@ -621,6 +641,7 @@ impl Server {
             settings: Arc::clone(&settings),
             directory: Arc::clone(&directory),
             identities: Arc::clone(&identities),
+            bounce_keys: Arc::clone(&bounce_keys),
             dkim: Arc::clone(&dkim),
             published_dkim: published_dkim_through(Arc::clone(&dns)),
             auth: Arc::clone(&auth),
@@ -680,7 +701,14 @@ impl Server {
             Arc::clone(&self.clock),
             ClientTls::new(self.tls.source(), Arc::clone(&self.clock)),
             self.internet(store, &dns, &policies),
-            self.outbound_site(&settings, &directory, &ipv6, Arc::clone(&signer)),
+            self.outbound_site(
+                store,
+                &settings,
+                &directory,
+                &ipv6,
+                &bounce_keys,
+                Arc::clone(&signer),
+            ),
         );
         // Not a `job`, which a stop cuts: what a server took is committed.
         let span = tracing::error_span!("job", job = "outbound");
@@ -797,6 +825,16 @@ impl Server {
             ),
         ));
         background.spawn(job(
+            "bounce-keys",
+            stop.child_token(),
+            secrets::keep_bounce_keys(
+                Arc::clone(&bounce_keys),
+                Arc::clone(store),
+                Arc::clone(&self.clock),
+                MAINTENANCE_INTERVAL,
+            ),
+        ));
+        background.spawn(job(
             "dkim-keys",
             stop.child_token(),
             secrets::keep_dkim_keys(
@@ -815,6 +853,7 @@ impl Server {
             settings,
             directory,
             identities,
+            bounce_keys,
             dkim,
             auth,
             reception,
@@ -846,11 +885,14 @@ impl Server {
     /// What the delivery of mail to other servers asks of this one.
     fn outbound_site(
         &self,
+        store: &Arc<Store>,
         settings: &Arc<Settings>,
         directory: &Arc<Directory>,
         ipv6: &Arc<Ipv6Watch>,
+        bounce_keys: &Arc<BounceKeys>,
         signer: Arc<outbound_mail::Signer>,
     ) -> outbound_mail::Site {
+        let (store, bounce_keys) = (Arc::clone(store), Arc::clone(bounce_keys));
         let [gate, sources] = [(); 2].map(|()| self.outbound.clone());
         let (settings, directory) = (Arc::clone(settings), Arc::clone(directory));
         let (ipv6, metrics) = (Arc::clone(ipv6), Arc::clone(&self.metrics));
@@ -863,6 +905,7 @@ impl Server {
             }),
             is_hosted: Box::new(move |domain| directory.snapshot().domains().contains_key(domain)),
             signer,
+            bounce_token: Box::new(move |delivery| bounce_keys.token(&store, delivery)),
             happened: Box::new(move |event| metrics.count_outbound(event)),
         }
     }
@@ -960,6 +1003,7 @@ impl Server {
                 running.settings.finish().await;
                 running.directory.finish().await;
                 running.identities.finish().await;
+                running.bounce_keys.finish().await;
                 running.dkim.finish().await;
                 running.auth.finish().await;
                 if let Err(error) = running.auth.flush(&store).await {

@@ -148,6 +148,28 @@ pub const SENDING_IDENTITY_SOURCES_MAX: usize = 32;
 /// application, and some more while they are replaced.
 pub const SENDING_CREDENTIALS_PER_IDENTITY_MAX: usize = 8;
 
+/// The longest domain a Sending identity may send as, in characters. Its mail
+/// has a return path there, whose local part the server makes: a bounce token,
+/// and some room for a longer one.
+pub const SENDING_DOMAIN_MAX_LEN: usize = 195;
+
+const _: () = assert!(
+    crate::bounce::BounceToken::TEXT_LEN + 1 + SENDING_DOMAIN_MAX_LEN
+        <= crate::address::Address::MAX_LEN,
+    "an address the server makes for a bounce is too long"
+);
+
+/// How long a bounce is still taken that comes to a token whose key signs no
+/// more. Each attempt makes its token anew, so this covers the queue of the
+/// receiver alone, which seldom keeps a message longer (RFC 5321, section
+/// 4.5.4.1, asks for 4 to 5 days).
+pub const BOUNCE_KEY_TAKEN_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// The keys of the bounce tokens the server has at once: the one that signs, and
+/// those whose bounces are still taken. An initial value: who rotates it as
+/// often within [`BOUNCE_KEY_TAKEN_AFTER`] waits.
+pub const BOUNCE_KEYS_MAX: usize = 16;
+
 /// The recipients a Sending identity may write to in a minute, an hour and a
 /// day until somebody says otherwise (FR-48).
 pub const SENDING_RECIPIENTS_PER_MINUTE_DEFAULT: u32 = 50;
@@ -1875,6 +1897,7 @@ pub const SPOOL_PIECE_BYTES: usize = 16 * KIB as usize;
 const _: () = assert!(
     (SPOOL_MEMORY_BYTES as u64) < IN_FLIGHT_BYTES
         && SPOOL_MEMORY_PER_MESSAGE_BYTES < SPOOL_MEMORY_BYTES
+        && DELIVERY_REPORT_SOURCE_MAX_BYTES <= SPOOL_MEMORY_PER_MESSAGE_BYTES
         && SPOOL_MEMORY_PER_MESSAGE_BYTES.is_multiple_of(SPOOL_PIECE_BYTES)
         && SPOOL_PIECE_BYTES > 0,
     "the spool holds more in memory than its share"

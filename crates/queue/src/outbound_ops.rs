@@ -313,7 +313,7 @@ pub(crate) fn apply_submit(submit: &SubmitOutbound, tx: &Tx<'_>) -> Result<(), Q
 }
 
 /// Adds an event, which is the status from then on.
-fn add_event(
+pub(crate) fn add_event(
     tx: &Tx<'_>,
     delivery: i64,
     kind: DeliveryStatus,
@@ -341,6 +341,7 @@ pub(crate) fn apply_finish(finish: &FinishAttempt, tx: &Tx<'_>) -> Result<(), Qu
             number: Some(tried.number),
             answer: Some(tried.result.answer().clone()),
             next_attempt_at_unix_ms: next,
+            report: None,
         };
         add_event(tx, delivery, kind, at, Some(&detail))?;
         match next {

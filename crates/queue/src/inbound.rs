@@ -14,6 +14,7 @@ use tabellarius_types::limits::{
     INBOUND_RECORDS_PER_PRUNE, INBOUND_TARGETS_PER_COMMIT,
 };
 
+use crate::bounces::BounceRefused;
 use crate::message::{
     Envelope, EnvelopeError, Findings, InboundId, InvalidMessage, OutboundId, Outcome, Target,
     UnknownOutcome, checked_targets,
@@ -120,6 +121,9 @@ pub enum QueueError {
     /// A row of the messages that leave cannot be read.
     #[error("a row of the outbound messages cannot be read: {0}")]
     Damaged(#[from] DamagedRow),
+    /// A bounce changes nothing. Nothing was written.
+    #[error(transparent)]
+    BounceRefused(#[from] BounceRefused),
 }
 
 impl From<StoreError> for QueueError {
@@ -135,6 +139,9 @@ impl From<StoreError> for QueueError {
                 }
                 Some(&QueueOpError::NoSuchRecord { record }) => {
                     return QueueError::NoSuchRecord { record };
+                }
+                Some(&QueueOpError::Bounce(refused)) => {
+                    return QueueError::BounceRefused(refused);
                 }
                 _ => {}
             }

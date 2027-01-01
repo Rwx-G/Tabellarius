@@ -1,6 +1,7 @@
 //! Workspace policy: the crate layer allow-list (AD-2), the unsafe policy
 //! (AD-15), the overflow checks of the parsers, the clock gate, the build
-//! context of the end-to-end harness and the commit scopes, checked against
+//! context of the end-to-end harness and the tests it runs, and the commit
+//! scopes, checked against
 //! `layers.toml`, `cargo metadata`, the crate roots, `CONTRIBUTING.md` and
 //! the spine's AD-2 and commit scope tables; and the text hygiene of every
 //! file git tracks or would track (no em dash, emoji or carriage return),
@@ -1448,6 +1449,365 @@ fn the_image_of_the_server_under_test_caps_the_arenas_of_the_allocator() {
         .filter(|setting| setting.starts_with("MALLOC_"))
         .collect();
     assert_eq!(told, [format!("MALLOC_ARENA_MAX={GLIBC_MALLOC_ARENAS}")]);
+}
+
+// ---------------------------------------------------------------------------
+// The tests the end-to-end harness runs
+
+/// The files the harness is made of, by their path under `tests/e2e`.
+struct Harness(BTreeMap<String, String>);
+
+/// One start of a binary of tests, of those that are ignored.
+#[derive(Debug, PartialEq, Eq)]
+struct TestRun {
+    program: String,
+    filters: Vec<String>,
+    is_exact: bool,
+}
+
+/// A test whose `#[ignore]` names a tier of `tests/e2e/run.sh`.
+#[derive(Debug)]
+struct TierTest {
+    tier: String,
+    /// The binary it is in, as the images of the harness name it.
+    program: String,
+    name: String,
+}
+
+impl TestRun {
+    /// As the test harness of Rust chooses.
+    fn selects(&self, test: &TierTest) -> bool {
+        let is_chosen = |filter: &String| match self.is_exact {
+            true => test.name == *filter,
+            false => test.name.contains(filter),
+        };
+        self.program == test.program
+            && (self.filters.is_empty() || self.filters.iter().any(is_chosen))
+    }
+}
+
+impl Harness {
+    fn of(root: &Path, files: &[(PathBuf, bool)]) -> Self {
+        let files = files.iter().filter_map(|(file, _)| {
+            let under = file.strip_prefix("tests/e2e").ok()?;
+            let under = under.to_str()?.replace('\\', "/");
+            Some((under, std::fs::read_to_string(root.join(file)).ok()?))
+        });
+        Self(files.collect())
+    }
+
+    /// The lines of `run.sh` that run for `tier`, and for no other.
+    fn commands(&self, tier: &str) -> String {
+        let script = &self.0["run.sh"];
+        let alone = script.split_once(&format!("\nif [ \"$COMMAND\" = {tier} ]; then\n"));
+        if let Some((_, body)) = alone {
+            return body
+                .split("\nfi\n")
+                .next()
+                .expect("a first part")
+                .to_owned();
+        }
+        let (_, arms) = script
+            .rsplit_once("\ncase $COMMAND in\n")
+            .expect("the tiers");
+        let arm = format!("  {tier})\n");
+        let found = arms
+            .split("\n    ;;\n")
+            .find_map(|one| one.strip_prefix(&arm));
+        found.unwrap_or_default().to_owned()
+    }
+
+    /// The service `name` of `compose.yaml`, each list of it on one line.
+    fn service(&self, name: &str) -> Option<String> {
+        let (_, services) = self.0["compose.yaml"].split_once("\nservices:\n")?;
+        let services = format!("\n{services}");
+        let (_, block) = services.split_once(&format!("\n  {name}:\n"))?;
+        let lines = block
+            .lines()
+            .take_while(|line| line.is_empty() || line.starts_with("   "));
+        let block: Vec<&str> = lines.collect();
+        Some(block.join("\n").replace("\n      - ", " "))
+    }
+
+    /// The stage `name` of the image of the server under test.
+    fn stage(&self, name: &str) -> Option<&str> {
+        let mut stages = self.0["sut/Dockerfile"].split("\nFROM ").skip(1);
+        stages.find(|stage| {
+            let first = stage.lines().next().expect("a line");
+            first.ends_with(&format!(" AS {name}"))
+        })
+    }
+
+    /// The scripts `text` names: that of the directory it gives, or else any of
+    /// this name.
+    fn scripts<'a>(&'a self, text: &str) -> Vec<&'a str> {
+        let is_in_path = |character: char| {
+            character.is_ascii_alphanumeric() || matches!(character, '/' | '.' | '-' | '_')
+        };
+        let words = text.split(|character| !is_in_path(character));
+        let named = words.filter(|word| word.ends_with(".sh")).flat_map(|word| {
+            let mut parts = word.rsplit('/');
+            let base = parts.next().expect("a last part");
+            let given = format!("{}/{base}", parts.next().unwrap_or_default());
+            let others = self.0.keys().filter(move |file| {
+                file.as_str() != "run.sh" && file.rsplit('/').next() == Some(base)
+            });
+            match self.0.get_key_value(&given) {
+                Some((file, _)) => vec![file.as_str()],
+                None => others.map(String::as_str).collect(),
+            }
+        });
+        named.collect()
+    }
+
+    /// Every start of ignored tests in what `tier` runs: its commands, its
+    /// services with the default command of their image, and the scripts these name.
+    fn runs(&self, tier: &str) -> Vec<TestRun> {
+        let commands = self.commands(tier);
+        let mut texts = vec![commands.clone()];
+        let started = commands.lines().map(str::trim).filter(|line| {
+            ["compose run ", "compose up ", "compose exec "]
+                .iter()
+                .any(|start| line.starts_with(start))
+        });
+        for word in started.flat_map(str::split_whitespace) {
+            let Some(service) = self.service(word) else {
+                continue;
+            };
+            let target = service.lines().find_map(|line| {
+                let target = line.trim().strip_prefix("target: ");
+                target.and_then(|target| self.stage(target))
+            });
+            if !service.contains("\n    command:") {
+                texts.extend(target.map(str::to_owned));
+            }
+            texts.push(service);
+        }
+        let mut known = BTreeSet::new();
+        let mut at = 0;
+        while let Some(text) = texts.get(at).map(|text| without_comments(text)) {
+            for script in self.scripts(&text) {
+                if known.insert(script) {
+                    texts.push(self.0[script].clone());
+                }
+            }
+            at += 1;
+        }
+        texts.iter().flat_map(|text| runs_in(text)).collect()
+    }
+}
+
+fn without_comments(text: &str) -> String {
+    let lines = text
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'));
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+/// The starts of ignored tests in `text`: a script, a stage or a service.
+fn runs_in(text: &str) -> Vec<TestRun> {
+    let text = without_comments(text).replace("\\\n", " ");
+    let commands = text
+        .split(['\n', ';', '|'])
+        .flat_map(|line| line.split("&&"));
+    let runs = commands.filter_map(|command| {
+        let words = command.split_whitespace().map(|word| {
+            let word = word.trim_matches(['"', '\'', ',', '[', ']']);
+            word.rsplit('/').next().expect("a last part")
+        });
+        let words: Vec<&str> = words.collect();
+        words.iter().find(|word| **word == "--ignored")?;
+        let is_program = |word: &&str| word.ends_with("-tests") || word.starts_with("signed-zone-");
+        let at = words.iter().position(is_program)?;
+        let (flags, filters): (Vec<&str>, Vec<&str>) = words[at + 1..]
+            .iter()
+            .partition(|word| word.starts_with("--"));
+        Some(TestRun {
+            program: words[at].to_owned(),
+            filters: filters.into_iter().map(str::to_owned).collect(),
+            is_exact: flags.contains(&"--exact"),
+        })
+    });
+    runs.collect()
+}
+
+/// The tests of `text`, the file `file` of a crate, that a tier of the harness is
+/// said to run.
+fn tier_tests(file: &str, text: &str) -> Vec<TierTest> {
+    let Some((package, place)) = file
+        .strip_prefix("crates/")
+        .and_then(|file| file.strip_suffix(".rs")?.split_once('/'))
+    else {
+        return Vec::new();
+    };
+    let (program, module) = match place.split_once('/') {
+        Some(("src", module)) => {
+            let module = module.strip_suffix("/mod").unwrap_or(module);
+            let package = match package {
+                BINARY_PACKAGE => package.to_owned(),
+                other => format!("{CRATE_PACKAGE_PREFIX}{other}"),
+            };
+            (format!("{package}-tests"), module.replace('/', "::") + "::")
+        }
+        Some(("tests", test)) => (
+            format!("{}-{package}", test.replace('_', "-")),
+            String::new(),
+        ),
+        _ => return Vec::new(),
+    };
+    let attributes = text.split("#[ignore").skip(1);
+    let tests = attributes.filter_map(|after| {
+        let (reason, rest) = after.split_once(']')?;
+        let (_, tier) = reason.split_once("tests/e2e/run.sh")?;
+        let tier = tier.split_whitespace().next()?.trim_end_matches('"');
+        let (_, rest) = rest.split_once("fn ")?;
+        let name = rest.split('(').next().expect("a first part");
+        Some(TierTest {
+            tier: tier.to_owned(),
+            program: program.clone(),
+            name: format!("{module}{name}"),
+        })
+    });
+    tests.collect()
+}
+
+/// The tests among `tests` that the tier they name does not run.
+fn forgotten<'t>(harness: &Harness, tests: &'t [TierTest]) -> Vec<&'t str> {
+    let is_forgotten = |test: &&TierTest| {
+        let runs = harness.runs(&test.tier);
+        !runs.iter().any(|run| run.selects(test))
+    };
+    let tests = tests.iter().filter(is_forgotten);
+    tests.map(|test| test.name.as_str()).collect()
+}
+
+/// A test that is ignored but for a tier of the harness runs nowhere else, so one
+/// its filters leave out would never fail.
+#[test]
+fn every_test_of_a_tier_of_the_harness_is_run_by_it() {
+    let root = workspace_root();
+    let Some(files) = real_files(&root) else {
+        return;
+    };
+    let mut harness = Harness::of(&root, &files);
+    let sources = files.iter().filter_map(|(file, _)| {
+        let name = file.to_str()?.replace('\\', "/");
+        name.ends_with(".rs").then_some(())?;
+        // One that is gone from the work tree has none.
+        Some((std::fs::read_to_string(root.join(file)).ok()?, name))
+    });
+    let tests: Vec<TierTest> = sources
+        // This one makes some up.
+        .filter(|(_, name)| !name.ends_with("/workspace_policy.rs"))
+        .flat_map(|(text, name)| tier_tests(&name, &text))
+        .collect();
+    assert!(!tests.is_empty(), "no test names a tier");
+    assert_eq!(forgotten(&harness, &tests), [""; 0]);
+
+    // Without what chooses the tests of a module, those are told.
+    const MODULE: &str = "process_tests::outbound::bounced::";
+    let image = harness.0.get_mut("sut/Dockerfile").expect("there");
+    *image = image.replace(&format!(", \\\n    \"{MODULE}\""), "");
+    let of_it: Vec<&str> = tests
+        .iter()
+        .map(|test| test.name.as_str())
+        .filter(|name| name.starts_with(MODULE))
+        .collect();
+    assert!(!of_it.is_empty());
+    assert_eq!(forgotten(&harness, &tests), of_it);
+}
+
+#[test]
+fn a_test_is_run_by_the_tier_it_names_or_it_is_told() {
+    let files = [
+        (
+            "run.sh",
+            "if [ \"$COMMAND\" = site ]; then\n  compose run --rm site\n  exit 0\nfi\n\
+             case $COMMAND in\n  mail)\n    compose run --rm mail | tee log\n    ;;\n\
+             \x20 host)\n    compose exec host bash /host/check.sh\n    ;;\n\
+             \x20 other)\n    compose build mail\n    ;;\nesac\n",
+        ),
+        (
+            "compose.yaml",
+            "services:\n  mail:\n    build:\n      target: mail\n  site:\n    build:\n\
+             \x20     target: mail\n    command:\n      - tabellarius-tests\n      - --ignored\n\
+             \x20     - --exact\n      - site::open\n  host:\n    image: host\n",
+        ),
+        (
+            "sut/Dockerfile",
+            "ARG A\nFROM a AS mail\nCMD [\"tabellarius-tests\", \"--ignored\", \\\n  \"mail::\"]\n",
+        ),
+        ("shadow/check.sh", "tabellarius-tests --ignored shadow::\n"),
+        (
+            "host/check.sh",
+            "# tabellarius-tests --ignored said::\nsh \"$AT/read.sh\"\n\
+             signed-zone-dns --ignored --nocapture && true\n",
+        ),
+        (
+            "host/read.sh",
+            "exec \"$AT/tabellarius-tests\" --ignored --exact \\\n  host::reads || exit 1\n",
+        ),
+    ];
+    let files = files.map(|(name, text)| (name.to_owned(), format!("\n{text}")));
+    let harness = Harness(files.into());
+    let test = |tier: &str, program: &str, name: &str| TierTest {
+        tier: tier.to_owned(),
+        program: program.to_owned(),
+        name: name.to_owned(),
+    };
+    let lib = "tabellarius-tests";
+    for (tier, program, name, is_run) in [
+        ("mail", lib, "mail::a", true),
+        ("mail", lib, "mail_too::a", false),
+        ("mail", "signed-zone-smtp", "mail::a", false),
+        // It has the image of the other one, and another command.
+        ("site", lib, "site::open", true),
+        ("site", lib, "site::opens", false),
+        ("site", lib, "mail::a", false),
+        ("host", lib, "host::reads", true),
+        ("host", lib, "host::reads_more", false),
+        ("host", lib, "said::a", false),
+        ("host", lib, "shadow::a", false),
+        ("host", "signed-zone-dns", "any", true),
+        ("host", "signed-zone-smtp", "any", false),
+        // It builds the image and starts nothing.
+        ("other", lib, "mail::a", false),
+        ("gone", lib, "mail::a", false),
+    ] {
+        let tests = [test(tier, program, name)];
+        let expected: &[&str] = if is_run { &[] } else { &[name] };
+        assert_eq!(forgotten(&harness, &tests), expected, "{tier} {program}");
+    }
+
+    let text = "#[test]\n#[ignore = \"sh tests/e2e/run.sh mail\"]\nasync fn first() {}\n\
+                #[ignore =\n  \"tests/e2e/run.sh site opens it\"]\nfn second() {}\n\
+                #[ignore = \"slow\"]\nfn third() {}\n";
+    for (file, expected) in [
+        (
+            "crates/tabellarius/src/a/b.rs",
+            [(lib, "a::b::first"), (lib, "a::b::second")],
+        ),
+        (
+            "crates/dns/src/a/mod.rs",
+            [
+                ("tabellarius-dns-tests", "a::first"),
+                ("tabellarius-dns-tests", "a::second"),
+            ],
+        ),
+        (
+            "crates/dns/tests/signed_zone.rs",
+            [("signed-zone-dns", "first"), ("signed-zone-dns", "second")],
+        ),
+    ] {
+        let found = tier_tests(file, text);
+        let named: Vec<_> = found
+            .iter()
+            .map(|test| (test.program.as_str(), test.name.as_str()))
+            .collect();
+        assert_eq!(named, expected, "{file}");
+        let tiers: Vec<&str> = found.iter().map(|test| test.tier.as_str()).collect();
+        assert_eq!(tiers, ["mail", "site"]);
+    }
 }
 
 // ---------------------------------------------------------------------------

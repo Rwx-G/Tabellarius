@@ -5,11 +5,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Cursor};
 use std::net::{IpAddr, Ipv4Addr};
 use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 use tabellarius_crypto::{SigningKey, SigningKeyType};
+use tabellarius_directory::DirectoryFamily;
 use tabellarius_dns::rdata::MX;
 use tabellarius_dns::{Absence, Answer as Dns, Dane, Found, HostAddresses, RData, Undecided};
 use tabellarius_fetch::{
@@ -21,7 +23,7 @@ use tabellarius_queue::{
     OutboundRecipient, QueueFamily, Recipient, Route, Source, TlsRequirement, attempts,
     delivery_record, submit,
 };
-use tabellarius_smtp::outbound::{Delivery, Event, Network, Signer, Site, Sources};
+use tabellarius_smtp::outbound::{Delivery, Event, Network, ReturnPath, Signer, Site, Sources};
 use tabellarius_store::{
     DatabaseName, IntentRegistry, JOURNAL_COMMIT_INTERVAL, KeyringFamily, Registry, SequenceFamily,
 };
@@ -31,6 +33,7 @@ use tabellarius_tls::{
 };
 use tabellarius_types::actor::{Actor, Principal};
 use tabellarius_types::alert::NoAlerts;
+use tabellarius_types::bounce::BounceToken;
 use tabellarius_types::host::DomainName;
 use tabellarius_types::id::{AllocatedId, DeliveryId, SendingIdentityId};
 use tabellarius_types::mta_sts::MtaStsMode;
@@ -755,6 +758,11 @@ pub struct Stage {
     pub sources: Arc<Mutex<Sources>>,
     pub hosted: Arc<Mutex<BTreeSet<DomainName>>>,
     pub signer: Arc<Signer>,
+    /// Whether all the recipients share a return path, as those of no Sending
+    /// identity may.
+    pub shares_return_path: Arc<AtomicBool>,
+    /// Whether a key signs the bounce tokens.
+    pub has_key: Arc<AtomicBool>,
     stop: CancellationToken,
     patience: Arc<Mutex<Duration>>,
     worker: Option<JoinHandle<()>>,
@@ -767,12 +775,13 @@ pub fn registry() -> Registry {
     let registry = Registry::builder()
         .family::<KeyringFamily>()
         .family::<SequenceFamily>()
+        // Whoever signs looks there whether the domain of an author is hosted.
+        .family::<DirectoryFamily>()
         .family::<QueueFamily>();
     registry.build().expect("a registry")
 }
 
-/// Who signs the mail where no domain has a key, and no message an author whose
-/// domain could be looked for.
+/// Who signs the mail where no domain is hosted: nobody, whatever its author.
 pub fn nobody_signs() -> Arc<Signer> {
     Arc::new(Signer::new(
         Arc::new(DkimKeys::default()),
@@ -826,6 +835,19 @@ pub fn message(
     }
 }
 
+/// The token of `delivery`, which the worker takes as it is.
+pub fn token(delivery: DeliveryId) -> BounceToken {
+    BounceToken::signed(1, delivery, |_| [0xa5; BounceToken::MAC_BYTES])
+}
+
+/// The return path of `number` for a message of an author at `domain`.
+pub fn return_path(number: u64, domain: &str) -> ReturnPath {
+    ReturnPath {
+        token: token(delivery(number)),
+        domain: Arc::new(name(domain)),
+    }
+}
+
 pub fn delivery(number: u64) -> DeliveryId {
     DeliveryId::from_allocated(NonZeroU64::new(number).expect("not zero"))
 }
@@ -852,6 +874,8 @@ impl Stage {
             sources: Arc::default(),
             hosted: Arc::default(),
             signer: nobody_signs(),
+            shares_return_path: Arc::default(),
+            has_key: Arc::new(AtomicBool::new(true)),
             stop: CancellationToken::new(),
             patience: Arc::default(),
             worker: None,
@@ -875,12 +899,21 @@ impl Stage {
     pub fn deliver_over(&mut self, network: impl Network, patience: Duration) {
         let (is_on, sources) = (Arc::clone(&self.is_on), Arc::clone(&self.sources));
         let (hosted, counts) = (Arc::clone(&self.hosted), self.counts.clone());
+        let shares_return_path = Arc::clone(&self.shares_return_path);
+        let has_key = Arc::clone(&self.has_key);
         let site = Site {
             mail_host: name(MAIL_HOST),
             is_on: Box::new(move || *is_on.lock().unwrap()),
             sources: Box::new(move || *sources.lock().unwrap()),
             is_hosted: Box::new(move |domain| hosted.lock().unwrap().contains(domain)),
             signer: Arc::clone(&self.signer),
+            bounce_token: Box::new(move |delivery| {
+                let delivery = match shares_return_path.load(Ordering::Relaxed) {
+                    true => DeliveryId::from_allocated(NonZeroU64::MIN),
+                    false => delivery,
+                };
+                Ok(has_key.load(Ordering::Relaxed).then(|| token(delivery)))
+            }),
             happened: Box::new(move |event| {
                 let event = match event {
                     Event::Open(_) | Event::Waiting(_) => return,

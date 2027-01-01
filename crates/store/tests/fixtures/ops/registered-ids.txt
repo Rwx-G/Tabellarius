@@ -78,6 +78,7 @@
 9 queue 5 FinishAttempt does-not-grow
 9 queue 6 ExpireOutbound does-not-grow
 9 queue 7 PruneOutbound does-not-grow
+9 queue 8 RecordBounce grows
 10 auth 1 IssueActivationLink grows
 10 auth 2 RedeemActivationLink grows
 10 auth 3 ReplacePasswordHash grows
@@ -127,3 +128,5 @@
 14 identity 14 RemoveSuppression does-not-grow
 14 identity 15 PruneSuppressions does-not-grow
 14 identity 16 DeleteSuppressionList does-not-grow
+14 identity 17 MakeBounceKey grows
+14 identity 18 PruneBounceKeys does-not-grow

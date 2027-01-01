@@ -49,7 +49,8 @@
 #           during the deliveries loses nothing. What an application
 #           submits on port 587 reaches an account and one of the peers. Mail
 #           of a Hosted domain whose keys are published has a signature of
-#           each, which dkimpy passes. A third peer has the
+#           each, which dkimpy passes. A message a peer took and could not
+#           deliver bounces to its Delivery record. A third peer has the
 #           certificate the MTA-STS policies ask for: mail for a domain that
 #           enforces one goes there alone, and waits where no server is as the
 #           policy asks; one that is tested changes nothing. The server can

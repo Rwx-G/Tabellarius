@@ -3,6 +3,8 @@
 
 use super::*;
 
+#[path = "outbound/bounced.rs"]
+mod bounced;
 #[path = "outbound/sent.rs"]
 mod sent;
 

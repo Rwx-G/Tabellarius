@@ -2209,6 +2209,36 @@ fn an_altered_audit_log_fails_its_verification_at_the_entry() {
     }
 }
 
+/// As on a disk that is full when a server starts for the first time with these
+/// keys.
+#[test]
+fn a_server_whose_store_takes_no_bounce_key_starts_and_has_one_later() {
+    const MISSING: &str = "the first key of the bounce tokens cannot be made";
+    const SHOW: &[&str] = &["bounce-key", "show"];
+    let site = Site::new();
+    let mut server = site.serve();
+    server.wait_ready();
+    server.stop();
+
+    let full = "DELETE FROM bounce_keys;
+                CREATE TRIGGER full BEFORE INSERT ON bounce_keys
+                BEGIN SELECT RAISE(ABORT, 'no room'); END";
+    let without = tampered(&site, full);
+    let mut server = without.serve();
+    server.wait_ready();
+    server.wait_for_log(MISSING);
+    let shown = without.administer(SHOW);
+    assert!(shown.starts_with("no key signs: "), "{shown}");
+    server.stop();
+
+    let with_room = tampered(&without, "DROP TRIGGER full");
+    let mut server = with_room.serve();
+    server.wait_ready();
+    assert!(with_room.administer(SHOW).contains(": signs"));
+    let log = server.stop();
+    assert!(!log.contains(MISSING), "{log}");
+}
+
 #[test]
 fn an_altered_end_of_the_audit_log_is_told_at_the_start_and_to_who_changes_something() {
     const ADVICE: &str = "`tabellarius admin audit verify`";

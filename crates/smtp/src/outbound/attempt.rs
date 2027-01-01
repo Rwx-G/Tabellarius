@@ -20,8 +20,8 @@ use tabellarius_types::id::DeliveryId;
 use tabellarius_types::limits::{
     OUTBOUND_ADDRESSES_PER_TRY_MAX, OUTBOUND_ATTEMPT_ROWS_BYTES, OUTBOUND_ATTEMPT_ROWS_PATIENCE,
     OUTBOUND_COMMIT_RETRY_FIRST, OUTBOUND_COMMIT_RETRY_MAX, OUTBOUND_CONNECT_TIMEOUT,
-    OUTBOUND_POLICY_PATIENCE, OUTBOUND_QUIT_TIMEOUT, OUTBOUND_SERVERS_LEFT_PER_TRY_MAX,
-    OUTBOUND_SESSIONS_PER_TRY_MAX, OUTBOUND_TRANSACTION_TIMEOUT,
+    OUTBOUND_MESSAGES_PER_CONNECTION_MAX, OUTBOUND_POLICY_PATIENCE, OUTBOUND_QUIT_TIMEOUT,
+    OUTBOUND_SERVERS_LEFT_PER_TRY_MAX, OUTBOUND_SESSIONS_PER_TRY_MAX, OUTBOUND_TRANSACTION_TIMEOUT,
 };
 use tabellarius_types::mta_sts::MtaStsMode;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -51,6 +51,9 @@ enum Leave {
 pub(super) enum Ended {
     /// A server took a connection.
     Reached,
+    /// The same, and it ended before each recipient had its turn: the claim is to
+    /// be given back for the others.
+    Unfinished,
     /// None of those it went to did, or the DNS left it waiting for what it asked
     /// about them and it went to none: the domain is left alone for a while.
     Unreached,
@@ -73,12 +76,18 @@ struct Standing {
     lacks: Option<OwnCause>,
     /// What the attempt gave.
     ended: Option<AttemptResult>,
-    /// Whether the server has room for it in another transaction.
-    is_in_another: bool,
+    /// Whether it waits for another transaction, over this connection or the
+    /// next one.
+    waits_for_turn: bool,
     is_committed: bool,
 }
 
 impl Standing {
+    /// Whether it has a result that no later attempt changes.
+    fn is_final(&self) -> bool {
+        self.is_committed && !matches!(self.ended, Some(AttemptResult::Deferred(_)))
+    }
+
     /// Notes `answer`. What a server said is not forgotten for a reason of our
     /// own: that none of the others was reached tells less.
     fn put_off(&mut self, answer: Answer) {
@@ -231,14 +240,16 @@ impl<'a, N: Network> Attempt<'a, N> {
 
     /// Makes the attempt.
     pub(super) async fn run(&mut self) -> Ended {
-        match self.deliver().await {
+        let is_unfinished = match self.deliver().await {
             Err(Leave::Full) if self.waits => return Ended::Full,
             Err(Leave::Full | Leave::Crowded) => return Ended::Crowded,
-            Ok(()) | Err(Leave::NotNow) => {}
-        }
+            Err(Leave::NotNow) => false,
+            Ok(()) => self.standings.iter().any(|one| one.ended.is_none()),
+        };
         self.shared.connections.stop_waiting(&self.claim.domain);
         self.write_rows().await;
         match (self.is_connected, self.addresses) {
+            _ if is_unfinished => Ended::Unfinished,
             (true, _) => Ended::Reached,
             (false, 0) if !self.is_unanswered => Ended::NotDialed,
             (false, _) => Ended::Unreached,
@@ -252,6 +263,7 @@ impl<'a, N: Network> Attempt<'a, N> {
         for standing in &mut self.standings {
             standing.put_off(Answer::Own(OwnCause::Internal));
         }
+        self.end_turns();
         // The worker leaves nothing else undone when the store closes.
         let _ = self.settle(false, &mut None).await;
     }
@@ -307,7 +319,7 @@ impl<'a, N: Network> Attempt<'a, N> {
             while let Some(server) = servers.next() {
                 let has_next = servers.len() > 0 || route.has_next();
                 match self.try_server(&server, has_next).await? {
-                    Tried::Server if self.may_go_on() => {}
+                    Tried::Server if self.may_go_on() && !self.leaves_some_for_later() => {}
                     Tried::Server => {
                         self.is_unasked |= has_next;
                         break 'route;
@@ -323,6 +335,7 @@ impl<'a, N: Network> Attempt<'a, N> {
         if self.is_full && self.addresses == 0 && self.standings.iter().all(|s| s.ended.is_none()) {
             return Err(Leave::Full);
         }
+        self.end_turns();
         self.settle(false, &mut None).await
     }
 
@@ -559,6 +572,28 @@ impl<'a, N: Network> Attempt<'a, N> {
 
     fn push(&mut self, detail: AttemptDetail, recipients: Vec<(usize, Option<Answer>)>) {
         self.dialed.push(Dialed { detail, recipients });
+    }
+
+    /// Whether a server decided over some recipients for good, and others still
+    /// wait for their turn there: they come back to it without a try, and there are
+    /// fewer each time. Another server of the domain is for when it takes no mail:
+    /// what that one says of them could end them.
+    fn leaves_some_for_later(&self) -> bool {
+        let waits = self.standings.iter().any(|one| one.waits_for_turn);
+        waits && self.standings.iter().any(Standing::is_final)
+    }
+
+    /// Ends the wait of those that had no turn, unless they are left for later:
+    /// they are put off as any other.
+    fn end_turns(&mut self) {
+        if self.leaves_some_for_later() {
+            return;
+        }
+        for standing in &mut self.standings {
+            if std::mem::take(&mut standing.waits_for_turn) && standing.later.is_none() {
+                standing.put_off(Answer::Own(OwnCause::NoTurn));
+            }
+        }
     }
 
     /// Whether another server may be tried, if there is one.
@@ -805,59 +840,74 @@ impl<'a, N: Network> Attempt<'a, N> {
     }
 
     /// Sends the message over `connection`, which is as `terms` ask, to the
-    /// recipients that are left, in as many transactions as the server wants, and
-    /// commits the results of each before the connection does anything else.
+    /// recipients that are left, those with one return path in a transaction, or in
+    /// as many as the server wants. Commits the results of each before the connection
+    /// does anything else.
     async fn hand_over(
         &mut self,
         mut connection: Connection<N::Stream>,
         terms: &Terms,
         has_next: bool,
     ) -> Result<Used<N::Stream>, Leave> {
-        let (is_reused, mut is_first) = (connection.used > 0, true);
+        let is_reused = connection.used > 0;
         let Some(message) = self.message().await? else {
             return Ok(Used::Well);
         };
-        let left = self.standings.iter().enumerate();
-        let left = left.filter(|(_, standing)| standing.ended.is_none());
-        let mut chosen: Vec<usize> = left.map(|(index, _)| index).collect();
+        let (mut left, mut dialed) = (Vec::new(), None);
+        for (index, standing) in self.standings.iter_mut().enumerate() {
+            standing.waits_for_turn = standing.ended.is_none();
+            if standing.waits_for_turn {
+                left.push(index);
+            }
+        }
         let mut connection = loop {
+            let path_of = |index: &usize| &message.recipients[*index].return_path;
+            let path = left.first().map(path_of);
+            let of_one_path = left.iter().filter(|index| Some(path_of(index)) == path);
+            let chosen: Vec<usize> = of_one_path.copied().collect();
             let session = &mut connection.session;
             let sent = session.send(&message, &chosen, &mut self.deadline).await;
-            let is_gone = !session.is_in_transaction() && sent.said_nothing();
-            if is_reused && is_gone && !self.deadline.is_over() {
-                return Ok(Used::WasGone(Box::new(connection)));
-            }
-            if std::mem::take(&mut is_first) {
-                self.sessions += 1;
-                self.addresses += usize::from(is_reused);
-            }
-            self.is_connected = true;
+            let took_sender = session.is_in_transaction() || sent.was_sent;
+            let is_over = self.deadline.is_over();
+            let is_put_off = |verdict: &Verdict| matches!(verdict, Verdict::Later(_));
+            let was_cut = sent.broken.is_some() && sent.verdicts.iter().all(is_put_off);
+            let row = match dialed {
+                None if is_reused && !took_sender && sent.said_nothing() && !is_over => {
+                    for standing in &mut self.standings {
+                        standing.waits_for_turn = false;
+                    }
+                    return Ok(Used::WasGone(Box::new(connection)));
+                }
+                // It had enough after those before, and heard nothing of these.
+                Some(_) if !took_sender && was_cut => return Ok(Used::Well),
+                Some(row) => row,
+                None => {
+                    self.sessions += 1;
+                    self.addresses += usize::from(is_reused);
+                    self.is_connected = true;
+                    let protection = connection.session.protection().clone();
+                    // Without a policy nobody asked for more.
+                    let shortfall = connection.session.shortfall();
+                    let shortfall = shortfall.filter(|_| terms.demands.basis != Basis::Nothing);
+                    let shortfall = shortfall.cloned();
+                    let way = &connection.way;
+                    let detail = self.detail(way, terms, protection, shortfall, None);
+                    self.push(detail, Vec::new());
+                    *dialed.insert(self.dialed.len() - 1)
+                }
+            };
             connection.used += 1;
-            let protection = connection.session.protection().clone();
-            // Without a policy nobody asked for more.
-            let shortfall = connection.session.shortfall();
-            let shortfall = shortfall.filter(|_| terms.demands.basis != Basis::Nothing);
-            let shortfall = shortfall.cloned();
-            (self.shared.site.happened)(Event::Connected(&protection));
-            let of_each = chosen.iter().copied().zip(sent.verdicts);
-            let (mut in_another, mut recipients) = (Vec::new(), Vec::new());
-            for (index, verdict) in of_each {
-                let is_in_another = matches!(verdict, Verdict::InAnother(_));
+            (self.shared.site.happened)(Event::Connected(connection.session.protection()));
+            for (index, verdict) in chosen.into_iter().zip(sent.verdicts) {
                 let answer = self.note(index, verdict, sent.was_sent);
-                match is_in_another {
-                    true => in_another.push(index),
-                    false => recipients.push((index, answer)),
+                if !self.standings[index].waits_for_turn {
+                    self.dialed[row].recipients.push((index, answer));
                 }
             }
-            let detail = self.detail(&connection.way, terms, protection, shortfall, None);
-            self.push(detail, recipients);
             let mut kept = Some(connection);
             let goes_on = has_next && self.may_go_on();
             self.is_unasked |= has_next && !goes_on;
             self.settle(goes_on, &mut kept).await?;
-            for &index in &in_another {
-                self.standings[index].is_in_another = false;
-            }
             // Gone when the results could not be committed at once.
             let Some(next) = kept else {
                 return Ok(Used::Well);
@@ -866,13 +916,16 @@ impl<'a, N: Network> Attempt<'a, N> {
                 return Ok(Used::Well);
             }
             connection = next;
-            if in_another.is_empty() {
+            left.retain(|index| self.standings[*index].waits_for_turn);
+            if left.is_empty()
+                || connection.used >= OUTBOUND_MESSAGES_PER_CONNECTION_MAX
+                || self.deadline.is_over()
+            {
                 break connection;
             }
             if !connection.session.reset(&mut self.deadline).await {
                 return Ok(Used::Well);
             }
-            chosen = in_another;
         };
         // Nobody waits for the message any more, but its place in the spool.
         drop(message);
@@ -894,6 +947,7 @@ impl<'a, N: Network> Attempt<'a, N> {
     /// that does not decide.
     fn note(&mut self, index: usize, verdict: Verdict, was_sent: bool) -> Option<Answer> {
         let standing = &mut self.standings[index];
+        standing.waits_for_turn = false;
         match verdict {
             Verdict::Delivered(reply) => {
                 standing.ended = Some(AttemptResult::Delivered(Answer::Reply(reply)));
@@ -923,7 +977,7 @@ impl<'a, N: Network> Attempt<'a, N> {
                 Some(Answer::Own(cause))
             }
             Verdict::InAnother(reply) => {
-                standing.is_in_another = true;
+                standing.waits_for_turn = true;
                 standing.put_off(Answer::Reply(reply));
                 None
             }
@@ -964,7 +1018,7 @@ impl<'a, N: Network> Attempt<'a, N> {
     ) -> Result<(), Leave> {
         for index in 0..self.standings.len() {
             let standing = &self.standings[index];
-            if standing.ended.is_none() && !goes_on && !standing.is_in_another {
+            if standing.ended.is_none() && !goes_on && !standing.waits_for_turn {
                 self.standings[index].ended = Some(self.conclude(standing));
             }
         }

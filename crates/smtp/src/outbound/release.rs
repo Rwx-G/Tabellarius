@@ -8,10 +8,10 @@ use tabellarius_crypto::CryptoError;
 use tabellarius_delivery::{TraceError, TraceHeader};
 use tabellarius_identity::ChangeError;
 use tabellarius_queue::{
-    Answer, AttemptResult, Claim, Notify, OriginalRecipient, OwnCause, QueueError, Returned,
-    spool_outbound_body,
+    Answer, AttemptResult, Claim, Notify, OwnCause, QueueError, Returned, spool_outbound_body,
 };
 use tabellarius_store::{Spooled, Store, StoreError};
+use tabellarius_types::bounce::BounceToken;
 use tabellarius_types::host::DomainName;
 
 use super::signing::{Outgoing, Signatures, origin_of};
@@ -22,8 +22,6 @@ use super::{Event, Site};
 /// message.
 #[derive(Clone)]
 pub struct Unsigned<'a> {
-    /// The sender of the envelope; `None` for the null reverse path.
-    pub return_path: Option<Cow<'a, str>>,
     /// The recipients.
     pub recipients: Vec<Receiver<'a>>,
     /// The header lines above the text, each with its end.
@@ -45,10 +43,27 @@ pub struct Unsigned<'a> {
 pub struct Receiver<'a> {
     /// Its address, whose domain has the form the DNS has.
     pub address: Cow<'a, str>,
-    /// When the sender wants a report.
+    /// The sender of the envelope for it, where its bounces go.
+    pub return_path: ReturnPath,
+    /// When its server is asked for a report, which is to name this address,
+    /// whoever the message is sent on to.
     pub notify: Option<Notify>,
-    /// The recipient as the first sender wrote it.
-    pub original: Option<&'a OriginalRecipient>,
+}
+
+/// An address the server makes for the bounces of one recipient. Its text is not
+/// kept: a hundred of them would be as long as the envelope.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ReturnPath {
+    /// Its local part.
+    pub token: BounceToken,
+    /// The domain of the author, the same for every recipient of a message.
+    pub domain: Arc<DomainName>,
+}
+
+impl fmt::Display for ReturnPath {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}@{}", self.token, self.domain)
+    }
 }
 
 /// Shows no address.
@@ -81,12 +96,6 @@ impl Unsigned<'_> {
     pub(super) fn size(&self) -> usize {
         self.head.len() + self.text.size()
     }
-
-    /// Whether a server without `SMTPUTF8` cannot take it, whoever it is for.
-    pub(super) fn needs_utf8(&self) -> bool {
-        let sender = self.return_path.as_deref().unwrap_or_default();
-        self.has_utf8_header || !sender.is_ascii()
-    }
 }
 
 /// Why a message does not leave now.
@@ -118,11 +127,17 @@ pub enum ReleaseError {
     /// A key that opened does not sign.
     #[error("it cannot be signed: {0}")]
     Signature(#[from] CryptoError),
+    /// Its `From` is not one mailbox, so no domain is that of its bounces.
+    #[error("its From is not one mailbox")]
+    NoAuthor,
+    /// No key signs the bounce tokens yet.
+    #[error("there is no key for its return paths yet")]
+    NoBounceKey,
 }
 
 impl ReleaseError {
     /// Whether nothing is wrong with the message: it is closed, the store
-    /// closes, or others take the room it needs.
+    /// closes, others take the room it needs, or the server has no key for it yet.
     pub(super) fn is_of_the_moment(&self) -> bool {
         let of_store =
             |error: &StoreError| matches!(error, StoreError::SpoolFull | StoreError::Closed);
@@ -130,6 +145,7 @@ impl ReleaseError {
             Self::Queue(QueueError::MessageClosed { .. } | QueueError::NoSuchMessage { .. }) => {
                 true
             }
+            Self::NoBounceKey => true,
             Self::Queue(QueueError::MessageBody { source, .. }) => of_store(source),
             Self::Queue(QueueError::Store(error))
             | Self::Store(error)
@@ -138,6 +154,7 @@ impl ReleaseError {
             | Self::Trace(_)
             | Self::Address
             | Self::LineEnds
+            | Self::NoAuthor
             | Self::Keys(_)
             | Self::DkimKeysUnusable
             | Self::Signature(_) => false,
@@ -158,23 +175,19 @@ impl ReleaseError {
 
 /// The message of `claim` as it leaves at `now_unix_ms`, to all its recipients.
 /// Its body was read whole and checked by then, so nothing begins that could not
-/// end. The signatures come last: they cover the bytes that leave.
+/// end. The signatures come last: they cover the bytes that leave. Those are the
+/// same for every recipient, whose return path is in the envelope alone, so each
+/// signature holds for them all.
+///
+/// Whoever had it sent, the return paths are of the server, and so is what the
+/// receivers are asked to report: the failures, each with its recipient, and the
+/// header alone.
 pub(super) async fn release<'a>(
     store: &Arc<Store>,
     site: &Site,
     now_unix_ms: i64,
     claim: &'a Claim,
 ) -> Result<Outgoing<'a>, ReleaseError> {
-    let recipients = claim.recipients.iter().map(|claimed| {
-        let recipient = &claimed.recipient;
-        Ok(Receiver {
-            address: written(&recipient.address)?,
-            notify: recipient.notify,
-            original: recipient.original.as_ref(),
-        })
-    });
-    let recipients = recipients.collect::<Result<_, ReleaseError>>()?;
-    let return_path = claim.sender.as_deref().map(written).transpose()?;
     let envelope = &claim.envelope;
     let lines: Vec<&str> = envelope.received.iter().map(String::as_str).collect();
     let head = match lines.is_empty() {
@@ -182,19 +195,36 @@ pub(super) async fn release<'a>(
         false => TraceHeader::new("Received", &lines)?.as_text().into(),
     };
     let text = spool_outbound_body(store, claim.message).await?;
+    let signer = &site.signer;
+    let read = signer.read(store, text.clone(), origin_of(&claim.source));
+    let read = read.await?;
+    let domain = Arc::new(read.author().ok_or(ReleaseError::NoAuthor)?);
+    let recipients = claim.recipients.iter().map(|claimed| {
+        let address = written(&claimed.recipient.address)?;
+        let token = (site.bounce_token)(claimed.delivery)?.ok_or(ReleaseError::NoBounceKey)?;
+        Ok(Receiver {
+            return_path: ReturnPath {
+                token,
+                domain: Arc::clone(&domain),
+            },
+            notify: Some(Notify {
+                success: false,
+                failure: true,
+                delay: false,
+            }),
+            address,
+        })
+    });
+    let recipients = recipients.collect::<Result<_, ReleaseError>>()?;
     let message = Unsigned {
-        return_path,
         recipients,
         has_utf8_header: !head.is_ascii(),
         has_eight_bit: envelope.has_eight_bit || !head.is_ascii(),
         head,
         text,
-        returned: envelope.returned,
+        returned: Some(Returned::Headers),
         id: envelope.id.as_deref(),
     };
-    let signer = &site.signer;
-    let origin = origin_of(&claim.source);
-    let read = signer.read(store, message.text.clone(), origin).await?;
     let (outgoing, signatures) = signer.finish(store, message, &read, now_unix_ms).await?;
     if let Some(signatures) = signatures {
         if signatures == Signatures::None {
@@ -205,17 +235,10 @@ pub(super) async fn release<'a>(
     Ok(outgoing)
 }
 
-/// `address` with its domain in the form the DNS has. An address literal, which
-/// only a sender may have, stays as it is.
+/// `address` with its domain in the form the DNS has.
 fn written(address: &str) -> Result<Cow<'_, str>, ReleaseError> {
-    let (local_part, domain) = address.rsplit_once('@').ok_or(ReleaseError::Address)?;
-    let is_literal = domain.starts_with('[') && domain.ends_with(']') && domain.is_ascii();
-    let typed = domain;
-    let domain = match DomainName::parse_typed(domain) {
-        Ok(domain) => Cow::from(domain.to_string()),
-        Err(_) if is_literal => Cow::from(domain),
-        Err(_) => return Err(ReleaseError::Address),
-    };
+    let (local_part, typed) = address.rsplit_once('@').ok_or(ReleaseError::Address)?;
+    let domain = DomainName::parse_typed(typed).map_err(|_| ReleaseError::Address)?;
     let is_quoted =
         local_part.len() > 1 && local_part.starts_with('"') && local_part.ends_with('"');
     let ends_it = |character: char| {
@@ -224,10 +247,10 @@ fn written(address: &str) -> Result<Cow<'_, str>, ReleaseError> {
     if is_quoted && !is_quoted_whole(&local_part[1..local_part.len() - 1]) {
         return Err(ReleaseError::Address);
     }
-    if local_part.is_empty() || local_part.contains(ends_it) || domain.contains(['<', '>', ' ']) {
+    if local_part.is_empty() || local_part.contains(ends_it) {
         return Err(ReleaseError::Address);
     }
-    Ok(match domain == typed {
+    Ok(match domain.as_str() == typed {
         true => address.into(),
         false => format!("{local_part}@{domain}").into(),
     })
@@ -308,11 +331,11 @@ mod tests {
             (r#""a"b"@example.net"#, None),
             (r#""a\"@example.net"#, None),
             (r#""a\\"b"@example.net"#, None),
-            ("user01@[192.0.2.1]", Some("user01@[192.0.2.1]")),
+            ("user01@[192.0.2.1]", None),
             ("a>b@example.net", None),
             ("a\r\nDATA@example.net", None),
             ("\"a\r\nDATA\"@example.net", None),
-            ("user01@[192.0.2.1>]", None),
+            ("user01@example>.net", None),
             ("user01", None),
             ("@example.net", None),
         ] {

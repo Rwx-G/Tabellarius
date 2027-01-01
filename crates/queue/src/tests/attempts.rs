@@ -63,6 +63,7 @@ fn a_cause_and_what_an_attempt_met_keep_their_codes() {
             (16, OwnCause::DkimKeysUnusable),
             (17, OwnCause::DaneUnmet),
             (18, OwnCause::DaneUnknown),
+            (19, OwnCause::NoTurn),
         ]
     );
     assert_eq!(u8::from(Downgrade::NotOffered), 1);

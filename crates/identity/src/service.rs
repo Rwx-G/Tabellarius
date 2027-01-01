@@ -589,18 +589,23 @@ async fn commit(
 
 /// The id of the next identity. The writer refuses to create it with another.
 async fn next_id(store: &Store) -> Result<SendingIdentityId, StoreError> {
+    let last = last_id(store, IDENTITIES).await?;
+    // Past the last id, the allocation in the writer says there is none.
+    Ok(SendingIdentityId::from_allocated(
+        NonZeroU64::MIN.saturating_add(last),
+    ))
+}
+
+/// The last id `table` ever had, 0 before the first.
+pub(crate) async fn last_id(store: &Store, table: &'static str) -> Result<u64, StoreError> {
     let last: i64 = store
-        .read(DatabaseName::Global, |connection| {
+        .read(DatabaseName::Global, move |connection| {
             connection.query_row(
                 "SELECT coalesce(max(seq), 0) FROM sqlite_sequence WHERE name = ?1",
-                [IDENTITIES],
+                [table],
                 |row| row.get(0),
             )
         })
         .await?;
-    // Past the last id, the allocation in the writer says there is none.
-    let last = u64::try_from(last).unwrap_or(0);
-    Ok(SendingIdentityId::from_allocated(
-        NonZeroU64::MIN.saturating_add(last),
-    ))
+    Ok(u64::try_from(last).unwrap_or(0))
 }

@@ -17,10 +17,12 @@ use tabellarius_types::lifecycle::{
 };
 use tabellarius_types::peer::OriginalClient;
 
+use crate::bounces::{self, BounceRefused, RecordBounce};
 use crate::message::{
     DropReason, Envelope, Findings, InboundId, Notify, OriginalRecipient, Outcome, Recipient,
     Returned, Target, UnknownOutcome,
 };
+use crate::outbound_message::DamagedRow;
 use crate::outbound_ops::{self, ExpireOutbound, FinishAttempt, PruneOutbound, SubmitOutbound};
 use crate::{attempts, policies, sending_counts, sql};
 
@@ -70,6 +72,12 @@ pub enum QueueOpError {
     /// A row holds an outcome this build does not know.
     #[error(transparent)]
     Outcome(#[from] UnknownOutcome),
+    /// A bounce changes nothing.
+    #[error(transparent)]
+    Bounce(#[from] BounceRefused),
+    /// A row of the messages that leave cannot be read.
+    #[error(transparent)]
+    Damaged(#[from] DamagedRow),
     /// An envelope or what goes with it could not be encoded for its row.
     #[error("the envelope cannot be stored: {0}")]
     Envelope(#[from] CodecError),
@@ -209,6 +217,8 @@ pub enum QueueOp {
     ExpireOutbound(ExpireOutbound),
     /// Variant 7.
     PruneOutbound(PruneOutbound),
+    /// Variant 8.
+    RecordBounce(Box<RecordBounce>),
 }
 
 /// The family owning the messages in transit.
@@ -270,6 +280,8 @@ impl OpFamily for QueueFamily {
         variant(5, "FinishAttempt", StorageEffect::DoesNotGrow),
         variant(6, "ExpireOutbound", StorageEffect::DoesNotGrow),
         variant(7, "PruneOutbound", StorageEffect::DoesNotGrow),
+        // The receiver keeps the report until there is room.
+        variant(8, "RecordBounce", StorageEffect::Grows),
     ];
     const TABLES: &'static [Table] = &[
         // `body` is `id` while the record is open, and `NULL` after: the
@@ -359,7 +371,8 @@ impl OpFamily for QueueFamily {
             outbound_ops::EVENTS,
             PersonalData::Metadata,
             LifecycleEvent::OutboundMessageClosed,
-            "the ops of the attempts for a pruned message, with what the receivers answered",
+            "the ops of the attempts for a pruned message and of its bounces, with what the \
+             receivers answered",
         ),
         attempts::ATTEMPTS_LIFECYCLE,
         sending_counts::COUNTS_LIFECYCLE,
@@ -397,6 +410,7 @@ impl OpFamily for QueueFamily {
             QueueOp::FinishAttempt(_) => 5,
             QueueOp::ExpireOutbound(_) => 6,
             QueueOp::PruneOutbound(_) => 7,
+            QueueOp::RecordBounce(_) => 8,
         }
     }
 
@@ -409,6 +423,7 @@ impl OpFamily for QueueFamily {
             QueueOp::FinishAttempt(payload) => encode_payload(payload),
             QueueOp::ExpireOutbound(payload) => encode_payload(payload),
             QueueOp::PruneOutbound(payload) => encode_payload(payload),
+            QueueOp::RecordBounce(payload) => encode_payload(payload),
         }
     }
 
@@ -425,6 +440,7 @@ impl OpFamily for QueueFamily {
             (5, 1) => decode_payload(payload).map(QueueOp::FinishAttempt),
             (6, 1) => decode_payload(payload).map(QueueOp::ExpireOutbound),
             (7, 1) => decode_payload(payload).map(QueueOp::PruneOutbound),
+            (8, 1) => decode_payload(payload).map(QueueOp::RecordBounce),
             _ => Err(CodecError::UnknownVariant { variant, version }),
         }
     }
@@ -452,6 +468,10 @@ impl OpFamily for QueueFamily {
             QueueOp::FinishAttempt(finish) => {
                 QueueOp::FinishAttempt(outbound_ops::prepare_finish(finish, prepare)?)
             }
+            QueueOp::RecordBounce(bounce) => {
+                bounce.check(prepare)?;
+                QueueOp::RecordBounce(bounce)
+            }
             op @ (QueueOp::PruneInbound(_)
             | QueueOp::ExpireOutbound(_)
             | QueueOp::PruneOutbound(_)) => op,
@@ -467,6 +487,7 @@ impl OpFamily for QueueFamily {
             QueueOp::FinishAttempt(finish) => outbound_ops::apply_finish(finish, tx),
             QueueOp::ExpireOutbound(expire) => outbound_ops::apply_expire(expire, tx),
             QueueOp::PruneOutbound(prune) => outbound_ops::apply_prune_outbound(*prune, tx),
+            QueueOp::RecordBounce(bounce) => bounce.apply(tx),
         }
     }
 
@@ -540,7 +561,12 @@ impl OpFamily for QueueFamily {
                 position: Position(NonZeroU64::MIN),
             }),
         ];
-        [of_inbound, outbound_ops::golden_samples()].concat()
+        [
+            of_inbound,
+            outbound_ops::golden_samples(),
+            bounces::golden_samples(),
+        ]
+        .concat()
     }
 }
 

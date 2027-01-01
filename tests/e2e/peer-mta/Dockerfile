@@ -1,8 +1,9 @@
 # Peer MTA of the e2e harness: Postfix in the foreground, accepting relay
 # from the harness network, and mail for a few domains, which it throws away: it
-# refuses one recipient of them and puts another one off. The mail of one goes
-# to verify.py, which writes what dkimpy makes of its signatures. Its log goes
-# to standard output, and to a file a test may read: it holds the dialogues with
+# refuses one recipient of them, puts another one off, and takes the mail of a
+# third one before it gives it up, which it reports to the sender. The mail of
+# one goes to verify.py, which writes what dkimpy makes of its signatures. Its log
+# goes to standard output, and to a file a test may read: it holds the dialogues with
 # the server under test. Three things are not as they come:
 # - it uses TLS where it is offered, and tells who gave it a message to who
 #   offers to hear it, each time over a new connection;
@@ -34,12 +35,13 @@ RUN set -eu; \
         transport_retry_time=1s \
         "virtual_mailbox_domains=over-tls.test plain.test enforced.test unnamed.test mistaken.test untls.test tested.test by-key.test by-authority.test both.test mismatched.test blocked.test unproven.test forged.insecure.test" \
         virtual_transport=discard: \
+        "transport_maps=inline:{ {gone@over-tls.test=gone:}, {verified@over-tls.test=dkim:} }" \
         "smtpd_recipient_restrictions=check_recipient_access inline:{ {refused@over-tls.test=550 5.1.1 nobody here}, {deferred@over-tls.test=450 4.2.1 not now} }" \
         smtpd_forbid_bare_newline=normalize \
         smtpd_forbid_bare_newline_exclusions= \
         cleanup_replace_stray_cr_lf=no; \
-    postconf -e "transport_maps=inline:{ {verified@over-tls.test=dkim:} }"; \
     postconf -M "dkim/unix=dkim unix - n n - - pipe user=nobody argv=/usr/local/bin/verify.py /var/log/peer/dkim.log"; \
+    postconf -M "gone/unix=gone unix - n n - - pipe user=nobody argv=/bin/false"; \
     postconf -F '*/*/chroot = n'
 COPY --chmod=755 verify.py /usr/local/bin/
 

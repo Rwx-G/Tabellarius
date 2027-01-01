@@ -199,6 +199,16 @@ pub struct ReadText<'s> {
     _turn: Option<SemaphorePermit<'s>>,
 }
 
+impl ReadText<'_> {
+    /// The domain of the one mailbox in the one `From` of the text; `None` when
+    /// there is not exactly one of each, or nobody here vouches for it. No message
+    /// that was submitted has so many fields that it cannot be told.
+    pub(super) fn author(&self) -> Option<DomainName> {
+        let fields = self.covered.as_ref()?.fields.as_ref()?;
+        SignedFields::author_domain(&[fields])
+    }
+}
+
 /// How the mail of a domain stands.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Standing {

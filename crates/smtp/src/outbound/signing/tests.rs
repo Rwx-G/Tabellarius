@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use tabellarius_store::test_families::test_master_keys;
 use tabellarius_types::ManualClock;
+use tabellarius_types::limits::OUTGOING_HEADER_MAX_BYTES;
 
 use super::*;
 use hosted::{Hosted, MADE_AT, families, intents};
@@ -56,7 +57,6 @@ impl Site {
         let mut writer = self.store.outbound_spool().receive();
         writer.append(text.as_bytes()).await.expect("room");
         Unsigned {
-            return_path: None,
             recipients: Vec::new(),
             head: head.into(),
             text: writer.finish().await.expect("whole"),
@@ -113,6 +113,26 @@ async fn mail_is_signed_for_those_the_server_vouches_for_alone() {
         let (_, signatures) = finished.expect("released");
         let is_signed = signatures == Some(Signatures::Both);
         assert_eq!(is_signed, !passed_on.contains(&origin), "{origin:?}");
+    }
+}
+
+/// The bounces of a message come back to the domain of its author.
+#[tokio::test]
+async fn the_author_is_told_of_any_header_a_client_may_submit() {
+    let site = Site::open("author").await;
+    let origin = OutgoingOrigin::IdentitySubmission;
+    let around = "From: \"\" <a@example.org>\r\n".len();
+    let name = "x".repeat(OUTGOING_HEADER_MAX_BYTES - around);
+    let longest = format!("From: \"{name}\" <a@example.org>\r\n\r\nFrom: b@example.net\r\n");
+    for (text, expected) in [
+        (longest.as_str(), Some("example.org")),
+        ("Subject: a\r\n\r\nFrom: a@example.org\r\n", None),
+        ("From: a@example.org\r\nFrom: a@example.org\r\n\r\n", None),
+    ] {
+        let text = site.message("", text).await.text;
+        let read = site.signer.read(&site.store, text, origin).await;
+        let author = read.expect("read").author();
+        assert_eq!(author.as_ref().map(DomainName::as_str), expected);
     }
 }
 

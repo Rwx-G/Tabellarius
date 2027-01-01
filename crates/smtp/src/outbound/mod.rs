@@ -48,6 +48,18 @@
 //! end of a message was sent, no other server gets it in the same attempt,
 //! whatever became of the reply.
 //!
+//! # Where a bounce goes
+//!
+//! Each recipient has a return path of its own: a token of its Delivery record,
+//! made at each attempt, at the domain of the author ([`Site::bounce_token`]). So
+//! each has a transaction of its own as well, one after the other over the same
+//! connection, and a receiver that offers `DSN` is asked to report a failure and
+//! to name the recipient in it.
+//!
+//! A server that ends the connection part of the way has those that had no turn
+//! come back at once, without a try being counted, as long as the attempt gave one
+//! of the others a final result.
+//!
 //! # What stays apart
 //!
 //! A domain has a part of the attempts under way
@@ -88,10 +100,12 @@ use std::time::Duration;
 use tabellarius_queue::{
     AttemptDetail, AttemptResult, Claim, Outbound, Protection, WaitingRecipients,
 };
-use tabellarius_store::Store;
+use tabellarius_store::{Store, StoreError};
 use tabellarius_tls::ClientTls;
 use tabellarius_types::Clock;
+use tabellarius_types::bounce::BounceToken;
 use tabellarius_types::host::DomainName;
+use tabellarius_types::id::DeliveryId;
 use tabellarius_types::limits::{
     OUTBOUND_ATTEMPT_ROWS_BYTES, OUTBOUND_DOMAIN_PAUSE, OUTBOUND_DOMAINS_PAUSED_MAX,
     OUTBOUND_LOOK_INTERVAL, OUTBOUND_POLICY_WAITS_MAX, OUTBOUND_TRANSACTIONS_MAX,
@@ -109,7 +123,7 @@ use connections::{Connection, Connections};
 
 pub use internet::Internet;
 pub use kept::KeptInQueue;
-pub use release::{Receiver, ReleaseError, Unsigned};
+pub use release::{Receiver, ReleaseError, ReturnPath, Unsigned};
 pub use route::{Network, Nowhere, Route, Sources};
 pub use session::{ClientSession, Deadline, Failure, NotOpened, Opening, Transaction, Verdict};
 pub use signing::{Outgoing, ReadText, Signatures, Signer, signatures_of, vouches_for_author};
@@ -146,6 +160,10 @@ pub enum Event<'a> {
     Waiting(WaitingRecipients),
 }
 
+/// Makes the bounce token of a delivery.
+pub type BounceTokenOf =
+    Box<dyn Fn(DeliveryId) -> Result<Option<BounceToken>, StoreError> + Send + Sync>;
+
 /// What the delivery asks of the server it is in.
 pub struct Site {
     /// The name this server gives itself.
@@ -158,6 +176,9 @@ pub struct Site {
     pub is_hosted: Box<dyn Fn(&DomainName) -> bool + Send + Sync>,
     /// Who signs the mail.
     pub signer: Arc<Signer>,
+    /// The token a bounce of a delivery comes back to; none while no key signs,
+    /// and then no message leaves.
+    pub bounce_token: BounceTokenOf,
     /// Told of each event.
     pub happened: Box<dyn Fn(Event<'_>) + Send + Sync>,
 }
@@ -202,7 +223,7 @@ impl Pauses {
         match ended {
             Ended::Unreached | Ended::Crowded => {}
             // Another attempt got through meanwhile.
-            Ended::Reached => {
+            Ended::Reached | Ended::Unfinished => {
                 self.0.remove(&domain);
                 return;
             }
@@ -418,7 +439,7 @@ async fn attempt<N: Network>(shared: &Arc<Shared<N>>, claim: Claim) -> Ended {
         return Ended::NotDialed;
     };
     drop(attempt);
-    if matches!(ended, Ended::Full | Ended::Crowded) {
+    if matches!(ended, Ended::Full | Ended::Crowded | Ended::Unfinished) {
         claim.release();
     }
     ended
@@ -435,6 +456,7 @@ mod tests {
         let (until, until_later) = (begun + OUTBOUND_DOMAIN_PAUSE, later + OUTBOUND_DOMAIN_PAUSE);
         for (ended, from_none, from_one) in [
             (Ended::Reached, None, None),
+            (Ended::Unfinished, None, None),
             (Ended::Unreached, Some(until_later), Some(until_later)),
             (Ended::Crowded, Some(until_later), Some(until_later)),
             (Ended::NotDialed, None, Some(until)),

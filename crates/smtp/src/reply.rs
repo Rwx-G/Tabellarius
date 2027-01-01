@@ -185,6 +185,15 @@ impl Reply {
         }
     }
 
+    /// Nobody has to send the message `id` again, and nothing of it is stored.
+    pub(crate) fn taken(id: &str) -> Self {
+        Self {
+            code: 250,
+            enhanced: Some((0, 0)),
+            text: format!("Message {id} taken").into(),
+        }
+    }
+
     /// The copy `id` was judged.
     pub(crate) fn judged(id: &str) -> Self {
         Self {

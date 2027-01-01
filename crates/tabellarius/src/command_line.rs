@@ -191,6 +191,11 @@ pub(crate) enum AdminCommand {
         #[command(subcommand)]
         command: DkimCommand,
     },
+    /// Read and rotate the key that signs the address bounces come back to.
+    BounceKey {
+        #[command(subcommand)]
+        command: BounceKeyCommand,
+    },
     /// Read and change the accounts that receive mail.
     ///
     /// Every change goes to the audit log, which names the account by a
@@ -496,6 +501,19 @@ pub(crate) enum DkimCommand {
         /// The domain, as `domain list` shows it.
         #[arg(value_parser = NonEmptyStringValueParser::new())]
         domain: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum BounceKeyCommand {
+    /// Show the key that signs and those bounces are still taken for.
+    Show,
+    /// Make another key, which signs from now on: who learned the one before can
+    /// forge no bounce once it is no longer taken, at the time `show` gives. The
+    /// change goes to the audit log.
+    Rotate {
+        #[command(flatten)]
+        reason: Reason,
     },
 }
 
@@ -1153,6 +1171,7 @@ mod tests {
             (&["account"][..], "names the account by a pseudonym"),
             (&["dkim"], "with the selectors of the keys"),
             (&["dkim", "confirm"], "which the audit log then says"),
+            (&["bounce-key", "rotate"], "goes to the audit log"),
             (&["account", "app-password"], "never has its label"),
             (&["alias"], "the Alias and the accounts by pseudonyms"),
             (&["spam", "explain"], "goes to the audit log first"),

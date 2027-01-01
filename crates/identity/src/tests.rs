@@ -2,6 +2,7 @@
 //! publishes, what it is refused for, what a start makes of what is stored.
 //! The sign-ins are tested in the binary, which has the TLS they need.
 
+mod bounce;
 mod dkim;
 
 use std::net::IpAddr;
@@ -25,8 +26,8 @@ use tabellarius_types::actor::{Actor, Principal};
 use tabellarius_types::host::{DomainName, HostSet};
 use tabellarius_types::id::SendingIdentityId;
 use tabellarius_types::limits::{
-    DOMAIN_USES_LISTED_MAX, SENDING_IDENTITIES_MAX, SENDING_IDENTITY_SENDERS_MAX,
-    SENDING_IDENTITY_SOURCES_MAX,
+    DOMAIN_USES_LISTED_MAX, SENDING_DOMAIN_MAX_LEN, SENDING_IDENTITIES_MAX,
+    SENDING_IDENTITY_SENDERS_MAX, SENDING_IDENTITY_SOURCES_MAX,
 };
 use tabellarius_types::sending::{
     AllowedSender, SendingIdentityName, SendingIdentityType, SendingLimits, SourceNetwork,
@@ -43,8 +44,8 @@ const DOMAIN: &str = "example.org";
 const SENDER: &str = "shop@example.org";
 pub(crate) const POINT: PausePoint = PausePoint::WriterCommit;
 
-/// A data directory, removed on drop.
-pub(crate) struct Site(PathBuf);
+/// A data directory, removed on drop, with the clock of its stores.
+pub(crate) struct Site(PathBuf, Arc<ManualClock>);
 
 impl Drop for Site {
     fn drop(&mut self) {
@@ -70,7 +71,7 @@ impl Site {
             std::process::id()
         ));
         std::fs::create_dir_all(root.join("data")).expect("created");
-        Self(root)
+        Self(root, Arc::new(ManualClock::new(AT)))
     }
 
     async fn open(&self) -> Arc<Store> {
@@ -94,7 +95,7 @@ impl Site {
             test_master_keys(&self.0.join("credentials")).expect("KEK"),
             Arc::new(registry),
             Arc::new(intents),
-            Arc::new(ManualClock::new(AT)),
+            Arc::clone(&self.1) as _,
         );
         Arc::new(store.await.expect("opened"))
     }
@@ -400,6 +401,42 @@ async fn what_no_identity_can_be_is_refused_and_stores_nothing() {
     assert_eq!(server.count("audit_entries").await, entries);
     let (_, stays) = server.get("shop").expect("there");
     assert_eq!(stays, *created);
+    server.stop().await;
+}
+
+/// The mail of an identity comes back to an address the server makes there.
+#[tokio::test]
+async fn a_sender_domain_leaves_room_for_the_return_path() {
+    let site = Site::new("long-domain");
+    let server = site.first_start().await;
+    let of_length = |length: usize| {
+        let labels = format!("{}.{}.", "a".repeat(63), "b".repeat(63));
+        let rest = "c".repeat(length - labels.len() - ".example.org".len());
+        // A label has 63 characters at most.
+        let (first, second) = rest.split_at(rest.len() / 2);
+        format!("{labels}{first}.{}.example.org", &second[1..])
+    };
+    let [longest, too_long] = [0, 1].map(|more| of_length(SENDING_DOMAIN_MAX_LEN + more));
+    assert_eq!(longest.len(), SENDING_DOMAIN_MAX_LEN);
+    let to = |domain: &str| Replacement {
+        senders: Some([sender(&format!("*@{domain}"))].into()),
+        ..Replacement::default()
+    };
+    for name in [&longest, &too_long] {
+        server.host(name).await;
+    }
+    server.create(new("shop")).await.expect("created");
+    server.change("shop", to(&longest)).await.expect("changed");
+    let expected = Refusal::DomainTooLong {
+        domain: domain(&too_long),
+    };
+    let refused = refusal(server.change("shop", to(&too_long)).await);
+    assert_eq!(refused, expected);
+    let another = NewIdentity {
+        senders: [sender(&format!("*@{too_long}"))].into(),
+        ..new("other")
+    };
+    assert_eq!(refusal(server.create(another).await), expected);
     server.stop().await;
 }
 

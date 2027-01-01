@@ -497,6 +497,7 @@ fn use_policy(stage: &mut Stage, policy: PolicySource) {
     stage.server = Arc::new(Server {
         site: stage.site.clone(),
         delivery: stage.delivery.clone(),
+        bounces: stage.bounces.clone(),
         spool: stage.server.spool.clone(),
         clock: stage.clock.clone(),
         tls: Arc::new(ServerTls::new(

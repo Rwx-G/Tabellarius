@@ -153,6 +153,10 @@ statements! {
                 LEFT JOIN outbound_messages ON position = message
          WHERE delivery_records.id = ?1 ORDER BY number";
 
+    /// What a bounce needs of a Delivery record.
+    SENT_DELIVERY = "SELECT origin, submitter, recipient_key, status FROM delivery_records
+         WHERE id = ?1";
+
     /// Adds the next address of a try.
     ADD_ATTEMPT = "INSERT INTO outbound_attempts (delivery, try, number, at, detail)
          SELECT ?1, ?2, coalesce(max(number), 0) + 1, ?3, ?4

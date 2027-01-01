@@ -9,6 +9,7 @@
 
 use std::collections::VecDeque;
 use std::io;
+use std::num::NonZeroU64;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::task::{Context, Poll};
@@ -17,16 +18,18 @@ use libfuzzer_sys::fuzz_target;
 use tabellarius_delivery::OutgoingOrigin;
 use tabellarius_fuzz::{StreamInput, master_keys, runtime, scratch_dir};
 use tabellarius_identity::DkimKeys;
-use tabellarius_queue::{Answer, Notify, OriginalRecipient, Protection, Reply};
+use tabellarius_queue::{Answer, Notify, Protection, Reply};
 use tabellarius_smtp::outbound::{
-    ClientSession, Deadline, Failure, NotOpened, Opening, Outgoing, Receiver, Signer, Transaction,
+    ClientSession, Deadline, Failure, NotOpened, Opening, Outgoing, Receiver, ReturnPath, Signer, Transaction,
     Transport, Unsigned, Verdict,
 };
 use tabellarius_store::{Registry, Store};
 use tabellarius_tls::{CertificateCheck, ClientTls, PolicyText};
 use tabellarius_types::SystemClock;
 use tabellarius_types::alert::NoAlerts;
+use tabellarius_types::bounce::BounceToken;
 use tabellarius_types::host::DomainName;
+use tabellarius_types::id::{AllocatedId, DeliveryId};
 use tabellarius_types::limits::{OUTBOUND_ANSWER_TEXT_MAX_BYTES, OUTBOUND_REMOTE_ID_MAX_BYTES};
 use tabellarius_types::text::is_one_line;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -64,19 +67,19 @@ fn client() -> &'static Client {
             let text = text.finish().await.expect("whole");
             (store, text)
         });
-        static ORIGINAL: OnceLock<OriginalRecipient> = OnceLock::new();
-        let original = ORIGINAL.get_or_init(|| OriginalRecipient {
-            kind: "rfc822".to_owned(),
-            address: "list@example.org".to_owned(),
-        });
+        let delivery = DeliveryId::from_allocated(NonZeroU64::MIN);
+        let domain = Arc::new(DomainName::parse("example.org").expect("a name"));
         let receiver = |address: &'static str| Receiver {
             address: address.into(),
+            return_path: ReturnPath {
+                token: BounceToken::signed(1, delivery, |_| [0xa5; BounceToken::MAC_BYTES]),
+                domain: Arc::clone(&domain),
+            },
             notify: Some(Notify {
                 success: false,
                 failure: true,
                 delay: true,
             }),
-            original: Some(original),
         };
         let addresses = [
             "user01@example.net",
@@ -84,7 +87,6 @@ fn client() -> &'static Client {
             "user03@example.net",
         ];
         let message = Unsigned {
-            return_path: Some("sender@example.org".into()),
             recipients: addresses.map(receiver).into(),
             head: Vec::new(),
             text: text.clone(),

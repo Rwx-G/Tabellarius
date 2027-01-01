@@ -19,7 +19,7 @@ use tabellarius_directory::{CreateAccountStore, Directory, DirectoryFamily, Usag
 use tabellarius_dnscheck::outbound::{Ipv6Site, Ipv6Watch, Sending};
 use tabellarius_dnscheck::{Answer, Answering, Lookup, RecordType, Verifier};
 use tabellarius_identity::{
-    DkimKeys, Identities, IdentityFamily, RemoveSuppressionList, uses_of_domain,
+    BounceKeys, DkimKeys, Identities, IdentityFamily, RemoveSuppressionList, uses_of_domain,
 };
 use tabellarius_spam::learning::{Learner, Reading};
 use tabellarius_spam::metric::SPAM_METRIC;
@@ -31,11 +31,11 @@ use tabellarius_store::test_families::{Alpha, Beta, GlobalNotes, test_master_key
 use tabellarius_store::{
     IntentRegistry, KeyringFamily, MailboxFamily, Registry, SequenceFamily, Store,
 };
-use tabellarius_types::ManualClock;
 use tabellarius_types::alert::NoAlerts;
 use tabellarius_types::egress::reputation::{Asked, InstallType, Service, Switch};
 use tabellarius_types::host::{DomainName, HostSet};
 use tabellarius_types::limits::SUPPRESSION_LIST_RETENTION;
+use tabellarius_types::{Clock, ManualClock};
 use tokio::sync::watch;
 use tower::ServiceExt;
 
@@ -123,6 +123,7 @@ pub async fn admin(
     let (settings, _) = Settings::load(registry, store).await.expect("loaded");
     let directory = directory(vec![uses_of_domain], store).await;
     let identities = Arc::new(Identities::load(store).await.expect("loaded"));
+    let bounce_keys = BounceKeys::load(store, clock.now_unix_ms()).await;
     let list = include_bytes!("../../../../tests/fixtures/password-list/list.bin");
     let breached = BreachedPasswords::from_bytes(list).expect("a list");
     let limits = tabellarius_auth::Limits::default;
@@ -142,6 +143,7 @@ pub async fn admin(
         auth: Arc::new(auth.expect("a key")),
         directory,
         identities,
+        bounce_keys: Arc::new(bounce_keys.expect("loaded")),
         dkim: Arc::new(DkimKeys::default()),
         published_dkim: Arc::new(|_, _| {
             Box::pin(async { Err("no nameserver answers".to_owned()) })

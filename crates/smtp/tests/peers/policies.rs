@@ -9,7 +9,7 @@ use tabellarius_tls::TrustAnchors;
 
 use crate::peers::{Net, Peer, address, shows};
 
-pub const TEXT: &str = "Subject: hello\r\n\r\nhello\r\n";
+pub const TEXT: &str = "From: shop@example.org\r\nSubject: hello\r\n\r\nhello\r\n";
 /// What a server of today offers, but for TLS.
 pub const MODERN: &[&str] = &["PIPELINING", "SIZE 50000000", "8BITMIME", "SMTPUTF8", "DSN"];
 pub const DOMAIN: &str = "example.net";

@@ -18,11 +18,13 @@ use tabellarius_spam::{
 use tabellarius_store::Spool;
 use tabellarius_tls::{ServerTls, Serves, TlsProof};
 use tabellarius_types::Clock;
+use tabellarius_types::bounce::BounceToken;
 use tabellarius_types::egress::reputation::Service;
 use tabellarius_types::host::DomainName;
-use tabellarius_types::id::AccountId;
+use tabellarius_types::id::{AccountId, DeliveryId};
 use tabellarius_types::limits::{
-    SMTP_LISTING_WAIT_MAX, SMTP_RECIPIENTS_MAX, SMTP_RECIPIENTS_REFUSED_MAX, SMTP_SESSION_TIMEOUT,
+    DELIVERY_REPORT_SOURCE_MAX_BYTES, SMTP_LISTING_WAIT_MAX, SMTP_RECIPIENTS_MAX,
+    SMTP_RECIPIENTS_REFUSED_MAX, SMTP_SESSION_TIMEOUT,
 };
 use tabellarius_types::peer::{OriginalClient, Peer, SendingClient};
 use tabellarius_types::shadow::unmarked;
@@ -30,6 +32,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::{Instant, sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
+use crate::bounces::{BounceMail, BounceRefusal, BounceTaken, Bounced};
 use crate::connection::{self, Start, Stop};
 use crate::extension::{LONGEST_COMMAND_LINE, capabilities};
 use crate::reply::Reply;
@@ -122,6 +125,11 @@ pub(crate) struct Mail {
     recipients: Vec<Recipient>,
     /// The recipients of a copy: a transaction has those or the others.
     copied: Vec<CopiedRecipient>,
+    /// The delivery whose bounce it is: the transaction has no recipient but that
+    /// one.
+    bounced: Option<Bounced>,
+    /// The one that is looked up for the last recipient.
+    sought: Option<DeliveryId>,
     /// Set by the first recipient taken.
     refusals: Option<Refusals>,
     /// Set with it: the check of the sender is under way from then on.
@@ -130,6 +138,12 @@ pub(crate) struct Mail {
     waiting: Option<Named>,
     /// Those refused for a list, whose row is written when this is dropped.
     refused_for_a_list: Option<RefusedForAList>,
+}
+
+impl Mail {
+    fn is_without_recipient(&self) -> bool {
+        self.recipients.is_empty() && self.copied.is_empty() && self.bounced.is_none()
+    }
 }
 
 /// Adds to `known` what a relay says of its client in one command.
@@ -310,10 +324,13 @@ impl Policy for Inbound {
         }
     }
 
-    /// Lets the lists that refuse clients answer, for
-    /// [`SMTP_LISTING_WAIT_MAX`] at most, and goes on with the recipient that
-    /// waited.
+    /// Looks up the delivery of a bounce. Otherwise lets the lists that refuse
+    /// clients answer, for [`SMTP_LISTING_WAIT_MAX`] at most, and goes on with the
+    /// recipient that waited.
     async fn settle(session: &mut Session) -> Turn {
+        if let Some(delivery) = session.mail_of().and_then(|mail| mail.sought.take()) {
+            return session.find_bounced(delivery).await;
+        }
         if let Some(check) = session.client_check() {
             // What is late is for who judges the message.
             let _ = timeout(SMTP_LISTING_WAIT_MAX, check.wait_for_lists()).await;
@@ -326,7 +343,12 @@ impl Policy for Inbound {
     }
 
     fn has_recipient(mail: &Mail) -> bool {
-        !(mail.recipients.is_empty() && mail.copied.is_empty())
+        !mail.is_without_recipient()
+    }
+
+    fn kept_at_most(mail: &Mail) -> Option<usize> {
+        let bounced = mail.bounced.as_ref();
+        bounced.map(|_| DELIVERY_REPORT_SOURCE_MAX_BYTES)
     }
 
     fn start_message(session: &mut Session) -> Result<(), Reply> {
@@ -336,7 +358,10 @@ impl Policy for Inbound {
         Ok(())
     }
 
-    fn message_refused(&self, reply: &Reply) {
+    fn message_refused(&self, mail: Option<&Mail>, reply: &Reply) {
+        if let Some(bounced) = mail.and_then(|mail| mail.bounced.as_ref()) {
+            self.server.bounces.not_received(bounced);
+        }
         self.count(if self.is_copy {
             Event::CopyNotJudged
         } else if reply.code < 500 {
@@ -515,6 +540,8 @@ impl Session {
             id: env_id,
             recipients: Vec::new(),
             copied: Vec::new(),
+            bounced: None,
+            sought: None,
             refusals: None,
             judged: None,
             waiting: None,
@@ -537,7 +564,7 @@ impl Session {
             Err(turn) => return turn,
         };
         let (named, needs_utf8) = (mail.recipients.len() + mail.copied.len(), mail.needs_utf8);
-        let is_of_copies = !mail.copied.is_empty();
+        let is_of_others = !mail.copied.is_empty() || mail.bounced.is_some();
         let notify = RCPT_NOTIFY_SUCCESS | RCPT_NOTIFY_FAILURE | RCPT_NOTIFY_DELAY;
         if flags & !(notify | RCPT_NOTIFY_NEVER) != 0 {
             self.note_refused_recipient();
@@ -558,7 +585,13 @@ impl Session {
             let address = format!("{local_part}@{domain}");
             return self.rcpt_of_a_copy(address);
         }
-        if is_of_copies {
+        if let (Some(domain), Some(token)) = (domain, BounceToken::read(local_part))
+            && let Ok(domain) = DomainName::parse_typed(domain)
+            && self.policy.server.site.hosts(&domain)
+        {
+            return self.rcpt_of_a_bounce(&token);
+        }
+        if is_of_others {
             return self.defer_recipient(Reply::TOO_MANY_RECIPIENTS);
         }
         // Every answer named: one the directory learns to give has to be
@@ -570,15 +603,7 @@ impl Session {
         };
         let (accounts, tag) = match resolution {
             Resolution::NotLocal => return self.refuse_recipient(Reply::NO_RELAY),
-            Resolution::Unknown => {
-                let server = &self.policy.server;
-                let transaction = self.transaction.as_ref();
-                if transaction.is_some_and(|named| server.guesses.note(&named.mail.peer)) {
-                    self.policy.count(Event::TooManyUnknownRecipients);
-                    self.has_to_wait = true;
-                }
-                return self.refuse_recipient(Reply::NO_SUCH_RECIPIENT);
-            }
+            Resolution::Unknown => return self.refuse_unknown_recipient(),
             Resolution::NoPostmaster => return self.defer_recipient(Reply::RECIPIENT_NOT_NOW),
             Resolution::Found(Recipients {
                 step: _,
@@ -620,6 +645,54 @@ impl Session {
         })
     }
 
+    /// Refuses a recipient there is not, which may be a guess.
+    fn refuse_unknown_recipient(&mut self) -> Turn {
+        let server = &self.policy.server;
+        let transaction = self.transaction.as_ref();
+        if transaction.is_some_and(|named| server.guesses.note(&named.mail.peer)) {
+            self.policy.count(Event::TooManyUnknownRecipients);
+            self.has_to_wait = true;
+        }
+        self.refuse_recipient(Reply::NO_SUCH_RECIPIENT)
+    }
+
+    /// Looks at a recipient that has the structure of `token`. Only one this
+    /// server made costs more than that, or learns that it has to be alone.
+    fn rcpt_of_a_bounce(&mut self, token: &BounceToken) -> Turn {
+        let delivery = match self.policy.server.bounces.check(token) {
+            Ok(delivery) => delivery,
+            Err(refusal) => return self.refuse_bounce(refusal),
+        };
+        let Some(mail) = self.mail_of() else {
+            return Turn::Reply(Reply::OUT_OF_ORDER);
+        };
+        if !mail.is_without_recipient() {
+            return self.defer_recipient(Reply::TOO_MANY_RECIPIENTS);
+        }
+        mail.sought = Some(delivery);
+        Turn::Wait
+    }
+
+    async fn find_bounced(&mut self, delivery: DeliveryId) -> Turn {
+        let found = self.policy.server.bounces.find(delivery).await;
+        let bounced = match found {
+            Ok(bounced) => bounced,
+            Err(refusal) => return self.refuse_bounce(refusal),
+        };
+        let Some(mail) = self.mail_of() else {
+            return Turn::Reply(Reply::OUT_OF_ORDER);
+        };
+        mail.bounced = Some(bounced);
+        Turn::Reply(Reply::RECIPIENT_TAKEN)
+    }
+
+    fn refuse_bounce(&mut self, refusal: BounceRefusal) -> Turn {
+        match refusal {
+            BounceRefusal::Unknown => self.refuse_unknown_recipient(),
+            BounceRefusal::NotNow => self.defer_recipient(Reply::RECIPIENT_NOT_NOW),
+        }
+    }
+
     /// Takes the recipient `address` of a copy, whose mark is taken off already,
     /// whatever it leads to. Nobody waits for the lists.
     fn rcpt_of_a_copy(&mut self, address: String) -> Turn {
@@ -628,7 +701,10 @@ impl Session {
             return self.refuse_recipient(Reply::NO_COPY);
         }
         let (is_mail, is_first) = match self.mail_of() {
-            Some(mail) => (!mail.recipients.is_empty(), mail.copied.is_empty()),
+            Some(mail) => {
+                let is_first = mail.copied.is_empty();
+                (is_first && !mail.is_without_recipient(), is_first)
+            }
             None => return Turn::Reply(Reply::OUT_OF_ORDER),
         };
         if is_mail {
@@ -792,6 +868,11 @@ impl Session {
 
     /// Hands the message received to the delivery, and gives its verdict.
     async fn deliver_mail(&mut self, mail: Mail, received: Received) -> Turn {
+        if let Some(bounced) = mail.bounced {
+            return self
+                .take_bounce(bounced, mail.sender.is_some(), received)
+                .await;
+        }
         let Mail {
             peer,
             sender,
@@ -800,6 +881,8 @@ impl Session {
             id: envelope_id,
             recipients,
             copied,
+            bounced: _,
+            sought: _,
             refusals,
             judged: Some(session),
             waiting: _,
@@ -919,6 +1002,43 @@ impl Session {
                 Turn::Renewed(Reply::judged(&id))
             }
             CopyOutcome::NotJudged => self.refuse_now(Reply::NOT_NOW),
+        };
+        discard(&id, text).await;
+        turn
+    }
+
+    /// Has the report of a failure taken. The peer learns nothing of what it came
+    /// to, unless it has to send it again.
+    async fn take_bounce(
+        &mut self,
+        bounced: Bounced,
+        has_sender: bool,
+        received: Received,
+    ) -> Turn {
+        let Received {
+            id,
+            at_unix_ms: received_at_unix_ms,
+            text,
+            ends_with_line: _,
+        } = received;
+        let mail = BounceMail {
+            id: id.clone(),
+            bounced,
+            has_sender,
+            received_at_unix_ms,
+            text: text.clone(),
+        };
+        self.is_with_the_delivery = true;
+        let taken = self.policy.server.bounces.take(mail).await;
+        self.is_with_the_delivery = false;
+        let turn = match taken {
+            BounceTaken::Taken => {
+                self.served_its_peer();
+                // Its line is that of who took it.
+                self.message_id = None;
+                Turn::Renewed(Reply::taken(&id))
+            }
+            BounceTaken::NotNow => self.refuse_now(Reply::NOT_NOW),
         };
         discard(&id, text).await;
         turn

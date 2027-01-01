@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use peers::{
     CONNECT, END, Gate, LIFE, MAIL_HOST, Net, Peer, Say, Stage, Tls, address, message, name,
-    nobody_signs, reply, works,
+    nobody_signs, reply, return_path, works,
 };
 use tabellarius_delivery::OutgoingOrigin;
 use tabellarius_dns::{Absence, Answer as Dns, Found};
@@ -36,8 +36,8 @@ use tabellarius_store::DatabaseName;
 use tabellarius_tls::{CertificateCheck, ClientTls, PolicyText, versions_offered_to_mail_servers};
 use tabellarius_types::alert::NoAlerts;
 use tabellarius_types::limits::{
-    OUTBOUND_ADDRESSES_PER_TRY_MAX, OUTBOUND_CONNECTIONS_PER_HOST_MAX, OUTBOUND_DOMAIN_PAUSE,
-    OUTBOUND_DOMAINS_PAUSED_MAX, OUTBOUND_IDLE_CONNECTION_TIME,
+    OUTBOUND_ADDRESSES_PER_TRY_MAX, OUTBOUND_CLAIM_LOST_PAUSE, OUTBOUND_CONNECTIONS_PER_HOST_MAX,
+    OUTBOUND_DOMAIN_PAUSE, OUTBOUND_DOMAINS_PAUSED_MAX, OUTBOUND_IDLE_CONNECTION_TIME,
     OUTBOUND_MESSAGES_PER_CONNECTION_MAX, OUTBOUND_PIECE_BYTES, OUTBOUND_RECIPIENTS_MAX,
     OUTBOUND_SERVERS_PER_TRY_MAX, OUTBOUND_SESSIONS_PER_TRY_MAX,
     OUTBOUND_SPOOL_MEMORY_PER_MESSAGE_BYTES, OUTBOUND_TRANSACTION_TIMEOUT,
@@ -45,7 +45,8 @@ use tabellarius_types::limits::{
 };
 use tabellarius_types::{Clock, SystemClock};
 
-const TEXT: &str = "Subject: hello\r\n\r\nhello\r\n";
+/// Its author is at another domain than the sender of its envelope.
+const TEXT: &str = "From: Shop <shop@example.com>\r\nSubject: hello\r\n\r\nhello\r\n";
 /// What a server of today offers, but for TLS.
 const MODERN: &[&str] = &["PIPELINING", "SIZE 50000000", "8BITMIME", "SMTPUTF8", "DSN"];
 
@@ -99,8 +100,10 @@ fn tries(record: &DeliveryRecord) -> Option<u32> {
 
 #[tokio::test]
 async fn each_recipient_has_the_answer_it_was_given_and_the_body_goes_once() {
-    for offers in [&[][..], MODERN] {
+    let each = [(&[][..], true), (MODERN, true), (MODERN, false)];
+    for (offers, is_shared) in each {
         let mut stage = Stage::start("three").await;
+        stage.shares_return_path.store(is_shared, Ordering::Relaxed);
         let peer = Peer::new(offers).but(|line| match line {
             line if line.contains("<later@") => reply("450 4.2.1 wait"),
             line if line.contains("<never@") => reply("550 5.1.1 nobody"),
@@ -117,8 +120,11 @@ async fn each_recipient_has_the_answer_it_was_given_and_the_body_goes_once() {
         assert_eq!(reply.command, AnsweredCommand::EndOfData);
         assert_eq!(reply.remote_id.as_deref(), Some("A1b2"));
         assert_eq!(&*reply.host, "mx.example.net");
-        // One commit has them all.
-        let (later, never) = (stage.record(first + 1).await, stage.record(first + 2).await);
+        // One commit has them all, if one transaction had.
+        let (later, never) = match is_shared {
+            true => (stage.record(first + 1).await, stage.record(first + 2).await),
+            false => (stage.tried(first + 1).await, stage.tried(first + 2).await),
+        };
         assert_eq!(
             (later.status, code(&later)),
             (DeliveryStatus::Deferred, 450)
@@ -305,7 +311,10 @@ async fn a_server_without_ehlo_gets_helo_and_that_is_noted() {
 
     // It has no extension, 8BITMIME included.
     let number = stage
-        .send(&["user01@example.net"], "\r\ncaf\u{e9}\r\n")
+        .send(
+            &["user01@example.net"],
+            "From: shop@example.org\r\n\r\ncaf\u{e9}\r\n",
+        )
         .await;
     let record = stage.tried(number).await;
     assert_eq!(
@@ -478,6 +487,7 @@ async fn once_its_end_was_sent_no_other_server_gets_a_message() {
 #[tokio::test]
 async fn recipients_a_server_has_no_room_for_go_in_another_transaction_at_once() {
     let mut stage = Stage::start("room").await;
+    stage.shares_return_path.store(true, Ordering::Relaxed);
     let taken = Arc::new(AtomicUsize::new(0));
     let peer = Peer::new(MODERN).but(move |line| {
         if line.starts_with("MAIL") {
@@ -507,8 +517,8 @@ async fn recipients_a_server_has_no_room_for_go_in_another_transaction_at_once()
 
 #[tokio::test]
 async fn a_message_goes_to_the_server_that_has_the_extension_it_needs() {
-    let eight_bit = "Subject: hello\r\n\r\ncaf\u{e9}\r\n";
-    let utf8 = "Subject: caf\u{e9}\r\n\r\nhello\r\n";
+    let eight_bit = "From: shop@example.org\r\n\r\ncaf\u{e9}\r\n";
+    let utf8 = "From: shop@example.org\r\nSubject: caf\u{e9}\r\n\r\nhello\r\n";
     for (text, to, lacks, has, cause) in [
         (
             eight_bit,
@@ -563,38 +573,271 @@ async fn a_message_goes_to_the_server_that_has_the_extension_it_needs() {
 }
 
 #[tokio::test]
-async fn the_parameters_of_the_submitter_go_to_a_server_that_offers_them() {
+async fn a_server_with_dsn_is_asked_to_report_failures_whatever_the_submitter_asked() {
     let mut stage = Stage::start("dsn").await;
     stage
         .net
         .domain("xn--bcher-kva.example", 1, Peer::new(MODERN));
     let now = stage.clock.now_unix_ms();
-    let to = ["user01@b\u{fc}cher.example"];
+    let to = [
+        "user01@b\u{fc}cher.example",
+        "us\u{e9}r@b\u{fc}cher.example",
+    ];
     let mut sent = message(&to, TEXT.as_bytes(), TlsRequirement::Opportunistic, now);
-    sent.envelope.returned = Some(Returned::Headers);
+    sent.envelope.returned = Some(Returned::Full);
     sent.envelope.id = Some("a+b".to_owned());
     sent.recipients[0].recipient.notify = Some(Notify {
         success: false,
-        failure: true,
+        failure: false,
         delay: false,
     });
     sent.recipients[0].recipient.original = Some(OriginalRecipient {
         kind: "rfc822".to_owned(),
         address: "list@example.org".to_owned(),
     });
-    let number = stage.queue(sent).await;
-    assert_eq!(stage.tried(number).await.status, DeliveryStatus::Delivered);
+    let first = stage.queue(sent).await;
+    for number in [first, first + 1] {
+        assert_eq!(stage.tried(number).await.status, DeliveryStatus::Delivered);
+    }
     stage.stop().await;
     let heard = stage.net.heard();
     let size = heard[0].bodies[0].len();
+    let from = |number| {
+        let path = return_path(number, "example.com");
+        format!("MAIL FROM:<{path}> SIZE={size}")
+    };
+    let asked = "RET=HDRS ENVID=a+2Bb";
+    let domain = "xn--bcher-kva.example";
     assert_eq!(
-        heard[0].lines[1..3],
+        heard[0].lines[1..7],
         [
-            format!("MAIL FROM:<sender@example.org> SIZE={size} RET=HDRS ENVID=a+2Bb"),
-            "RCPT TO:<user01@xn--bcher-kva.example> NOTIFY=FAILURE ORCPT=rfc822;list@example.org"
-                .to_owned(),
+            format!("{} {asked}", from(first)),
+            format!("RCPT TO:<user01@{domain}> NOTIFY=FAILURE ORCPT=rfc822;user01@{domain}"),
+            "DATA".to_owned(),
+            format!("{} SMTPUTF8 {asked}", from(first + 1)),
+            format!(
+                "RCPT TO:<us\u{e9}r@{domain}> NOTIFY=FAILURE ORCPT=utf-8;us\\x{{E9}}r@{domain}"
+            ),
+            "DATA".to_owned(),
         ]
     );
+}
+
+#[tokio::test]
+async fn each_recipient_has_a_return_path_and_its_result_before_the_next_one_goes() {
+    let mut stage = Stage::start("return-paths").await;
+    let (ends, goes_on) = (AtomicUsize::new(0), Arc::new(AtomicBool::new(false)));
+    let gate = is_set(&goes_on);
+    let peer = Peer::new(MODERN).but(move |line| {
+        let is_second = line == END && ends.fetch_add(1, Ordering::Relaxed) == 1;
+        is_second.then(|| Say::Once(gate.clone(), "250 ok".to_owned()))
+    });
+    stage.net.domain("example.net", 1, peer);
+    let to = ["a@example.net", "b@example.net", "c@example.net"];
+    let first = stage.send(&to, TEXT).await;
+    assert_eq!(stage.tried(first).await.status, DeliveryStatus::Delivered);
+    while stage.net.heard()[0].bodies.len() < 2 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    for number in [first + 1, first + 2] {
+        assert_eq!(stage.record(number).await.status, DeliveryStatus::Queued);
+    }
+    goes_on.store(true, Ordering::Relaxed);
+    for number in first..first + 3 {
+        assert_eq!(stage.tried(number).await.status, DeliveryStatus::Delivered);
+        // One server, whatever it took.
+        assert_eq!(stage.addresses(number, 1).await.len(), 1);
+    }
+    stage.stop().await;
+    let [heard] = &stage.net.heard()[..] else {
+        panic!("one connection");
+    };
+    let of = |verb| {
+        heard
+            .lines
+            .iter()
+            .filter(move |line| line.starts_with(verb))
+    };
+    for ((number, address), (mail, rcpt)) in (first..).zip(to).zip(of("MAIL").zip(of("RCPT"))) {
+        let path = return_path(number, "example.com");
+        assert!(mail.starts_with(&format!("MAIL FROM:<{path}>")), "{mail}");
+        assert!(rcpt.starts_with(&format!("RCPT TO:<{address}>")), "{rcpt}");
+    }
+    assert_eq!((heard.count("MAIL"), heard.bodies.len()), (3, 3));
+}
+
+#[tokio::test]
+async fn those_a_server_had_no_turn_for_come_back_at_once_without_a_try() {
+    for (how, most, has_another) in [
+        (Say::Reply("421 4.7.0 enough".to_owned()), 2, false),
+        (Say::Close, 2, false),
+        (Say::Close, 1, false),
+        (Say::Reply("421 4.7.0 enough".to_owned()), 2, true),
+        (Say::Close, 1, true),
+    ] {
+        let mut stage = Stage::start("turns").await;
+        let (taken, ends) = (AtomicUsize::new(0), how.clone());
+        let peer = Peer::new(MODERN).but(move |line| {
+            if line == CONNECT {
+                taken.store(0, Ordering::Relaxed);
+            }
+            let is_over = line.starts_with("MAIL") && taken.fetch_add(1, Ordering::Relaxed) >= most;
+            is_over.then(|| ends.clone())
+        });
+        let mut peers = vec![peer];
+        peers.extend(has_another.then(refuses_all));
+        servers(&stage.net, "example.net", peers);
+        let to: Vec<String> = (0..5).map(|user| format!("u{user}@example.net")).collect();
+        let to: Vec<&str> = to.iter().map(String::as_str).collect();
+        let first = stage.send(&to, TEXT).await;
+        for number in first..first + 5 {
+            let record = stage.tried(number).await;
+            let found = (record.status, tries(&record));
+            assert_eq!(found, (DeliveryStatus::Delivered, Some(1)), "{how:?}");
+        }
+        stage.stop().await;
+        let dialed = stage.net.dialed();
+        assert!(dialed.iter().all(|to| *to == address(1)), "{dialed:?}");
+        let heard = stage.net.heard();
+        let bodies: Vec<_> = heard.iter().map(|one| one.bodies.len()).collect();
+        let all_but_last = &bodies[..bodies.len() - 1];
+        assert!(
+            all_but_last.iter().all(|count| *count == most),
+            "{bodies:?}"
+        );
+        assert_eq!(bodies.iter().sum::<usize>(), 5);
+    }
+}
+
+/// A server that would end every recipient for good.
+fn refuses_all() -> Peer {
+    Peer::new(MODERN).but(|line| {
+        line.starts_with("RCPT")
+            .then(|| reply("550 5.1.1 no"))
+            .flatten()
+    })
+}
+
+/// The one that ends the connection here is this server.
+#[tokio::test]
+async fn those_a_used_connection_has_no_room_for_go_to_the_same_server_again() {
+    let mut stage = Stage::start("no-room").await;
+    let peers = vec![Peer::new(MODERN), refuses_all()];
+    servers(&stage.net, "example.net", peers);
+    for _ in 1..OUTBOUND_MESSAGES_PER_CONNECTION_MAX {
+        let number = stage.send(&["a@example.net"], TEXT).await;
+        stage.addresses(number, 1).await;
+    }
+    let to = ["a@example.net", "b@example.net", "c@example.net"];
+    let first = stage.send(&to, TEXT).await;
+    for number in first..first + 3 {
+        let record = stage.tried(number).await;
+        let found = (record.status, tries(&record));
+        assert_eq!(found, (DeliveryStatus::Delivered, Some(1)));
+    }
+    stage.stop().await;
+    assert_eq!(stage.net.dialed(), [address(1); 2]);
+    let heard = stage.net.heard();
+    let bodies: Vec<_> = heard.iter().map(|one| one.bodies.len()).collect();
+    assert_eq!(bodies, [OUTBOUND_MESSAGES_PER_CONNECTION_MAX, 2]);
+}
+
+/// It was offered to each server there is, so it waits as any other, though
+/// another recipient has its result.
+#[tokio::test]
+async fn one_that_was_put_off_waits_when_the_connection_to_the_next_server_is_gone() {
+    let mut stage = Stage::start("gone-next").await;
+    let puts_off = Peer::new(MODERN).but(|line| {
+        line.starts_with("RCPT TO:<b@")
+            .then(|| reply("450 4.2.0 later"))
+            .flatten()
+    });
+    let mails = AtomicUsize::new(0);
+    let ends = Peer::new(MODERN).but(move |line| {
+        let is_second = line.starts_with("MAIL") && mails.fetch_add(1, Ordering::Relaxed) > 0;
+        is_second.then_some(Say::Close)
+    });
+    servers(&stage.net, "example.net", vec![puts_off, ends]);
+    stage.net.mx("other.example", &[(1, "mx2.example.net")]);
+    let number = stage.send(&["a@other.example"], TEXT).await;
+    stage.addresses(number, 1).await;
+    stage.net.refuse(address(2));
+
+    let first = stage.send(&["a@example.net", "b@example.net"], TEXT).await;
+    assert_eq!(stage.tried(first).await.status, DeliveryStatus::Delivered);
+    let record = stage.tried(first + 1).await;
+    let found = (record.status, tries(&record));
+    assert_eq!(found, (DeliveryStatus::Deferred, Some(1)));
+    stage.stop().await;
+    let heard = stage.net.heard();
+    let asked = heard.iter().flat_map(|one| &one.lines);
+    let asked = asked.filter(|line| line.starts_with("RCPT TO:<b@"));
+    assert_eq!(asked.count(), 1);
+}
+
+#[tokio::test]
+async fn a_server_that_ends_the_connection_before_it_decides_puts_all_off() {
+    for at in ["MAIL", "RCPT", "DATA", END] {
+        let mut stage = Stage::start("all-off").await;
+        let closes = Peer::new(MODERN).but(move |line| line.starts_with(at).then_some(Say::Close));
+        stage.net.domain("example.net", 1, closes);
+        let first = stage.send(&["a@example.net", "b@example.net"], TEXT).await;
+        // The second one was never named to it.
+        for (number, cause) in [
+            (first, OwnCause::ConnectionLost),
+            (first + 1, OwnCause::NoTurn),
+        ] {
+            let record = stage.tried(number).await;
+            assert_eq!(
+                (record.status, own(&record), tries(&record)),
+                (DeliveryStatus::Deferred, cause, Some(1)),
+                "{at}"
+            );
+        }
+        assert_eq!(stage.net.dialed().len(), 1, "{at}");
+        stage.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_message_without_an_author_waits_and_nobody_is_connected_to() {
+    let mut stage = Stage::start("author").await;
+    stage.net.domain("example.net", 1, Peer::new(MODERN));
+    let number = stage.send(&["a@example.net"], "Subject: a\r\n\r\n").await;
+    let record = stage.tried(number).await;
+    assert_eq!(
+        (record.status, own(&record)),
+        (DeliveryStatus::Deferred, OwnCause::Internal)
+    );
+    assert!(stage.net.dialed().is_empty());
+    stage.stop().await;
+}
+
+/// Its bounces would come back to nowhere.
+#[tokio::test]
+async fn a_message_waits_without_a_try_while_no_key_signs_its_return_path() {
+    let mut stage = Stage::open("no-key").await;
+    stage.has_key.store(false, Ordering::Relaxed);
+    stage.deliver(Duration::from_secs(60));
+    stage.net.domain("example.net", 1, Peer::new(MODERN));
+    let (lines, _guards) = logs::Lines::capture();
+    let number = stage.send(&["a@example.net"], TEXT).await;
+    while !lines.take().contains("no key for its return paths") {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let record = stage.record(number).await;
+    assert_eq!(
+        (record.status, tries(&record)),
+        (DeliveryStatus::Queued, None)
+    );
+    assert!(stage.net.dialed().is_empty());
+
+    stage.has_key.store(true, Ordering::Relaxed);
+    stage.elapse(OUTBOUND_CLAIM_LOST_PAUSE);
+    let record = stage.tried(number).await;
+    let found = (record.status, tries(&record));
+    assert_eq!(found, (DeliveryStatus::Delivered, Some(1)));
+    stage.stop().await;
 }
 
 #[tokio::test]
@@ -604,7 +847,8 @@ async fn a_message_that_waits_in_a_file_arrives_whole() {
         .net
         .domain("example.net", 1, Peer::new(MODERN).with(works()));
     let line = "..0123456789 this line begins with dots\r\n";
-    let text = line.repeat(8 * OUTBOUND_SPOOL_MEMORY_PER_MESSAGE_BYTES / line.len());
+    let lines = line.repeat(8 * OUTBOUND_SPOOL_MEMORY_PER_MESSAGE_BYTES / line.len());
+    let text = format!("{TEXT}{lines}");
     let number = stage.send(&["user01@example.net"], &text).await;
     assert_eq!(stage.tried(number).await.status, DeliveryStatus::Delivered);
     stage.stop().await;
@@ -675,7 +919,7 @@ async fn much_mail_for_a_domain_that_never_answers_holds_no_other_up() {
     stage.net.dead(address(9));
     stage.net.domain("example.net", 1, Peer::new(MODERN));
     for _ in 0..ENTRIES {
-        stage.send(&["user01@dead.example"], "x").await;
+        stage.send(&["user01@dead.example"], TEXT).await;
     }
     stage.deliver(Duration::ZERO);
     while stage.net.dialed().len() < OUTBOUND_TRANSACTIONS_PER_DOMAIN_MAX {
@@ -904,7 +1148,7 @@ async fn many_domains_that_wait_for_one_server_hold_no_other_up() {
     for domain in 0..domains {
         let domain = format!("d{domain}.example");
         stage.net.mx(&domain, &[(1, "mx.example.net")]);
-        last = stage.send(&[&format!("user01@{domain}")], "x\r\n").await;
+        last = stage.send(&[&format!("user01@{domain}")], TEXT).await;
     }
     stage.net.domain("example.com", 2, Peer::new(MODERN));
     let other = stage.send(&["user01@example.com"], TEXT).await;
@@ -986,7 +1230,7 @@ async fn a_server_with_an_underscore_in_its_name_has_its_mail() {
 
 #[tokio::test]
 async fn an_extension_is_missing_for_good_only_once_every_server_was_asked() {
-    let eight_bit = "\r\ncaf\u{e9}\r\n";
+    let eight_bit = "From: shop@example.org\r\n\r\ncaf\u{e9}\r\n";
     let v6: IpAddr = "2001:db8::1".parse().expect("an address");
     for (count, is_last_asked, status) in [
         (
@@ -1489,17 +1733,13 @@ impl Fails {
 async fn a_server_that_cannot_get_rid_of_its_replies_has_the_commands_in_parts() {
     let stage = Stage::open("parts").await;
     let writer = stage.scratch.store.outbound_spool().receive();
-    let long = OriginalRecipient {
-        kind: "rfc822".to_owned(),
-        address: "o".repeat(490),
-    };
+    let long = "o".repeat(490);
     let receivers = (0..OUTBOUND_RECIPIENTS_MAX).map(|user| Receiver {
-        address: format!("user{user}@example.net").into(),
+        address: format!("{long}{user}@example.net").into(),
         notify: None,
-        original: Some(&long),
+        return_path: return_path(1, "example.org"),
     });
     let message = Unsigned {
-        return_path: None,
         recipients: receivers.collect(),
         head: Vec::new(),
         text: writer.finish().await.expect("whole"),
@@ -1568,11 +1808,10 @@ async fn each_command_can_fail_in_each_way() {
     writer.append(TEXT.as_bytes()).await.expect("room");
     let receiver = |address: &'static str| Receiver {
         address: address.into(),
+        return_path: return_path(1, "example.org"),
         notify: None,
-        original: None,
     };
     let message = Unsigned {
-        return_path: None,
         recipients: vec![receiver("a@example.net"), receiver("b@example.net")],
         head: Vec::new(),
         text: writer.finish().await.expect("whole"),

@@ -437,6 +437,13 @@ pub enum Action {
         /// The Delivery record of the failure that put it there.
         delivery: DeliveryId,
     },
+    /// Another key signs the bounce tokens.
+    BounceKeyRotate {
+        /// The version of the one that signed before.
+        old: u16,
+        /// The version of the one that signs.
+        new: u16,
+    },
 }
 
 impl Action {
@@ -495,6 +502,7 @@ impl Action {
             Action::DkimKeyImport { .. } => "domain.dkim.import",
             Action::SendingSuppressionListRead => "sending_identity.suppression.read",
             Action::SendingSuppressionRemove { .. } => "sending_identity.suppression.remove",
+            Action::BounceKeyRotate { .. } => "bounce_key.rotate",
         }
     }
 }
@@ -518,6 +526,8 @@ pub enum Target {
     ShadowSample,
     /// The time the store has recorded.
     Clock,
+    /// The keys of the bounce tokens.
+    BounceKeys,
     /// A Sending identity.
     SendingIdentity {
         /// Its id, never given to another.

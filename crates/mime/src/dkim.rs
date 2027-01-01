@@ -557,6 +557,15 @@ mod tests {
                 "From: \"a@example.net\"@example.org\r\n",
                 Some("example.org"),
             ),
+            (
+                "From: \"Shop, b@example.net\"\r\n\t<a@example.org>\r\nTo: c@example.net\r\n",
+                Some("example.org"),
+            ),
+            (
+                "X-From: b@example.net\r\n From: c@example.net\r\nFrom: a@example.org\r\n",
+                Some("example.org"),
+            ),
+            ("Subject: From: a@example.org\r\n", None),
             ("Sender: a@example.org\r\n", None),
             ("From:\r\n", None),
             ("From: a@example.org\r\nFrom:\r\n", None),

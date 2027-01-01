@@ -103,6 +103,18 @@
 //! which [`Deliver::deliver`] does not take. It is answered `250` once it was
 //! judged, whatever was found.
 //!
+//! # Bounces
+//!
+//! A recipient in a Hosted domain whose local part has the structure of a
+//! [`BounceToken`](tabellarius_types::bounce::BounceToken) is the return path of a
+//! message this server sent, or a forged one. The directory is not asked, nor are
+//! the lists, and the spam filter does not see the message. One that was forged
+//! is refused as any address there is not, without a read of a database, and
+//! counted with the guesses. It is alone in its transaction: another recipient is
+//! asked for again (`452`). The start of the message is read, the rest is dropped,
+//! and nothing of it is stored but what it reports ([`TakeBounces`]). Nobody ever
+//! answers it.
+//!
 //! # Bytes
 //!
 //! Only CRLF ends a line. A bare CR or LF, in a command or in a message, gets
@@ -148,6 +160,7 @@
 #[cfg(test)]
 extern crate self as tabellarius_smtp;
 
+mod bounces;
 mod connection;
 mod extension;
 mod guesses;
@@ -169,6 +182,9 @@ mod scratch;
 #[expect(dead_code, reason = "the integration tests use the rest")]
 mod support;
 
+pub use bounces::{
+    BounceMail, BounceOutcome, BounceRefusal, BounceTaken, Bounced, Bounces, TakeBounces,
+};
 pub use connection::TURNED_AWAY;
 pub use guesses::Guesses;
 pub use inbound::serve;

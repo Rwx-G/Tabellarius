@@ -155,6 +155,11 @@ pub(super) fn judged(took: &[Option<Duration>]) -> (String, bool) {
 /// Creates the Sending identity [`SHOP`] on the running server of `site`, as
 /// free as one can be, and gives its secret.
 pub(super) fn add_the_shop(site: &Site) -> String {
+    add_the_shop_sending_as(site, SENDER)
+}
+
+/// The same for one that may send as `sender`.
+pub(super) fn add_the_shop_sending_as(site: &Site, sender: &str) -> String {
     let most = SENDING_RECIPIENTS_RATE_MAX.to_string();
     let line = [
         "sending-identity",
@@ -171,7 +176,7 @@ pub(super) fn add_the_shop(site: &Site) -> String {
         "--per-day",
         &most,
     ];
-    site.administer(&[&line[..], &["--sender", SENDER], &limits].concat());
+    site.administer(&[&line[..], &["--sender", sender], &limits].concat());
     create_sending_credential(site, "web01").1
 }
 

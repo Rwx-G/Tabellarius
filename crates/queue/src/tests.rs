@@ -4,6 +4,7 @@
 mod accept;
 mod attempts;
 mod bodies;
+mod bounces;
 mod failure_classes;
 mod outbound;
 mod outcomes;
@@ -62,18 +63,11 @@ impl Site {
     }
 
     async fn open_at(&self, clock: Arc<ManualClock>) -> Store {
-        let registry = Registry::builder()
-            .family::<KeyringFamily>()
-            .family::<SequenceFamily>()
-            .family::<QueueFamily>()
-            .family::<Beta>()
-            .build()
-            .expect("registry");
         let handlers = IntentRegistry::builder().handler(QueueNotes);
         Store::open_with_intents(
             self.0.join("data"),
             test_master_keys(&self.0.join("credentials")).expect("KEK"),
-            Arc::new(registry),
+            Arc::new(registry()),
             Arc::new(handlers.build().expect("handlers")),
             clock,
         )
@@ -97,6 +91,16 @@ impl Site {
             })
             .collect()
     }
+}
+
+fn registry() -> Registry {
+    Registry::builder()
+        .family::<KeyringFamily>()
+        .family::<SequenceFamily>()
+        .family::<QueueFamily>()
+        .family::<Beta>()
+        .build()
+        .expect("registry")
 }
 
 fn system() -> Actor {

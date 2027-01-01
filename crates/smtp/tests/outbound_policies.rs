@@ -30,7 +30,9 @@ use peers::{
     policy, registry, reply, shows, works,
 };
 use rcgen::{CertificateParams, DnType, date_time_ymd};
-use tabellarius_dns::{Absence, Answer as InDns, Dns, Found as Records, Settings, TrustAnchor};
+use tabellarius_dns::{
+    Absence, Answer as InDns, Dns, Found as Records, Settings, TrustAnchor, Undecided,
+};
 use tabellarius_fetch::{FailureKind, Fetcher, Found, KeepError, KeptPolicies, Policies};
 use tabellarius_queue::{
     Answer, AppliedPolicy, DeliveryStatus, OwnCause, PolicyMode, Protection, TlsFailureKind,
@@ -42,9 +44,9 @@ use tabellarius_store::{JOURNAL_COMMIT_INTERVAL, Store};
 use tabellarius_tls::{ClientTls, PolicyText};
 use tabellarius_types::alert::NoAlerts;
 use tabellarius_types::limits::{
-    OUTBOUND_CONNECTIONS_PER_HOST_MAX, OUTBOUND_DOMAIN_PAUSE, OUTBOUND_POLICY_WAITS_MAX,
-    OUTBOUND_SERVERS_LEFT_PER_TRY_MAX, OUTBOUND_SERVERS_PER_TRY_MAX, OUTBOUND_TRANSACTIONS_MAX,
-    OUTBOUND_TRANSACTIONS_PER_DOMAIN_MAX, outbound_retry_pause,
+    OUTBOUND_CONNECTIONS_PER_HOST_MAX, OUTBOUND_DOMAIN_PAUSE, OUTBOUND_MESSAGES_PER_CONNECTION_MAX,
+    OUTBOUND_POLICY_WAITS_MAX, OUTBOUND_SERVERS_LEFT_PER_TRY_MAX, OUTBOUND_SERVERS_PER_TRY_MAX,
+    OUTBOUND_TRANSACTIONS_MAX, OUTBOUND_TRANSACTIONS_PER_DOMAIN_MAX, outbound_retry_pause,
 };
 use tabellarius_types::mta_sts::MtaStsMode;
 use tabellarius_types::{Clock, SystemClock};
@@ -659,6 +661,101 @@ async fn a_connection_serves_a_policy_only_when_it_was_checked_as_it_asks() {
     let heard = stage.net.heard();
     let bodies: Vec<_> = heard.iter().map(|one| one.bodies.len()).collect();
     assert_eq!(bodies, [1, 0]);
+}
+
+/// What leaves a server of a domain without a connection.
+fn leaves_one() -> [(&'static str, SetUp, OwnCause); 2] {
+    let unnamed: SetUp = |net| net.policy(DOMAIN, MtaStsMode::Enforce, &[SECOND]);
+    let silent: SetUp = |net| {
+        let reason = "timed out".to_owned();
+        net.dane(FIRST, Err(Undecided::Unavailable { reason }));
+        net.policy(DOMAIN, MtaStsMode::Enforce, &[FIRST, SECOND]);
+    };
+    [
+        ("not named", unnamed, OwnCause::MtaStsUnmet),
+        ("silent DNS", silent, OwnCause::DaneUnknown),
+    ]
+}
+
+/// Each recipient has a transaction of its own, and the server takes a few over
+/// a connection: the next ones are checked as the first one was.
+#[tokio::test]
+async fn every_transaction_goes_as_the_policy_asks_however_many_connections_it_takes() {
+    const MOST: usize = 2;
+    for (left, set_up, _) in leaves_one() {
+        for is_cap_ours in [false, true] {
+            let mut stage = Stage::start("sts-turns").await;
+            let (second, pem) = good(SECOND);
+            stage.net.trust(Some(authorities(&[pem]).await));
+            let taken = AtomicUsize::new(0);
+            let second = second.but(move |line| {
+                if line.starts_with("EHLO") {
+                    taken.store(0, Ordering::Relaxed);
+                }
+                let is_over = !is_cap_ours
+                    && line.starts_with("MAIL")
+                    && taken.fetch_add(1, Ordering::Relaxed) >= MOST;
+                is_over.then(|| Say::Reply("421 4.7.0 enough".to_owned()))
+            });
+            servers(&stage.net, vec![(FIRST, good(FIRST).0), (SECOND, second)]);
+            set_up(&stage.net);
+            let before = match is_cap_ours {
+                true => OUTBOUND_MESSAGES_PER_CONNECTION_MAX - MOST,
+                false => 0,
+            };
+            if before > 0 {
+                let to: Vec<String> = (0..before)
+                    .map(|user| format!("user{user}@example.net"))
+                    .collect();
+                let to: Vec<&str> = to.iter().map(String::as_str).collect();
+                let number = stage.send(&to, TEXT).await;
+                // Its connection waits for the next message by then.
+                stage.addresses(number, 2).await;
+            }
+            let to = ["a@example.net", "b@example.net", "c@example.net"];
+            let first = stage.send(&to, TEXT).await;
+            for number in first..first + 3 {
+                let record = stage.tried(number).await;
+                assert_eq!(record.status, DeliveryStatus::Delivered, "{left}");
+            }
+            stage.stop().await;
+            assert_eq!(stage.net.dialed(), [address(2); 2], "{left}");
+            let heard = stage.net.heard();
+            assert!(heard.iter().all(|one| one.is_over_tls), "{left}");
+            let bodies: Vec<_> = heard.iter().map(|one| one.bodies.len()).collect();
+            assert_eq!(bodies, [before + MOST, 1], "{left}");
+        }
+    }
+}
+
+/// Those the other server never heard of wait for what left the first one, which
+/// says more than that there was no turn for them.
+#[tokio::test]
+async fn a_server_that_is_left_is_what_those_without_a_turn_wait_for() {
+    for (left, set_up, cause) in leaves_one() {
+        for is_left_first in [true, false] {
+            let mut stage = Stage::start("sts-no-turn").await;
+            let (second, pem) = good(SECOND);
+            stage.net.trust(Some(authorities(&[pem]).await));
+            let closes = second.but(|line| line.starts_with("MAIL").then_some(Say::Close));
+            let mut peers = vec![(FIRST, good(FIRST).0), (SECOND, closes)];
+            if !is_left_first {
+                peers.reverse();
+            }
+            servers(&stage.net, peers);
+            set_up(&stage.net);
+            let first = stage.send(&["a@example.net", "b@example.net"], TEXT).await;
+            let record = stage.tried(first + 1).await;
+            assert!(
+                waits_for(&record, cause),
+                "{left}, {is_left_first}: {record:?}"
+            );
+            stage.stop().await;
+            assert_eq!(stage.net.dialed().len(), 1, "{left}");
+            let heard = stage.net.heard();
+            assert!(heard[0].bodies.is_empty() && heard[0].is_over_tls, "{left}");
+        }
+    }
 }
 
 #[tokio::test]
