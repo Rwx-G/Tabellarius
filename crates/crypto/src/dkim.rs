@@ -131,7 +131,11 @@ impl DkimKey {
             }
         };
         let pair = pair.map_err(|_| DkimKeyRefused::Inconsistent)?;
-        Self::of(pair).map_err(|_| DkimKeyRefused::Inconsistent)
+        let key = Self::of(pair).map_err(|_| DkimKeyRefused::Inconsistent)?;
+        // The library takes an RSA key whose factors are no primes, and then
+        // cannot sign with it.
+        key.probe().map_err(|_| DkimKeyRefused::Inconsistent)?;
+        Ok(key)
     }
 
     fn of(pair: Pair) -> Result<Self, CryptoError> {

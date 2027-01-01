@@ -81,10 +81,10 @@ fn lacks(found: &Found) -> Vec<String> {
                 format!("has {count} TXT records there, and there must be one")
             }
             ServerSays::Values(DkimRecordFound::Wrong { problem, text }) => {
-                format!("has a wrong record, \"{text}\": {problem}")
+                format!("has a wrong record, {problem}: \"{text}\"")
             }
             ServerSays::Alias(target) => {
-                format!("has an alias to {target}, which not every nameserver has")
+                format!("has an alias, which not every nameserver is known to have: {target}")
             }
             ServerSays::Silent(reason) => format!("gives no answer: {reason}"),
         };
@@ -106,6 +106,7 @@ fn short(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use tabellarius_dns::ServerText;
+    use tabellarius_types::limits::{DNS_TXT_CHARACTERS_MAX, DOMAIN_NAME_MAX_BYTES};
 
     use super::*;
 
@@ -141,13 +142,38 @@ mod tests {
             [
                 "ns1.example.org has no such record",
                 "ns2.example.org has 2 TXT records there, and there must be one",
-                "ns3.example.org has a wrong record, \"v=spf1\": it is no record of a DKIM key",
-                "ns4.example.org has an alias to x.example.net, which not every nameserver has",
+                "ns3.example.org has a wrong record, it is no record of a DKIM key: \"v=spf1\"",
+                "ns4.example.org has an alias, which not every nameserver is known to have: x.example.net",
                 "ns5.example.org gives no answer: a timeout",
             ]
         );
         assert_eq!(lacks(&found([])).len(), 1, "no nameserver has it");
         assert_eq!(lacks(&Err("no zone".to_owned())), ["no zone"]);
+    }
+
+    #[test]
+    fn what_is_wrong_is_told_however_long_the_rest_is() {
+        let long = "x".repeat(DOMAIN_NAME_MAX_BYTES);
+        let problem = "its h= does not allow SHA-256, which the server signs with";
+        let text = "\\u{1b}".repeat(DNS_TXT_CHARACTERS_MAX);
+        for (says, expected) in [
+            (
+                ServerSays::Values(DkimRecordFound::Wrong { problem, text }),
+                problem,
+            ),
+            (ServerSays::Alias(long.clone()), "is known to have"),
+        ] {
+            let found = PublishedText {
+                name: "s1._domainkey.example.org".to_owned(),
+                servers: vec![ServerText {
+                    server: long.clone(),
+                    says,
+                }],
+            };
+            let told = lacks(&Ok(found));
+            assert_eq!(told[0].chars().count(), DKIM_RECORD_TOLD_MAX_CHARS);
+            assert!(told[0].contains(expected), "{told:?}");
+        }
     }
 
     #[test]

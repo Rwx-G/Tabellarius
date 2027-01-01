@@ -8,7 +8,7 @@
 //! record and the RFC 6541 ATPS record.
 
 use super::Canonicalization;
-use crate::crypto::{Algorithm, VerifyingKey};
+use crate::crypto::{Algorithm, R_HASH_SHA1, R_HASH_SHA256, VerifyingKey};
 
 /// A DKIM1 public key record (RFC 6376, Section 3.6.1).
 ///
@@ -51,6 +51,10 @@ pub(crate) const R_SVC_EMAIL: u64 = 0x08;
 pub(crate) const R_FLAG_TESTING: u64 = 0x10;
 pub(crate) const R_FLAG_MATCH_DOMAIN: u64 = 0x20;
 pub(crate) const R_MULTIPLE_RECORDS: u64 = 0x80;
+/// An `h=` tag that names no hash this crate knows.
+pub(crate) const R_HASH_UNKNOWN: u64 = 0x100;
+/// An `s=` tag that names no service this crate knows.
+pub(crate) const R_SVC_UNKNOWN: u64 = 0x200;
 
 pub(crate) const RR_DNS: u8 = 0x01;
 pub(crate) const RR_OTHER: u8 = 0x02;
@@ -106,6 +110,20 @@ impl DomainKey {
     /// DKIM uses the first record that parses.
     pub fn has_multiple_records(&self) -> bool {
         (self.f & R_MULTIPLE_RECORDS) != 0
+    }
+
+    /// Whether the record lets its key be used with SHA-256: every hash is
+    /// allowed without an `h=` tag, and those it names with one (RFC 6376,
+    /// Section 3.6.1).
+    pub fn allows_sha256(&self) -> bool {
+        self.f & R_HASH_SHA256 != 0 || self.f & (R_HASH_SHA1 | R_HASH_UNKNOWN) == 0
+    }
+
+    /// Whether the record lets its key sign email: every service is allowed
+    /// without an `s=` tag, and those it names with one (RFC 6376, Section
+    /// 3.6.1).
+    pub fn allows_email(&self) -> bool {
+        self.f & (R_SVC_ALL | R_SVC_EMAIL) != 0 || self.f & R_SVC_UNKNOWN == 0
     }
 
     /// Verifies `signature`, made with `algorithm`, over `input`: a text that

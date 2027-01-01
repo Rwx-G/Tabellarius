@@ -8,6 +8,7 @@ use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use hickory_resolver::proto::op::{Message, ResponseCode};
 use hickory_resolver::proto::rr::rdata::{A, CNAME, NS, SOA, TXT};
@@ -62,6 +63,8 @@ enum Mode {
 struct State {
     records: Vec<(Name, RData)>,
     mode: Option<Mode>,
+    /// The names it does not answer about.
+    ignored: Vec<Name>,
     /// The questions that asked for recursion.
     recursions: usize,
 }
@@ -126,6 +129,9 @@ async fn serve(socket: UdpSocket, state: Arc<Mutex<State>>) {
 fn respond(request: &Message, state: &mut State) -> Option<Message> {
     let query = request.queries.first()?;
     let mode = state.mode.unwrap_or(Mode::Holding);
+    if state.ignored.contains(query.name()) {
+        return None;
+    }
     state.recursions += usize::from(request.metadata.recursion_desired);
     let mut response = Message::response(request.metadata.id, request.metadata.op_code);
     response.add_query(query.clone());
@@ -357,6 +363,49 @@ async fn one_address_of_a_server_that_answers_is_enough_but_two_must_agree() {
         .map(|server| server.says)
         .collect();
     assert_eq!(said, [values(&[]), values(&["new"])]);
+
+    // Whoever asks there gets that refusal too, a receiver or the
+    // certification authority.
+    for (mode, expected) in [
+        (Mode::Refusing, "Refused"),
+        (Mode::Lame, "not as a nameserver"),
+    ] {
+        other.set(mode);
+        let found = resolver.published().await.expect("known");
+        let [right, refusing] = &found.servers[..] else {
+            panic!("{found:?}");
+        };
+        assert_eq!(right.says, values(&["new"]));
+        assert_eq!(right.server, refusing.server);
+        assert!(
+            matches!(&refusing.says, ServerSays::Silent(reason) if reason.contains(expected)),
+            "{refusing:?}"
+        );
+    }
+}
+
+/// Each lookup of an address that gets no answer takes a second at least.
+#[tokio::test]
+async fn nameservers_without_an_address_do_not_wait_for_each_other() {
+    let names: Vec<String> = (0..DNS_AUTHORITATIVE_SERVERS_MAX)
+        .map(|number| format!("ns{number}.example.org"))
+        .collect();
+    let known: Vec<_> = names
+        .iter()
+        .map(|server| ("example.org", RData::NS(NS(name(server)))))
+        .collect();
+    let host = Server::start(&known).await;
+    host.state.lock().expect("sound").ignored = names.iter().map(|server| name(server)).collect();
+    let resolver = Resolver::asking(&host).await;
+    let one_after_the_other = Duration::from_secs(DNS_AUTHORITATIVE_SERVERS_MAX as u64);
+    let found = tokio::time::timeout(one_after_the_other / 2, resolver.published()).await;
+    let found = found
+        .expect("they are looked up at once")
+        .expect("the servers are known");
+    assert_eq!(found.servers.len(), names.len());
+    for server in &found.servers {
+        assert!(matches!(server.says, ServerSays::Silent(_)), "{server:?}");
+    }
 }
 
 #[tokio::test]
@@ -496,6 +545,9 @@ async fn the_record_of_a_dkim_key_is_right_when_the_key_verifies_under_it() {
         // As providers and people write it.
         let rewritten = format!("v=DKIM1;p= {public_key} ;t=s; k={key_type};");
         let cut = &record.value()[..record.value().len() - 8];
+        let tagged =
+            |tags: &str| split_anew(&format!("v=DKIM1; {tags}; k={key_type}; p={public_key}"));
+        let unpadded = public_key.trim_end_matches('=');
         let cases = [
             (vec![printed()], "right"),
             (vec![split_anew(record.value())], "right"),
@@ -507,7 +559,19 @@ async fn the_record_of_a_dkim_key_is_right_when_the_key_verifies_under_it() {
             (vec![strings(of_another_type.strings())], "another type"),
             (vec![text(&format!("v=DKIM1; k={key_type}; p="))], "revokes"),
             (vec![text("v=spf1 -all")], "no record of a DKIM key"),
+            (vec![tagged("h=sha256:sha1")], "right"),
+            (vec![tagged("h=sha1")], "SHA-256"),
+            (vec![tagged("h=sha3")], "SHA-256"),
+            (vec![tagged("s=*")], "right"),
+            (vec![tagged("s=tlsrpt")], "email"),
+            (vec![tagged("t=s")], "right"),
+            (vec![tagged("t=s:y")], "only tested"),
         ];
+        let mut cases = Vec::from(cases);
+        if unpadded != public_key {
+            let unpadded = split_anew(&format!("v=DKIM1; k={key_type}; p={unpadded}"));
+            cases.push((vec![unpadded], "padded base64"));
+        }
         let server = Server::start(&[]).await;
         let host = Server::start(&delegation("example.org", &[("ns1.example.org", &server)])).await;
         let resolver = Resolver::asking(&host).await;
@@ -581,4 +645,10 @@ async fn each_nameserver_is_told_with_what_it_has_of_a_dkim_key() {
         ),
         "{said:?}"
     );
+    let ServerSays::Values(DkimRecordFound::Wrong { text, .. }) = said[1] else {
+        unreachable!("it matched");
+    };
+    // What the two keys have in common ends within the first half.
+    let is_of = |record: &DkimRecord| text.ends_with(&record.value()[record.value().len() - 32..]);
+    assert!(is_of(&old) && !is_of(&record), "{text}");
 }

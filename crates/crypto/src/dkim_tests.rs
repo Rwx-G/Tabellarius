@@ -6,7 +6,9 @@ use aws_lc_rs::signature::{ED25519, RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKe
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use tabellarius_types::dkim::DkimKeyType;
-use tabellarius_types::limits::{DKIM_KEY_FILE_MAX_BYTES, DKIM_RSA_BITS_MIN};
+use tabellarius_types::limits::{
+    DKIM_KEY_FILE_MAX_BYTES, DKIM_RECORD_TEXT_MAX_BYTES, DKIM_RSA_BITS_MAX, DKIM_RSA_BITS_MIN,
+};
 use zeroize::Zeroizing;
 
 use crate::error::IntegrityError;
@@ -52,6 +54,14 @@ fn file(name: &str) -> &'static str {
 
 fn read(name: &str) -> Result<DkimKey, DkimKeyRefused> {
     DkimKey::from_pem(file(name).as_bytes())
+}
+
+#[test]
+fn the_longest_record_is_within_its_bound() {
+    let key = read("rsa-4096-pkcs1").expect("a key");
+    assert_eq!(key.bits(), DKIM_RSA_BITS_MAX);
+    let text = key.public_key().record_text();
+    assert!(text.len() <= DKIM_RECORD_TEXT_MAX_BYTES, "{}", text.len());
 }
 
 fn refused(file: &[u8]) -> DkimKeyRefused {
@@ -313,6 +323,19 @@ fn a_key_whose_numbers_do_not_belong_together_is_refused() {
         STANDARD.encode(document)
     );
     assert_eq!(refused(file.as_bytes()), DkimKeyRefused::Inconsistent);
+    let composite = read("rsa-2048-composite").err();
+    assert_eq!(composite, Some(DkimKeyRefused::Inconsistent));
+}
+
+#[test]
+fn a_file_in_utf_16_is_told_from_one_without_a_key() {
+    let whole = file("ed25519-pkcs8");
+    for of in [u16::to_le_bytes, u16::to_be_bytes] {
+        for text in [format!("\u{feff}{whole}"), whole.to_owned()] {
+            let bytes: Vec<u8> = text.encode_utf16().flat_map(of).collect();
+            assert_eq!(refused(&bytes), DkimKeyRefused::Utf16);
+        }
+    }
 }
 
 fn body(name: &str) -> String {
@@ -332,6 +355,7 @@ fn a_file_is_read_whatever_its_line_ends_and_what_surrounds_the_block() {
         whole.replace('\n', "\r\n"),
         whole.replace('\n', " \n\n"),
         whole.trim_end().to_owned(),
+        format!("\u{feff}{whole}"),
         bag,
         one_line,
     ] {

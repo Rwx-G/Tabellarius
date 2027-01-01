@@ -677,6 +677,16 @@ pub const DNS_AUTHORITATIVE_TIMEOUT: Duration = Duration::from_secs(4);
 /// How long all of them may take together, with the lookups that find them.
 pub const DNS_AUTHORITATIVE_DEADLINE: Duration = Duration::from_secs(60);
 
+/// How long they may take for the record of a DKIM key: an Administrator waits
+/// for what they say, and a change follows it in the same request. An initial
+/// value.
+pub const DKIM_RECORD_DEADLINE: Duration = Duration::from_secs(20);
+
+const _: () = assert!(
+    DKIM_RECORD_DEADLINE.as_secs() < ADMIN_REQUEST_TIMEOUT.as_secs(),
+    "the nameservers that do not answer must be told within the request"
+);
+
 /// The TXT records of one name that are read, and the characters kept of
 /// each: the answer of a nameserver is shown to the Operator.
 pub const DNS_TXT_RECORDS_MAX: usize = 64;
@@ -723,6 +733,13 @@ pub const DKIM_RSA_BITS_GMAIL_MIN: u32 = 1_024;
 /// The longest file a private key for DKIM is read from. That of an RSA key of
 /// [`DKIM_RSA_BITS_MAX`] takes a quarter of it.
 pub const DKIM_KEY_FILE_MAX_BYTES: usize = 16 * KIB as usize;
+
+/// The longest text of the record of a DKIM key the server makes or imports,
+/// that of an RSA key of [`DKIM_RSA_BITS_MAX`] bits: the key with what its
+/// encoding adds, in base64, and the tags before it. A test of `crypto` holds
+/// the record to that.
+pub const DKIM_RECORD_TEXT_MAX_BYTES: usize =
+    32 + (DKIM_RSA_BITS_MAX as usize / 8 + 48).div_ceil(3) * 4;
 
 /// How long resolvers keep the record of a DKIM key, in the line given for a
 /// zone file. An initial value.
