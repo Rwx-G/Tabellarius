@@ -51,7 +51,13 @@ impl fmt::Display for Kind {
 }
 
 /// The units of a duration and their milliseconds, the longest first.
-const UNITS: [(&str, u64); 4] = [("h", 3_600_000), ("m", 60_000), ("s", 1000), ("ms", 1)];
+const UNITS: [(&str, u64); 5] = [
+    ("d", 86_400_000),
+    ("h", 3_600_000),
+    ("m", 60_000),
+    ("s", 1000),
+    ("ms", 1),
+];
 
 /// A value of one of the [`Kind`]s. Its `Display` is its text form, the one
 /// stored and shown, which [`Value::parse`] reads back.
@@ -209,7 +215,7 @@ fn expected(kind: Kind) -> &'static str {
     match kind {
         Kind::Boolean => "a boolean: true or false",
         Kind::Integer => "an integer",
-        Kind::Duration => "a duration, such as 1500ms, 30s, 5m or 24h",
+        Kind::Duration => "a duration, such as 1500ms, 30s, 5m, 12h or 90d",
         Kind::Text => "one line of text, without control or text direction characters",
     }
 }
@@ -486,7 +492,10 @@ mod tests {
             (Kind::Duration, "1500ms", "1500ms"),
             (Kind::Duration, "3000ms", "3s"),
             (Kind::Duration, "30s", "30s"),
-            (Kind::Duration, "24h", "24h"),
+            (Kind::Duration, "12h", "12h"),
+            (Kind::Duration, "24h", "1d"),
+            (Kind::Duration, "25h", "25h"),
+            (Kind::Duration, "90d", "90d"),
             (Kind::Duration, "60m", "1h"),
             (Kind::Duration, "0ms", "0s"),
             (Kind::Text, "", ""),
@@ -557,7 +566,8 @@ mod tests {
             (Kind::Duration, "s"),
             (Kind::Duration, "+3s"),
             (Kind::Duration, "1 s"),
-            (Kind::Duration, "1d"),
+            (Kind::Duration, "1w"),
+            (Kind::Duration, "1D"),
             (Kind::Duration, "18446744073709551615h"),
             (Kind::Duration, "\u{661}s"),
             (Kind::Text, "\u{1b}[31mred"),
