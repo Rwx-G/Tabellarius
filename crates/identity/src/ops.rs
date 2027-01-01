@@ -506,7 +506,14 @@ impl OpFamily for IdentityFamily {
                 .iter()
                 .filter_map(|text| SourceNetwork::parse_typed(text).ok())
                 .collect(),
-            limits: SendingLimits::default(),
+            // Not the defaults, which may change: these are in the fixtures.
+            limits: SendingLimits {
+                per_minute: 30,
+                per_hour: 300,
+                per_day: 1000,
+                per_message: 50,
+                queue_expiry_seconds: 432_000,
+            },
         };
         let created = SendingIdentityName::parse_typed("shop").map(|name| {
             IdentityOp::Create(CreateIdentity {

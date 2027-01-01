@@ -573,7 +573,7 @@ The Administrator can create, suspend and delete Sending identities, each with o
 Each Sending identity has limits per minute, per hour and per day and a maximum number of recipients per message, within the server-wide ceiling of FR-39.
 
 - A submission over a limit is refused with a temporary error naming the limit; suspension follows FR-39 only.
-- `[ASSUMPTION: default limits, in recipients, 30 per minute, 300 per hour, 1,000 per day, 50 per message, editable per identity]`
+- Default limits, in recipients, editable per identity: 50 per minute, 300 per hour, 1,000 per day, 50 per message (owner, 2027-01-01).
 
 #### FR-49: Bounce attribution `MVP-A`
 
@@ -1169,7 +1169,7 @@ The brief's risks stand (ActiveSync patents and client churn, upstream relicensi
 - FR-35 - Shadow mode sample up to 5,000 messages.
 - FR-39 - limits in recipients: Mailbox account 30 per minute, 300 per hour, 1,000 per day, 100 per message; server ceiling 2,000 per hour; 500 per day during the first 14 days; suspension after 5 messages at the reject threshold or 50 refused submissions within an hour.
 - FR-41 - post-quantum fallback remembered 7 days per destination.
-- FR-48 - Sending identity limits in recipients: 30 per minute, 300 per hour, 1,000 per day, 50 per message.
+- FR-48 - Sending identity limits in recipients: 50 per minute, 300 per hour, 1,000 per day, 50 per message.
 - FR-50 - Suppression list entries made by a bounce expire after 180 days.
 - FR-51 - Delivery history retention configurable up to 90 days.
 - FR-53 - new mail visible in the Gmail app within 1 minute.

@@ -150,7 +150,7 @@ pub const SENDING_CREDENTIALS_PER_IDENTITY_MAX: usize = 8;
 
 /// The recipients a Sending identity may write to in a minute, an hour and a
 /// day until somebody says otherwise (FR-48).
-pub const SENDING_RECIPIENTS_PER_MINUTE_DEFAULT: u32 = 30;
+pub const SENDING_RECIPIENTS_PER_MINUTE_DEFAULT: u32 = 50;
 /// See [`SENDING_RECIPIENTS_PER_MINUTE_DEFAULT`].
 pub const SENDING_RECIPIENTS_PER_HOUR_DEFAULT: u32 = 300;
 /// See [`SENDING_RECIPIENTS_PER_MINUTE_DEFAULT`].
@@ -161,6 +161,10 @@ pub const SENDING_RECIPIENTS_RATE_MAX: u32 = 100_000;
 
 /// The recipients of one message of a Sending identity, by default (FR-48).
 pub const SENDING_RECIPIENTS_PER_MESSAGE_DEFAULT: u32 = 50;
+const _: () = assert!(
+    SENDING_RECIPIENTS_PER_MESSAGE_DEFAULT <= SENDING_RECIPIENTS_PER_MINUTE_DEFAULT,
+    "a message of the size the defaults allow could never be sent"
+);
 
 /// The most they can be: what one transaction takes.
 pub const SENDING_RECIPIENTS_PER_MESSAGE_MAX: u32 = SMTP_RECIPIENTS_MAX as u32;

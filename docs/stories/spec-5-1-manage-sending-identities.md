@@ -106,6 +106,8 @@ context:
 
 - 2026-12-31, review: "published after the commit" (Changes) has one exception. A suspension or a deletion whose commit failed without telling whether it is stored is published too, and the grants end. The frozen lines are as they were approved.
 
+- 2027-01-01, owner: the default is 50 recipients a minute, not 30, so that a message of 50, the other default, can be sent.
+
 ## Review Triage Log
 
 2026-12-31, independent review; none of high severity, all fixed:
@@ -117,7 +119,7 @@ context:
 
 ## Design Notes
 
-- **For 5.3:** a sender matches without quotes and case; `*` matches ASCII only. Limits are read at each transaction. The defaults allow 50 recipients a message and 30 a minute: such a message can never pass, so 5.3 refuses it for good, and `create`, `change` and `show` say when the limit of a message is above another.
+- **For 5.3:** a sender matches without quotes and case; `*` matches ASCII only. Limits are read at each transaction. Limits that allow more recipients in a message than in a minute let such a message never pass, so 5.3 refuses it for good, and `create`, `change` and `show` say when the limit of a message is above another.
 - **For 5.2, 5.9, 5.10:** they keep the id, so a new identity with an old name inherits nothing. Queued mail does not ask for the state of its identity. The Suppression list is in `queue.db`: its removal follows the deletion through an intent.
 
 ## Verification
