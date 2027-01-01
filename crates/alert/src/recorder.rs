@@ -134,6 +134,13 @@ impl Alerts {
             .collect()
     }
 
+    /// Whether a change of the condition of `key` waits for its turn to be
+    /// stored: what `global.db` holds of it is then not the last of it.
+    pub fn has_waiting(&self, key: &AlertKey) -> bool {
+        let state = self.state();
+        state.waiting.iter().any(|change| change.key == *key)
+    }
+
     fn next(&self) -> Option<Change> {
         self.state().waiting.pop_front()
     }
