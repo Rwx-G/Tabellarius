@@ -18,7 +18,7 @@ use tabellarius_config::{Settings, SettingsBuilder, SettingsFamily};
 use tabellarius_directory::{CreateAccountStore, Directory, DirectoryFamily, UsageHook};
 use tabellarius_dnscheck::outbound::{Ipv6Site, Ipv6Watch, Sending};
 use tabellarius_dnscheck::{Answer, Answering, Lookup, RecordType, Verifier};
-use tabellarius_identity::{Identities, IdentityFamily, uses_of_domain};
+use tabellarius_identity::{DkimKeys, Identities, IdentityFamily, uses_of_domain};
 use tabellarius_spam::learning::{Learner, Reading};
 use tabellarius_spam::metric::SPAM_METRIC;
 use tabellarius_spam::reputation::{
@@ -138,6 +138,10 @@ pub async fn admin(
         auth: Arc::new(auth.expect("a key")),
         directory,
         identities,
+        dkim: Arc::new(DkimKeys::default()),
+        published_dkim: Arc::new(|_, _| {
+            Box::pin(async { Err("no nameserver answers".to_owned()) })
+        }),
         verifier: Verifier::new(|| Arc::new(Down)),
         clock: clock.clone(),
         started: Duration::ZERO,

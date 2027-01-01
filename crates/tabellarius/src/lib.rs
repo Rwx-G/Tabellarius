@@ -95,9 +95,10 @@ use crate::admin_client::{AdminClient, ClientError, OneLine};
 use crate::command_line::{
     AccountCommand, AdminCommand, AdminOptions, AlertsCommand, AliasCommand, AppPasswordCommand,
     AuditCommand, CertificatesCommand, ClockCommand, Command, CommandLine, ConfigCommand,
-    DnsCommand, DomainCommand, HolderCommand, HolderOptions, HostNameCommand, KeysCommand, OfText,
-    OutboundCommand, ReputationCommand, ReputationKeyCommand, SendingCredentialCommand,
-    SendingIdentityCommand, SendingLimitOptions, ShadowCommand, SpamCommand, SpamTextCommand,
+    DkimCommand, DnsCommand, DomainCommand, HolderCommand, HolderOptions, HostNameCommand,
+    KeysCommand, OfText, OutboundCommand, ReputationCommand, ReputationKeyCommand,
+    SendingCredentialCommand, SendingIdentityCommand, SendingLimitOptions, ShadowCommand,
+    SpamCommand, SpamTextCommand,
 };
 use crate::prompt::{Interruptions, PromptError};
 use crate::registry::{InvalidRegistry, Registries};
@@ -253,6 +254,7 @@ fn administer(options: &AdminOptions) -> Result<(), Failed> {
             command: DnsCommand::Status,
         } => print(admin_client::DnsReport(&server.dns_status()?)),
         AdminCommand::Domain { command } => administer_domains(&server, command),
+        AdminCommand::Dkim { command } => administer_dkim_keys(&server, command),
         AdminCommand::Account { command } => administer_accounts(&server, command),
         AdminCommand::Alias { command } => administer_aliases(&server, command),
         AdminCommand::SendingIdentity { command } => {
@@ -631,6 +633,61 @@ fn administer_domains(server: &AdminClient, command: &DomainCommand) -> Result<(
             }
         },
     }
+}
+
+fn administer_dkim_keys(server: &AdminClient, command: &DkimCommand) -> Result<(), Failed> {
+    let made = match command {
+        DkimCommand::Create(keys) => {
+            let made = server.create_dkim_keys(&keys.domain, keys.reason.text.as_deref())?;
+            if made.keys.is_empty() {
+                return print(format_args!(
+                    "{} has a DKIM key of each type already, and nothing was made: `tabellarius admin dkim rotate {}` makes new ones, and `show` shows those it has\n",
+                    admin_client::Name(&made.domain),
+                    made.domain.name
+                ));
+            }
+            made
+        }
+        DkimCommand::Rotate(keys) => {
+            server.rotate_dkim_keys(&keys.domain, keys.reason.text.as_deref())?
+        }
+        DkimCommand::Confirm { keys, unchecked } => {
+            let reason = keys.reason.text.as_deref();
+            let confirmed = server.confirm_dkim_keys(&keys.domain, *unchecked, reason)?;
+            let looked = if *unchecked {
+                ", and nobody looked for their records"
+            } else {
+                ""
+            };
+            return print(format_args!(
+                "the new DKIM keys of {} sign from now on{looked}\n{}",
+                admin_client::Name(&confirmed.domain),
+                admin_client::DkimKeyReport(&confirmed.keys)
+            ));
+        }
+        DkimCommand::Discard(keys) => {
+            let reason = keys.reason.text.as_deref();
+            let discarded = server.discard_dkim_keys(&keys.domain, reason)?;
+            let selectors = discarded.keys.iter().map(|key| key.selector.as_str());
+            return print(format_args!(
+                "the DKIM keys of {} that waited are deleted: {}\n",
+                admin_client::Name(&discarded.domain),
+                selectors.collect::<Vec<_>>().join(", ")
+            ));
+        }
+        DkimCommand::Show {
+            domain: Some(domain),
+        } => return print(admin_client::DkimReport(&[server.dkim_keys(domain)?])),
+        DkimCommand::Show { domain: None } => {
+            return print(admin_client::DkimReport(&server.all_dkim_keys()?));
+        }
+    };
+    print(format_args!(
+        "new DKIM keys of {} wait for their records: publish these, then run `tabellarius admin dkim confirm {}`\n{}",
+        admin_client::Name(&made.domain),
+        made.domain.name,
+        admin_client::DkimKeyReport(&made.keys)
+    ))
 }
 
 fn administer_accounts(server: &AdminClient, command: &AccountCommand) -> Result<(), Failed> {

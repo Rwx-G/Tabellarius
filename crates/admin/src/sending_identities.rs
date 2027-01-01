@@ -32,6 +32,7 @@ use tabellarius_types::sending::{
 
 use crate::accounts::{AddressView, ID_MAX_BYTES};
 use crate::activation::{SecretText, not_stored, unavailable};
+use crate::dkim;
 use crate::domains::{Body, NOT_KNOWN, Removal, acting};
 use crate::failure::{Refused, store_failure};
 use crate::{Admin, LocalPeer};
@@ -346,10 +347,11 @@ impl<S: Send + Sync> FromRequestParts<S> for PathCredential {
 
 /// The answer to a change that failed: `what` says which part of it did not
 /// happen, when it is known.
-fn failed(error: &ChangeError, what: &str) -> Response {
+pub(crate) fn failed(error: &ChangeError, what: &str) -> Response {
     match error {
         ChangeError::Refused(reason) => {
             let status = match reason {
+                Refusal::Dkim(reason) => dkim::status_of(reason),
                 Refusal::NoneSuch { .. } => StatusCode::NOT_FOUND,
                 Refusal::NameTaken { .. } | Refusal::TooMany => StatusCode::CONFLICT,
                 Refusal::NoSender
@@ -362,6 +364,13 @@ fn failed(error: &ChangeError, what: &str) -> Response {
         }
         ChangeError::Store(error) => store_failure(error, what),
         ChangeError::Unknown(error) => store_failure(error, NOT_KNOWN),
+        ChangeError::Row(_) | ChangeError::Crypto(_) => {
+            tracing::error!("{what}: {error}");
+            problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Some(&format!("{what}: {error}")),
+            )
+        }
         ChangeError::Died => problem(
             StatusCode::INTERNAL_SERVER_ERROR,
             Some("the change failed; whether it took effect is unknown"),

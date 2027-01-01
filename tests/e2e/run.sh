@@ -19,7 +19,8 @@
 #           signs in on ports 993 and 143, with an App password too, whose
 #           revocation ends the session. curl sends messages to its port 25
 #           and reads them over IMAP, byte for byte, before and after a
-#           restart.
+#           restart. The DKIM keys of a Hosted domain sign once both of its
+#           nameservers have their records, and are rotated.
 #   dns     the crate `dns` tells the zones of the knot service apart, the
 #           crate `dnscheck` verifies the Hosted domains they hold, and a
 #           server without any network starts and says that DNSSEC
@@ -182,6 +183,7 @@ case $COMMAND in
     echo "ok: the server under test printed its version and is running"
     compose run --rm offline sh /sut/password.sh
     compose run --rm web sh /sut/imap.sh
+    compose run --rm web sh /sut/dkim.sh
     ;;
   dns)
     compose run --rm signed-zone

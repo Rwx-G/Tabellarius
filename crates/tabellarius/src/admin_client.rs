@@ -21,8 +21,10 @@ use tabellarius_admin::{
     AppPasswordList, AppPasswordRevoked, AppPasswordView, AuditVerification, CATCH_ALL_SEGMENT,
     CERTIFICATES_PATH, CHANGES_SEGMENT, CLOCK_PATH, CatchAllChoice, CatchAllChosen,
     CertificateGroup, CertificatePage, CheckOutcome, CheckSubject, ClockReset, ClockStatus,
-    DOMAINS_PATH, DnsRecordToPublish, DnssecState, DomainAddition, DomainPage, DomainVerification,
-    DomainView, HOST_NAMES_SEGMENT, IssuanceState, IssuedLink, KeyOutcome, LABELING_LINK_PATH,
+    DKIM_CONFIRM_SEGMENT, DKIM_DISCARD_SEGMENT, DKIM_PATH, DKIM_ROTATE_SEGMENT, DKIM_SEGMENT,
+    DOMAINS_PATH, DkimConfirmation, DkimKeyChange, DkimKeyList, DkimKeyPage, DkimKeyView,
+    DnsRecordToPublish, DnssecState, DomainAddition, DomainPage, DomainVerification, DomainView,
+    HOST_NAMES_SEGMENT, IssuanceState, IssuedLink, KeyOutcome, LABELING_LINK_PATH,
     LabelingLinkMade, LabelingLinkRequest, Leading, LearningForgotten, LearningRemoval, Listed,
     MTA_STS_MODE_SEGMENT, MessageName, MetricPage, MetricQuery, MistakeList, MistakeQuery,
     MtaStsModeChange, MtaStsModeSet, NameAddition, NameView, OUTBOUND_DISABLE_PATH,
@@ -708,6 +710,81 @@ impl AdminClient {
         self.call(Method::GET, &path, Bytes::new())
     }
 
+    /// Makes the DKIM keys `domain` lacks, for `reason`.
+    pub(crate) fn create_dkim_keys(
+        &self,
+        domain: &str,
+        reason: Option<&str>,
+    ) -> Result<DkimKeyList, ClientError> {
+        self.change_dkim_keys(&dkim_path(domain), reason)
+    }
+
+    /// Makes new DKIM keys for `domain` beside those that sign, for `reason`.
+    pub(crate) fn rotate_dkim_keys(
+        &self,
+        domain: &str,
+        reason: Option<&str>,
+    ) -> Result<DkimKeyList, ClientError> {
+        let path = format!("{}/{DKIM_ROTATE_SEGMENT}", dkim_path(domain));
+        self.change_dkim_keys(&path, reason)
+    }
+
+    /// Deletes the DKIM keys of `domain` that wait, for `reason`.
+    pub(crate) fn discard_dkim_keys(
+        &self,
+        domain: &str,
+        reason: Option<&str>,
+    ) -> Result<DkimKeyList, ClientError> {
+        let path = format!("{}/{DKIM_DISCARD_SEGMENT}", dkim_path(domain));
+        self.change_dkim_keys(&path, reason)
+    }
+
+    fn change_dkim_keys(
+        &self,
+        path: &str,
+        reason: Option<&str>,
+    ) -> Result<DkimKeyList, ClientError> {
+        let change = DkimKeyChange {
+            reason: reason.map(str::to_owned),
+        };
+        self.send(Method::POST, path, &change)
+    }
+
+    /// Has the DKIM keys of `domain` that wait sign, for `reason`, without a
+    /// look at their records when `unchecked`.
+    pub(crate) fn confirm_dkim_keys(
+        &self,
+        domain: &str,
+        unchecked: bool,
+        reason: Option<&str>,
+    ) -> Result<DkimKeyList, ClientError> {
+        let confirmation = DkimConfirmation {
+            unchecked,
+            reason: reason.map(str::to_owned),
+        };
+        let path = format!("{}/{DKIM_CONFIRM_SEGMENT}", dkim_path(domain));
+        self.send(Method::POST, &path, &confirmation)
+    }
+
+    /// The DKIM keys of `domain`.
+    pub(crate) fn dkim_keys(&self, domain: &str) -> Result<DkimKeyList, ClientError> {
+        self.call(Method::GET, &dkim_path(domain), Bytes::new())
+    }
+
+    /// The DKIM keys of every Hosted domain, page after page.
+    pub(crate) fn all_dkim_keys(&self) -> Result<Vec<DkimKeyList>, ClientError> {
+        let mut domains = Vec::new();
+        let mut path = DKIM_PATH.to_owned();
+        loop {
+            let page: DkimKeyPage = self.call(Method::GET, &path, Bytes::new())?;
+            domains.extend(page.domains);
+            let Some(next) = page.next else {
+                return Ok(domains);
+            };
+            path = format!("{DKIM_PATH}?{AFTER_PARAMETER}={next}");
+        }
+    }
+
     /// Adds `host_name` to the client host names of `domain` for `reason`.
     pub(crate) fn add_host_name(
         &self,
@@ -823,6 +900,11 @@ fn json(value: &impl Serialize) -> serde_json::Result<Zeroizing<Vec<u8>>> {
 /// The path of the Hosted domain `domain`.
 fn domain_path(domain: &str) -> String {
     format!("{DOMAINS_PATH}/{}", path_segment(domain))
+}
+
+/// The path of the DKIM keys of the Hosted domain `domain`.
+fn dkim_path(domain: &str) -> String {
+    format!("{}/{DKIM_SEGMENT}", domain_path(domain))
 }
 
 /// The path of the account at `address`.
@@ -1251,6 +1333,71 @@ impl fmt::Display for AppPasswords<'_> {
                 None => write!(formatter, "never used")?,
             }
             writeln!(formatter, "  {label}")?;
+        }
+        Ok(())
+    }
+}
+
+/// DKIM keys as the commands show them, each with its record: as a line of a zone
+/// file, then as the name and the one value the form of a DNS provider takes.
+pub(crate) struct DkimKeyReport<'a>(pub(crate) &'a [DkimKeyView]);
+
+impl fmt::Display for DkimKeyReport<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for key in self.0 {
+            let DkimKeyView {
+                selector,
+                key_type,
+                bits,
+                state,
+                usable,
+                created_at_unix_ms,
+                record_until_unix_ms,
+                record,
+            } = key;
+            writeln!(formatter, "\n{selector}")?;
+            writeln!(formatter, "  state    {state}")?;
+            if let Some(until) = record_until_unix_ms {
+                let until = Utc(*until);
+                writeln!(formatter, "           its record can go from {until}")?;
+            } else if !usable {
+                writeln!(
+                    formatter,
+                    "           it signs nothing: its private key does not open, and the log says why"
+                )?;
+            }
+            writeln!(formatter, "  type     {key_type}, {bits} bits")?;
+            writeln!(formatter, "  created  {}", Utc(*created_at_unix_ms))?;
+            writeln!(formatter, "  zone     {}", record.line)?;
+            writeln!(formatter, "  name     {}", record.name)?;
+            writeln!(formatter, "  value    {}", record.value)?;
+        }
+        Ok(())
+    }
+}
+
+/// The DKIM keys of Hosted domains as the command shows them.
+pub(crate) struct DkimReport<'a>(pub(crate) &'a [DkimKeyList]);
+
+impl fmt::Display for DkimReport<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0.is_empty() {
+            return writeln!(formatter, "the server has no Hosted domain");
+        }
+        for (at, DkimKeyList { domain, keys }) in self.0.iter().enumerate() {
+            if at > 0 {
+                writeln!(formatter)?;
+            }
+            let shown = Name(domain);
+            if keys.is_empty() {
+                writeln!(
+                    formatter,
+                    "{shown} has no DKIM key: `tabellarius admin dkim create {}` makes its keys",
+                    domain.name
+                )?;
+            } else {
+                write!(formatter, "DKIM keys of {shown}:\n{}", DkimKeyReport(keys))?;
+            }
         }
         Ok(())
     }
@@ -1940,8 +2087,8 @@ impl fmt::Display for Uptime {
 #[cfg(test)]
 mod tests {
     use tabellarius_admin::{
-        Alert, AppPasswordUse, CertificateInUse, DatabaseStatus, DomainCheck, IssuanceAttempt,
-        LeadingAlias, NameLeftOut, SettingSource,
+        Alert, AppPasswordUse, CertificateInUse, DatabaseStatus, DkimRecordView, DomainCheck,
+        IssuanceAttempt, LeadingAlias, NameLeftOut, SettingSource,
     };
 
     use tabellarius_types::sending::SendingLimits;
@@ -2246,6 +2393,59 @@ mod tests {
         assert_eq!(left(0), "");
         assert!(left(1).starts_with("it keeps 1 App password, which works whatever"));
         assert!(left(2).starts_with("it keeps 2 App passwords, which work whatever"));
+    }
+
+    #[test]
+    fn dkim_keys_are_shown_with_what_to_publish() {
+        let key = |state: &str, usable, until| DkimKeyView {
+            selector: "s1".to_owned(),
+            key_type: "rsa".to_owned(),
+            bits: 2_048,
+            state: state.to_owned(),
+            usable,
+            created_at_unix_ms: 0,
+            record_until_unix_ms: until,
+            record: DkimRecordView {
+                name: "s1._domainkey.example.org".to_owned(),
+                strings: vec!["v=DKIM1; ".to_owned(), "p=".to_owned()],
+                value: "v=DKIM1; p=".to_owned(),
+                line: "the line".to_owned(),
+            },
+        };
+        let list = |keys| DkimKeyList {
+            domain: NameView {
+                name: "example.org".to_owned(),
+                unicode: None,
+            },
+            keys,
+        };
+        assert_eq!(
+            DkimReport(&[list(vec![key("signing", true, None)]), list(Vec::new())]).to_string(),
+            "DKIM keys of example.org:\n\
+             \n\
+             s1\n  \
+               state    signing\n  \
+               type     rsa, 2048 bits\n  \
+               created  1970-01-01 00:00:00 UTC\n  \
+               zone     the line\n  \
+               name     s1._domainkey.example.org\n  \
+               value    v=DKIM1; p=\n\
+             \n\
+             example.org has no DKIM key: `tabellarius admin dkim create example.org` makes its keys\n"
+        );
+        let shown = |key| DkimKeyReport(&[key]).to_string();
+        let retired = shown(key("retired", false, Some(86_400_000)));
+        assert!(
+            retired.contains("can go from 1970-01-02 00:00:00 UTC"),
+            "{retired}"
+        );
+        assert!(!retired.contains("does not open"), "{retired}");
+        let unusable = shown(key("signing", false, None));
+        assert!(unusable.contains("does not open"), "{unusable}");
+        assert_eq!(
+            DkimReport(&[]).to_string(),
+            "the server has no Hosted domain\n"
+        );
     }
 
     #[test]

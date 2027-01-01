@@ -17,7 +17,7 @@ use tabellarius_types::utc::Utc;
 
 use crate::chain::{FORMAT, Fields, GENESIS, Mac, encode_end};
 use crate::end::{READ_END, StoredEnd, generation};
-use crate::{Action, OwnedAddress, Target};
+use crate::{Action, DkimKeyNamed, OwnedAddress, Target};
 
 /// The entries.
 pub(crate) const ENTRIES: &str = "audit_entries";
@@ -325,6 +325,24 @@ impl RecordEntry {
             Action::SendingCredentialRevoke { credential } => {
                 (Some(credential.to_string()), None, false)
             }
+            Action::DkimKeysCreate { keys } | Action::DkimKeysRotate { keys } => {
+                (None, dkim_keys(&keys), false)
+            }
+            Action::DkimKeysConfirm {
+                retired,
+                keys,
+                is_checked,
+            } => {
+                let unchecked = if is_checked {
+                    ""
+                } else {
+                    ", records not checked"
+                };
+                let keys = dkim_keys(&keys).map(|keys| format!("{keys}{unchecked}"));
+                (dkim_keys(&retired), keys, false)
+            }
+            Action::DkimKeysDiscard { keys } => (dkim_keys(&keys), None, false),
+            Action::DkimKeyImport { key } => (None, Some(key.to_string()), false),
         };
 
         let mut entry = PreparedEntry {
@@ -448,6 +466,12 @@ impl Prepared {
 
 fn number(id: impl AllocatedId) -> i64 {
     id.allocated().get().cast_signed()
+}
+
+/// The DKIM keys `keys`, one after the other; none without one.
+fn dkim_keys(keys: &[DkimKeyNamed]) -> Option<String> {
+    let keys: Vec<String> = keys.iter().map(DkimKeyNamed::to_string).collect();
+    (!keys.is_empty()).then(|| keys.join(", "))
 }
 
 /// A quota as an entry holds it.

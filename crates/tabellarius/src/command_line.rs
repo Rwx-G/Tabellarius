@@ -183,6 +183,14 @@ pub(crate) enum AdminCommand {
         #[command(subcommand)]
         command: DomainCommand,
     },
+    /// Make, publish and rotate the DKIM keys that sign the mail of a domain.
+    ///
+    /// Every change goes to the audit log with the selectors of the keys. No
+    /// command shows a private key.
+    Dkim {
+        #[command(subcommand)]
+        command: DkimCommand,
+    },
     /// Read and change the accounts that receive mail.
     ///
     /// Every change goes to the audit log, which names the account by a
@@ -378,8 +386,12 @@ pub(crate) enum DomainCommand {
     /// host names, their postmaster account and their Catch-all.
     List,
     /// Receive no more mail for a domain, which nothing may use any more.
-    /// Its client host names, the mode of its MTA-STS policy, its Catch-all
-    /// and its certificate go with it. The change goes to the audit log.
+    /// Its client host names, the mode of its MTA-STS policy, its Catch-all,
+    /// its certificate and its DKIM keys go with it: added again, it needs new
+    /// DKIM keys and their new records. On the same day these have the names of
+    /// the old ones: replace the old records, and wait until their TTL is over
+    /// before `dkim confirm`, or signatures fail until then. The change goes to
+    /// the audit log.
     Remove {
         /// The domain, as `list` shows it.
         #[arg(value_parser = NonEmptyStringValueParser::new())]
@@ -443,6 +455,47 @@ pub(crate) enum HostNameCommand {
         host_name: String,
         #[command(flatten)]
         reason: Reason,
+    },
+}
+
+/// The Hosted domain whose DKIM keys a change is about, and why it is made.
+#[derive(Debug, Args)]
+pub(crate) struct OfDkimKeys {
+    /// The domain, as `domain list` shows it.
+    #[arg(value_parser = NonEmptyStringValueParser::new())]
+    pub(crate) domain: String,
+    #[command(flatten)]
+    pub(crate) reason: Reason,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum DkimCommand {
+    /// Make a key of each type the domain has none of, and show the records to
+    /// publish. The keys sign nothing until `confirm`.
+    Create(OfDkimKeys),
+    /// Make a new key of each type, and show the records to publish. Those that
+    /// sign go on until `confirm` has the new ones take their place.
+    Rotate(OfDkimKeys),
+    /// Have the keys that wait sign, once each nameserver of the domain has
+    /// their records. Those they replace are retired: their private keys are
+    /// deleted, and their records stay published until the date `show` gives.
+    Confirm {
+        #[command(flatten)]
+        keys: OfDkimKeys,
+        /// Do not look for the records, which the audit log then says. A
+        /// signature counts as none for a receiver that does not find its
+        /// record.
+        #[arg(long)]
+        unchecked: bool,
+    },
+    /// Delete the keys that wait. Those that sign go on.
+    Discard(OfDkimKeys),
+    /// Show the keys of a domain with their states and their records, or those
+    /// of every domain.
+    Show {
+        /// The domain, as `domain list` shows it.
+        #[arg(value_parser = NonEmptyStringValueParser::new())]
+        domain: Option<String>,
     },
 }
 
@@ -1063,6 +1116,8 @@ mod tests {
     fn the_help_says_what_goes_to_the_audit_log() {
         for (command, says) in [
             (&["account"][..], "names the account by a pseudonym"),
+            (&["dkim"], "with the selectors of the keys"),
+            (&["dkim", "confirm"], "which the audit log then says"),
             (&["account", "app-password"], "never has its label"),
             (&["alias"], "the Alias and the accounts by pseudonyms"),
             (&["spam", "explain"], "goes to the audit log first"),
@@ -1554,6 +1609,50 @@ mod tests {
             let line = [line, &["--reason", "a test"]].concat();
             assert_eq!(changed(&line), (given, Some("a test".to_owned())));
         }
+    }
+
+    #[test]
+    fn the_dkim_keys_of_a_domain_are_changed_with_a_reason() {
+        let command = |arguments: &[&str]| {
+            let Ok(Command::Admin(AdminOptions {
+                command: AdminCommand::Dkim { command },
+                ..
+            })) = parse(&[&["admin", "dkim"], arguments].concat())
+            else {
+                panic!("{arguments:?}");
+            };
+            command
+        };
+        for name in ["create", "rotate", "confirm", "discard"] {
+            let keys = match command(&[name, "example.org", "--reason", "why"]) {
+                DkimCommand::Create(keys) if name == "create" => keys,
+                DkimCommand::Rotate(keys) if name == "rotate" => keys,
+                DkimCommand::Discard(keys) if name == "discard" => keys,
+                DkimCommand::Confirm { keys, unchecked } if name == "confirm" => {
+                    assert!(!unchecked, "the records are looked for");
+                    keys
+                }
+                other => panic!("{other:?}"),
+            };
+            let reason = keys.reason.text.as_deref();
+            assert_eq!((&*keys.domain, reason), ("example.org", Some("why")));
+            assert!(parse(&["admin", "dkim", name]).is_err(), "no domain");
+        }
+        let unchecked = command(&["confirm", "example.org", "--unchecked"]);
+        assert!(matches!(
+            unchecked,
+            DkimCommand::Confirm {
+                unchecked: true,
+                ..
+            }
+        ));
+        let all = command(&["show"]);
+        assert!(matches!(all, DkimCommand::Show { domain: None }));
+        let help = help(&["admin", "domain", "remove"]);
+        assert!(
+            help.contains("new DKIM keys and their new records"),
+            "{help}"
+        );
     }
 
     #[test]

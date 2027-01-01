@@ -142,6 +142,20 @@ Nothing may leave a new server, nor one that was upgraded to this version. This 
 
 The server does not make the checks again by itself, and does not stop because one of them would fail later: run `tabellarius preflight` when mail is refused elsewhere.
 
+### DKIM keys
+
+A signature lets the servers that get the mail of a domain check that it comes from there, and the large providers want one. Each Hosted domain has keys of its own, an Ed25519 and an RSA one. A key signs only once its record is in the DNS: a signature whose record is missing counts as none. This version does not sign yet: what follows prepares the keys.
+
+1. `tabellarius admin dkim create example.org` makes the keys and shows their records. Publish both: `zone` is the line for a zone file, and `name` and `value` are for the form of a DNS provider. The value goes in as it is, in one piece.
+2. `tabellarius admin dkim confirm example.org` asks each nameserver of the domain for the records, and has the keys sign when all of them are right. Otherwise nothing changes, and the command says which nameserver has what. A provider may need some minutes to give a record to all its nameservers. Where the server sees another DNS than the Internet does, `--unchecked` passes over the check, and the audit log says so: look from outside first.
+
+- **Replace the keys** with `tabellarius admin dkim rotate example.org`, then publish and `confirm` as above. The old ones sign until then. `confirm` deletes their private keys; leave their records where they are until the date `show` gives, because mail they signed may still be on its way. Nothing rotates by itself. Do it when somebody may have read a key, and otherwise once or twice a year.
+- `tabellarius admin dkim discard example.org` deletes new keys that were not confirmed. Take their records away too.
+- `tabellarius admin dkim show` lists the keys of every domain, or of the one you name. One whose private key does not open signs nothing, and the log says why: `rotate` replaces one that signs, and a new one that waits is taken away by `discard` and made again by `create`, or by `rotate` when others sign.
+- A domain that is removed takes its keys with it. Added again, it needs new ones, and their records. When that is on the day the old keys were made, the new ones have the same names and other values: replace the old records, and wait until their TTL is over before `confirm`. A server that still remembers an old record finds the signature wrong until then.
+
+No command shows a private key.
+
 ### A clock that was wrong
 
 The server records the latest time it saw, and does not follow a clock that jumps ahead: the log says so, and for each hour it keeps its new time the store follows it by a day. A clock that was ahead for that long, or when the server started, leaves a later time in the store after it was set right, and until the clock gets there again, nothing is deleted for its age. `tabellarius admin clock status` shows both. Once the clock is right, `tabellarius admin clock reset --reason "the host started with a wrong date"` sets the store back to it. The command asks first, and the change goes to the audit log. It is refused while the clock itself is further ahead than time can have passed. What the server dated meanwhile, a deletion or a sign-in for instance, keeps its date. Work between two databases that a crash cut while the clock was ahead may be done once more for as long: do not set the clock ahead again.

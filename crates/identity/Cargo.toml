@@ -1,6 +1,6 @@
 [package]
 name = "tabellarius-identity"
-description = "Sending identities of Tabellarius: the applications that send without an account, what they may send as, from where and how much"
+description = "Who sends and signs on a Tabellarius server: the applications that send without an account, and the DKIM keys of the domains"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,6 +13,7 @@ publish = false
 serde.workspace = true
 tabellarius-audit.workspace = true
 tabellarius-auth.workspace = true
+tabellarius-crypto.workspace = true
 tabellarius-directory.workspace = true
 tabellarius-store.workspace = true
 tabellarius-types.workspace = true
@@ -21,6 +22,7 @@ thiserror.workspace = true
 # caller that goes away does not stop it between its commit and what it
 # publishes.
 tokio = { workspace = true, features = ["rt", "sync"] }
+tracing.workspace = true
 
 [dev-dependencies]
 # The test KEK, and the seams that hold a writer.

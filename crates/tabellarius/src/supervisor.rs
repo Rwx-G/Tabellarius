@@ -35,9 +35,9 @@ use tabellarius_delivery::{Reception, Submissions};
 use tabellarius_directory::{Directory, UsageHook};
 use tabellarius_dns::{Dns, TrustAnchor};
 use tabellarius_dnscheck::outbound::{Ipv6Site, Ipv6Watch};
-use tabellarius_dnscheck::{Lookup, Verifier};
+use tabellarius_dnscheck::{Lookup, Verifier, published_dkim_through};
 use tabellarius_http::SecureWeb;
-use tabellarius_identity::Identities;
+use tabellarius_identity::{DkimKeys, Identities};
 use tabellarius_queue::Outbound;
 use tabellarius_sandbox::{Program, Role, Sandbox};
 use tabellarius_spam::learning::Learner;
@@ -249,6 +249,7 @@ struct Running {
     settings: Arc<Settings>,
     directory: Arc<Directory>,
     identities: Arc<Identities>,
+    dkim: Arc<DkimKeys>,
     auth: Arc<Auth>,
     reception: Arc<Reception>,
     submissions: Arc<Submissions>,
@@ -525,6 +526,7 @@ impl Server {
             .await
             .map_err(|error| format!("cannot load the Sending identities: {}", describe(&error)))?;
         let identities = Arc::new(identities);
+        let dkim = Arc::new(DkimKeys::default());
         let auth = Auth::new(
             Arc::clone(&directory) as Arc<dyn tabellarius_auth::Accounts>,
             Arc::clone(&identities) as Arc<dyn tabellarius_auth::SendingIdentities>,
@@ -576,6 +578,8 @@ impl Server {
             settings: Arc::clone(&settings),
             directory: Arc::clone(&directory),
             identities: Arc::clone(&identities),
+            dkim: Arc::clone(&dkim),
+            published_dkim: published_dkim_through(Arc::clone(&dns)),
             auth: Arc::clone(&auth),
             verifier: Verifier::of(Arc::clone(&dns)),
             clock: Arc::clone(&self.clock),
@@ -725,12 +729,24 @@ impl Server {
                 MAINTENANCE_INTERVAL,
             ),
         ));
+        background.spawn(job(
+            "dkim-keys",
+            stop.child_token(),
+            secrets::keep_dkim_keys(
+                Arc::clone(&dkim),
+                Arc::clone(store),
+                directory.hosts(),
+                Arc::clone(&self.clock),
+                MAINTENANCE_INTERVAL,
+            ),
+        ));
         Ok(Running {
             stop,
             drain_deadline,
             settings,
             directory,
             identities,
+            dkim,
             auth,
             reception,
             submissions,
@@ -834,6 +850,7 @@ impl Server {
                 running.settings.finish().await;
                 running.directory.finish().await;
                 running.identities.finish().await;
+                running.dkim.finish().await;
                 running.auth.finish().await;
                 if let Err(error) = running.auth.flush(&store).await {
                     tracing::error!(

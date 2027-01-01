@@ -31,13 +31,15 @@ use tabellarius_auth::{
     RevokeSendingCredential, RevokeSendingCredentials, Scopes, SecondFactorKind, StoreSecondFactor,
 };
 use tabellarius_config::{Secret, Settings};
-use tabellarius_crypto::{CREDENTIAL_NAME, CredentialName, MasterKeys, SigningKey, SigningKeyType};
+use tabellarius_crypto::{
+    CREDENTIAL_NAME, CredentialName, DkimKey, MasterKeys, SigningKey, SigningKeyType,
+};
 use tabellarius_delivery::{
     AppendTarget, AppendedBytes, Delivery, Destination, FanOut, IncomingMessage, Receipt,
     ReceivedMail, Reception, Recipient, ReturnPath,
 };
 use tabellarius_directory::{AccountChange, AliasChange, Directory, Snapshot};
-use tabellarius_identity::{Identities, LimitsAsked, NewIdentity, Replacement};
+use tabellarius_identity::{DkimKeys, Identities, LimitsAsked, NewIdentity, Replacement};
 use tabellarius_pim::{AddressKey, PimFamily, PimOp, Recipient as Correspondent};
 use tabellarius_queue::{
     Answer, AttemptResult, DropReason, Envelope, Findings, InboundId, InboundMessage, Notify,
@@ -62,6 +64,7 @@ use tabellarius_store::{
 use tabellarius_types::actor::{Actor, Origin, Principal};
 use tabellarius_types::address::Address;
 use tabellarius_types::alert::NoAlerts;
+use tabellarius_types::dkim::{DkimKeyType, Selector};
 use tabellarius_types::egress::reputation::Provider;
 use tabellarius_types::host::{DomainName, HostSet};
 use tabellarius_types::id::{
@@ -69,8 +72,8 @@ use tabellarius_types::id::{
     SendingIdentityId,
 };
 use tabellarius_types::limits::{
-    CHANGE_LOG_RETENTION, DELIVERY_HISTORY_RETENTION, INBOUND_RECORD_RETENTION,
-    SPAM_TEXT_HASH_BYTES,
+    CHANGE_LOG_RETENTION, DELIVERY_HISTORY_RETENTION, DKIM_RETIRED_RECORD_KEPT,
+    INBOUND_RECORD_RETENTION, SPAM_TEXT_HASH_BYTES,
 };
 use tabellarius_types::mta_sts::MtaStsMode;
 use tabellarius_types::peer::OriginalClient;
@@ -217,6 +220,7 @@ struct Run<'a> {
     settings: Settings,
     directory: Arc<Directory>,
     identities: Arc<Identities>,
+    dkim: DkimKeys,
     /// The newest DEK generation of each account from [`FIRST_KEYS_ONLY`]
     /// but those a retirement was recorded of, whose database no longer
     /// opens.
@@ -577,6 +581,63 @@ impl Run<'_> {
             _ => panic!("no generator for {name} of identity: add one here with the variant"),
         };
         done.expect("done");
+    }
+
+    /// Gives a new domain DKIM keys, then does to them what the variant `name` is
+    /// of.
+    async fn submit_dkim(&mut self, name: &str) {
+        let domain = self.new_domain().await;
+        let (actor, then) = (self.actor(), self.actor());
+        let (dkim, store) = (&self.dkim, &self.store);
+        let system = || Actor::new(Principal::System);
+        let of = || domain.clone();
+        if matches!(name, "ImportDkimKey" | "SealDkimKey") {
+            let key = DkimKey::generate(DkimKeyType::Ed25519).expect("a key");
+            let selector = Selector::parse("Modoboa").expect("a selector");
+            let imported = dkim.import(store, actor, AT, of(), selector, key).await;
+            imported.expect("imported");
+            if name == "SealDkimKey" {
+                store.rotate_server_dek().await.expect("rotated");
+                dkim.seal_again(store, AT).await.expect("sealed again");
+            }
+            return;
+        }
+        let confirm = async |by: Actor, at: i64| {
+            let waiting = dkim.waiting(store, of()).await.expect("they wait");
+            let confirmed = dkim.confirm(store, by, at, waiting, false).await;
+            confirmed.expect("confirmed");
+        };
+        let made = dkim.create(store, actor, AT, of()).await;
+        made.expect("made");
+        match name {
+            "CreateDkimKeys" => {}
+            "ConfirmDkimKeys" => {
+                confirm(system(), AT).await;
+                let made = dkim.rotate(store, system(), AT, of()).await;
+                made.expect("made");
+                confirm(then, AT).await;
+            }
+            "DiscardDkimKeys" => {
+                let discarded = dkim.discard(store, then, AT, of()).await;
+                discarded.expect("discarded");
+            }
+            "PruneDkimKeys" => {
+                confirm(system(), AT).await;
+                let made = dkim.rotate(store, system(), AT, of()).await;
+                made.expect("made");
+                confirm(system(), AT).await;
+                let kept = i64::try_from(DKIM_RETIRED_RECORD_KEPT.as_millis()).expect("days");
+                let made = dkim.rotate(store, then, AT + kept + 1, of()).await;
+                made.expect("made");
+            }
+            "DeleteDkimKeys" => {
+                let directory = &self.directory;
+                let removed = directory.remove_domain(store, then, AT, of()).await;
+                removed.expect("removed");
+                dkim.forget_removed(store, AT).await.expect("deleted");
+            }
+            _ => panic!("no generator for {name} of identity: add one here with the variant"),
+        }
     }
 
     /// Adds a Hosted domain with a client host name and returns both.
@@ -1685,6 +1746,7 @@ impl Run<'_> {
                 })
                 .await;
             }
+            ("identity", name) if name.contains("Dkim") => self.submit_dkim(name).await,
             ("identity", name) => self.submit_identity(name).await,
             _ => panic!("no generator for {name} of {family}: add one here with the variant"),
         }
@@ -1773,6 +1835,7 @@ async fn run_case(generator: &mut Generator, scratch: &Path) {
         settings: loaded,
         directory,
         identities: Arc::new(identities),
+        dkim: DkimKeys::default(),
         accounts: &mut accounts,
         next_account: &mut next_account,
         last_app_password: &mut last_app_password,
@@ -1789,6 +1852,7 @@ async fn run_case(generator: &mut Generator, scratch: &Path) {
     run.settings.finish().await;
     run.directory.finish().await;
     run.identities.finish().await;
+    run.dkim.finish().await;
     let snapshot = run.directory.snapshot();
     let identities = run.identities.snapshot();
     drop(run);

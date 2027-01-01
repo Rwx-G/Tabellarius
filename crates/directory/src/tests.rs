@@ -27,6 +27,7 @@ use tabellarius_types::lifecycle::{Lifecycle, LifecycleClass};
 use tabellarius_types::limits::{CLIENT_HOST_NAMES_MAX, DOMAIN_USES_LISTED_MAX};
 use tabellarius_types::mta_sts::MtaStsMode;
 
+use crate::ids::{hosted_ids, still_hosted};
 use crate::{
     ChangeError, Changed, CreateAccountStore, Directory, DirectoryFamily, LoadError,
     RESERVED_LOCAL_PARTS, Refusal, Resolution, RowProblem, Snapshot, UsageHook, Uses,
@@ -1248,11 +1249,23 @@ async fn the_id_of_a_domain_is_never_given_again() {
     };
     add(&directory, &store, "example.org").await.expect("added");
     let first = id(&store).await;
+    let hosted = async || {
+        let names = ["example.net", "example.org"].map(name).into();
+        hosted_ids(&store, names).await.expect("read")
+    };
+    let before = hosted().await;
+    assert_eq!(before.keys().collect::<Vec<_>>(), [&name("example.org")]);
     remove(&directory, &store, "example.org")
         .await
         .expect("removed");
+    assert!(hosted().await.is_empty());
     add(&directory, &store, "example.org").await.expect("added");
     assert_ne!(id(&store).await, first);
+    let after = hosted().await;
+    let ids = [&before, &after].map(|ids| ids[&name("example.org")]);
+    assert_ne!(ids[0], ids[1]);
+    let still = still_hosted(&store, ids.into()).await.expect("read");
+    assert_eq!(still, [ids[1]].into());
     stop(store, directory).await;
 }
 

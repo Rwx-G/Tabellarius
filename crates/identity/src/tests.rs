@@ -2,6 +2,8 @@
 //! publishes, what it is refused for, what a start makes of what is stored.
 //! The sign-ins are tested in the binary, which has the TLS they need.
 
+mod dkim;
+
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -31,8 +33,8 @@ use tabellarius_types::sending::{
 };
 
 use crate::{
-    ChangeError, CredentialError, Identities, IdentityFamily, LimitsAsked, LoadError, NewIdentity,
-    Refusal, Replacement, SendingIdentity, uses_of_domain,
+    ChangeError, CredentialError, DkimKeys, Identities, IdentityFamily, LimitsAsked, LoadError,
+    NewIdentity, Refusal, Replacement, SendingIdentity, uses_of_domain,
 };
 
 const AT: i64 = 1_796_515_200_000;
@@ -55,6 +57,7 @@ struct Server {
     store: Arc<Store>,
     directory: Arc<Directory>,
     identities: Arc<Identities>,
+    dkim: DkimKeys,
     auth: Arc<Auth>,
     /// How often sessions were to end.
     stops: Arc<AtomicUsize>,
@@ -118,6 +121,7 @@ impl Site {
             store,
             directory,
             identities,
+            dkim: DkimKeys::default(),
             auth: Arc::new(auth.expect("a key")),
             stops,
         }
@@ -209,6 +213,7 @@ impl Server {
 
     async fn stop(self) {
         self.identities.finish().await;
+        self.dkim.finish().await;
         self.auth.finish().await;
         self.directory.finish().await;
         let audited = tabellarius_audit::verify(&self.store).await.expect("read");
