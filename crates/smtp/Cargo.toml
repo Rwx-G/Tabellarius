@@ -25,6 +25,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-util.workspace = true
 tracing.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 # The certificates of the tests.

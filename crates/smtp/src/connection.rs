@@ -4,94 +4,59 @@ use std::future::{Future, poll_fn};
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::{Pin, pin};
-use std::sync::Arc;
+use std::slice::Iter;
 use std::task::Poll;
 use std::time::Duration;
 
 use smtp_proto_tab::request::receiver::RequestReceiver;
 use smtp_proto_tab::{Error, Request};
-use tabellarius_tls::{Accepted, HandshakeError, Negotiated, ServerStream, Serves};
+use tabellarius_tls::{Accepted, HandshakeError, Negotiated, ServerStream, TlsProof};
 use tabellarius_types::limits::{
     DRAIN_LINGER, SESSION_READ_BUFFER_BYTES, SESSION_WRITE_BUFFER_BYTES, SMTP_COMMAND_TIMEOUT,
-    SMTP_DATA_READ_TIMEOUT, SMTP_GREETING_WAIT, SMTP_GUESS_WAIT, SMTP_LINGER,
-    SMTP_LISTING_WAIT_MAX, SMTP_SESSION_TIMEOUT,
+    SMTP_DATA_READ_TIMEOUT, SMTP_GREETING_WAIT, SMTP_GUESS_WAIT, SMTP_LINGER, SMTP_SESSION_TIMEOUT,
 };
-use tabellarius_types::peer::Peer;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::time::{Sleep, sleep, timeout};
 use tokio_util::sync::CancellationToken;
+use zeroize::{Zeroize, Zeroizing};
 
-use crate::extension::LONGEST_COMMAND_LINE;
 use crate::reply::Reply;
-use crate::server::{Event, Server};
-use crate::session::{Place, Session, Turn, contain};
+use crate::session::{Place, Policy, Session, SharedEvent, Turn, contain};
 
 /// What a peer is told, and nothing else, when the server has no room for its
 /// connection.
 pub const TURNED_AWAY: &[u8] = b"421 4.7.0 Too many connections; come back later\r\n";
 
-/// Serves the session of `peer` over `stream` until one of them ends it, or
-/// `goodbye` is cancelled: a message under way is then received and answered
-/// first, nothing else is, and the peer is told. A TLS handshake under way is
-/// dropped.
-///
-/// `cut` is cancelled after `goodbye`, when the caller waits for no peer any
-/// more. A message whose end did not come is then given up, and the peer told
-/// so by one write that waits for nothing: one that has bytes under way may
-/// find the connection closed instead. A message handed to the delivery still
-/// gets the answer of the delivery, so whoever cancels `cut` sees to it that
-/// the deliveries end.
-///
-/// `stream` is the connection in plaintext. After `STARTTLS` the session goes
-/// on over TLS on it, for the whole of what is left; a handshake that fails
-/// ends it.
-///
-/// `peer` is what [`TrustedRelays::peer`] says of the address of the
-/// connection with the list in force when it opened. The caps on connections
-/// are looked at before; the session holds every other limit.
-///
-/// The caller counts the connection until this returns, not until the peer
-/// leaves: a peer whose refusal waits ([`SMTP_GUESS_WAIT`]) keeps its place to
-/// the end of the wait, there or not. Guessing would else cost it a
-/// connection and no time.
-///
-/// It returns for a panic too, once the peer has a `421`: only this session
-/// ends. When the future is dropped, a message under way is not stored,
-/// unless its delivery had come to its commit.
-///
-/// The session holds [`SMTP_SESSION_BYTES`] at most, the text of its message
-/// aside.
-///
-/// [`SMTP_GUESS_WAIT`]: tabellarius_types::limits::SMTP_GUESS_WAIT
-/// [`SMTP_SESSION_BYTES`]: tabellarius_types::limits::SMTP_SESSION_BYTES
-/// [`TrustedRelays::peer`]: tabellarius_types::peer::TrustedRelays::peer
-pub async fn serve<S>(
-    stream: S,
-    peer: Peer,
-    server: Arc<Server>,
-    goodbye: CancellationToken,
-    cut: CancellationToken,
-) where
+/// Serves `session` over `stream`, the connection before anything was said on
+/// it, until the peer leaves or the server ends it.
+pub(crate) async fn serve<S, P>(stream: S, session: Session<P>, stop: Stop)
+where
     S: AsyncRead + AsyncWrite + Unpin,
+    P: Policy,
 {
-    server.guesses.forget();
-    let _place = server.open.enter();
-    let session = Session::new(Arc::clone(&server), peer);
-    let session_deadline = Box::pin(sleep(SMTP_SESSION_TIMEOUT));
-    let stop = Stop { goodbye, cut };
+    let session_deadline = Box::pin(sleep(P::FIRST_TIMEOUT));
     let connection = Connection::new(stream, session, session_deadline, stop);
-    if let Some(connection) = connection.run().await
+    if let Some(connection) = connection.run(Opening::Greeted).await
         && let Some(encrypted) = connection.encrypt().await
     {
         // `STARTTLS` is refused from here on.
-        encrypted.run().await;
+        encrypted.run(Opening::Silent).await;
     }
 }
 
-/// How the server stops, as [`serve`] says.
-struct Stop {
-    goodbye: CancellationToken,
-    cut: CancellationToken,
+/// Whether the server speaks first.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Opening {
+    Greeted,
+    /// The peer had its greeting before the handshake.
+    Silent,
+}
+
+/// How the server stops: no command starts once `goodbye` is cancelled, and no
+/// peer is waited for after `cut`.
+pub(crate) struct Stop {
+    pub(crate) goodbye: CancellationToken,
+    pub(crate) cut: CancellationToken,
 }
 
 /// How a session ended.
@@ -113,6 +78,8 @@ enum Waited {
     Read(usize),
     TooLong,
     Stopping,
+    /// The peer may not go on ([`Policy::ending`]).
+    Ending,
 }
 
 /// Whether the peer read the replies in time.
@@ -122,10 +89,8 @@ enum Flushed {
     Late,
 }
 
-/// What ended the wait before a reply.
+/// Why the wait before a reply came to no end.
 enum Held {
-    /// The wait is over.
-    Out,
     TooLong,
     Stopping,
 }
@@ -133,9 +98,9 @@ enum Held {
 const READ_BUFFER: usize = SESSION_READ_BUFFER_BYTES as usize;
 const WRITE_BUFFER: usize = SESSION_WRITE_BUFFER_BYTES as usize;
 
-struct Connection<S> {
+struct Connection<S, P: Policy> {
     stream: S,
-    session: Session,
+    session: Session<P>,
     commands: RequestReceiver,
     /// The replies not sent yet.
     output: Vec<u8>,
@@ -146,12 +111,12 @@ struct Connection<S> {
     stop: Stop,
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
-    fn new(stream: S, session: Session, session_deadline: Pin<Box<Sleep>>, stop: Stop) -> Self {
+impl<S: AsyncRead + AsyncWrite + Unpin, P: Policy> Connection<S, P> {
+    fn new(stream: S, session: Session<P>, session_deadline: Pin<Box<Sleep>>, stop: Stop) -> Self {
         Self {
             stream,
             session,
-            commands: RequestReceiver::new(LONGEST_COMMAND_LINE),
+            commands: P::receiver(),
             output: Vec::new(),
             line_deadline: None,
             session_deadline,
@@ -161,8 +126,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
 
     /// Serves the peer to the end, or gives the connection back once the
     /// peer was told to start the handshake.
-    async fn run(mut self) -> Option<Self> {
-        let ended = match unless_panic(self.converse()).await {
+    async fn run(mut self, opening: Opening) -> Option<Self> {
+        let ended = match unless_panic(self.converse(opening)).await {
             Some(Ok(Ended::InPlaintext)) => return Some(self),
             Some(Ok(ended)) => ended,
             // The stream failed: nobody is left to answer.
@@ -170,7 +135,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             None => {
                 // The counters or the logs may be what fails.
                 contain(|| self.session.panicked());
-                contain(|| self.session.server.site.count(Event::SessionPanicked));
+                contain(|| self.session.count(SharedEvent::SessionPanicked));
                 match Reply::BROKEN.write(&mut self.output) {
                     Ok(()) => Ended::ByServer,
                     Err(_) => Ended::ByPeer,
@@ -185,7 +150,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     /// Makes the handshake. Only the session and its deadline go on after
     /// it: nothing read in plaintext does. One that fails is not answered:
     /// the peer does not read plaintext any more.
-    async fn encrypt(self) -> Option<Connection<Box<ServerStream<S>>>> {
+    async fn encrypt(self) -> Option<Connection<Box<ServerStream<S>>, P>> {
         let Self {
             stream,
             mut session,
@@ -193,24 +158,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             stop,
             ..
         } = self;
-        let server = session.server.clone();
         let handshake = async {
-            let mail_host = server.site.mail_host();
-            let serves = Serves::Smtp {
-                mail_host: &mail_host,
-            };
+            let mail_host = session.policy.mail_host();
+            let tls = session.policy.tls();
+            let serves = P::serves(&mail_host);
             tokio::select! {
                 biased;
                 () = stop.goodbye.cancelled() => Err(None),
-                () = &mut session_deadline => Err(Some(Event::TimedOut)),
-                accepted = server.tls.accept(stream, serves) => match accepted {
+                () = &mut session_deadline => Err(Some(SharedEvent::TimedOut)),
+                accepted = tls.accept(stream, serves) => match accepted {
                     Ok(Accepted::Stream(stream)) => {
-                        let tls = Negotiated::of(&stream).ok_or(Some(Event::HandshakeFailed))?;
-                        Ok((stream, tls))
+                        let settled = Negotiated::of(&stream).zip(TlsProof::of(&stream));
+                        let settled = settled.ok_or(Some(SharedEvent::HandshakeFailed))?;
+                        Ok((stream, settled))
                     }
-                    Ok(Accepted::Challenge) => Err(Some(Event::HandshakeFailed)),
+                    Ok(Accepted::Challenge) => Err(Some(SharedEvent::HandshakeFailed)),
                     Err(error) => {
-                        if server.tls.is_fault_to_log(serves, &error) {
+                        if tls.is_fault_to_log(serves, &error) {
                             // It names no peer: whoever connects runs into it.
                             tracing::error!(
                                 %error,
@@ -223,33 +187,33 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             }
         };
         let event = match unless_panic(handshake).await {
-            Some(Ok((stream, tls))) => {
-                session.encrypt(tls);
+            Some(Ok((stream, (tls, proof)))) => {
+                session.encrypt(tls, proof);
                 let encrypted = Connection::new(stream, session, session_deadline, stop);
                 return Some(encrypted);
             }
             Some(Err(event)) => event,
             None => {
                 contain(|| session.panicked());
-                Some(Event::SessionPanicked)
+                Some(SharedEvent::SessionPanicked)
             }
         };
         if let Some(event) = event {
-            contain(|| server.site.count(event));
+            contain(|| session.count(event));
         }
         None
     }
 
-    async fn converse(&mut self) -> io::Result<Ended> {
-        let mut buffer = vec![0; READ_BUFFER];
+    async fn converse(&mut self, opening: Opening) -> io::Result<Ended> {
+        let mut buffer = Zeroizing::new(vec![0; READ_BUFFER]);
         // What came before the greeting.
         let mut early = 0;
-        if !self.session.is_encrypted() {
+        if opening == Opening::Greeted {
             match self.let_talk_early(&mut buffer).await? {
                 Some(Waited::Read(0)) => return Ok(Ended::ByPeer),
                 Some(Waited::Read(read)) => early = read,
                 Some(Waited::Stopping) => return self.say_goodbye(),
-                Some(Waited::TooLong) | None => {}
+                Some(Waited::TooLong | Waited::Ending) | None => {}
             }
             self.session.greeting().write(&mut self.output)?;
         }
@@ -264,6 +228,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
                 Waited::Read(read) => read,
                 Waited::TooLong => return self.close_late(),
                 Waited::Stopping => return self.say_goodbye(),
+                Waited::Ending => return self.end_at_once(),
             };
             let mut bytes = buffer[..read].iter();
             while !bytes.as_slice().is_empty() {
@@ -271,17 +236,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
                 if self.stop.goodbye.is_cancelled() && !self.session.is_receiving() {
                     return self.say_goodbye();
                 }
+                if self.session.policy.ending().is_some() {
+                    return self.end_at_once();
+                }
                 let mut turn = self.take(&mut bytes).await?;
-                if turn == Turn::WaitForLists {
+                if matches!(turn, Turn::Wait) {
                     // The replies before are not what has to wait.
                     if self.flush().await? == Flushed::Late {
                         return self.close_late();
                     }
-                    match self.wait_for_lists().await {
-                        Held::Out => turn = self.session.go_on(),
-                        Held::TooLong => return self.close_late(),
-                        Held::Stopping => return self.say_goodbye(),
-                    }
+                    turn = match self.settle().await {
+                        Ok(turn) => turn,
+                        Err(Held::TooLong) => return self.close_late(),
+                        Err(Held::Stopping) => return self.say_goodbye(),
+                    };
                 }
                 if std::mem::take(&mut self.session.has_to_wait) {
                     // The replies before are not what has to wait.
@@ -289,14 +257,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
                         return self.close_late();
                     }
                     match self.hold().await {
-                        Held::Out => {}
-                        Held::TooLong => return self.close_late(),
-                        Held::Stopping => return self.say_goodbye(),
+                        Ok(()) => {}
+                        Err(Held::TooLong) => return self.close_late(),
+                        Err(Held::Stopping) => return self.say_goodbye(),
                     }
                 }
                 let is_waited_for = match turn {
-                    // The lists are waited for once.
-                    Turn::Quiet | Turn::WaitForLists => false,
+                    // What was waited for is there.
+                    Turn::Quiet | Turn::Wait => false,
                     Turn::Written => true,
                     Turn::Reply(reply) => {
                         reply.write(&mut self.output)?;
@@ -306,7 +274,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
                         reply.write(&mut self.output)?;
                         true
                     }
-                    Turn::Stored(reply) => {
+                    Turn::Renewed(reply) => {
                         self.session_deadline.set(sleep(SMTP_SESSION_TIMEOUT));
                         reply.write(&mut self.output)?;
                         true
@@ -324,6 +292,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
                     return self.close_late();
                 }
             }
+            if P::TAKES_SECRETS {
+                buffer[..read].zeroize();
+            }
         }
     }
 
@@ -335,11 +306,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
 
     fn close_late(&mut self) -> io::Result<Ended> {
         let reply = self.session.last_reply(Reply::TIMED_OUT);
-        self.close_with(&reply, Event::TimedOut)
+        self.close_with(&reply, SharedEvent::TimedOut.into())
     }
 
-    fn close_with(&mut self, reply: &Reply, event: Event) -> io::Result<Ended> {
-        self.session.server.site.count(event);
+    /// Closes the session of a peer that may not go on. A message that still
+    /// comes in is given up.
+    fn end_at_once(&mut self) -> io::Result<Ended> {
+        match self.session.policy.ending() {
+            Some((reply, event)) => self.close_with(&reply, event),
+            None => self.say_goodbye(),
+        }
+    }
+
+    fn close_with(&mut self, reply: &Reply, event: P::Event) -> io::Result<Ended> {
+        self.session.policy.count(event);
         reply.write(&mut self.output)?;
         Ok(Ended::ByServer)
     }
@@ -348,7 +328,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     /// does within [`SMTP_GREETING_WAIT`]. None for a peer that is not waited
     /// for.
     async fn let_talk_early(&mut self, buffer: &mut [u8]) -> io::Result<Option<Waited>> {
-        if !self.session.is_to_wait_for_talk() {
+        if !self.session.policy.is_to_wait_for_talk() {
             return Ok(None);
         }
         let waited = tokio::select! {
@@ -358,35 +338,31 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             () = sleep(SMTP_GREETING_WAIT) => Waited::TooLong,
         };
         if matches!(waited, Waited::Read(1..)) {
-            self.session.talked_early();
+            self.session.policy.talked_early();
         }
         Ok(Some(waited))
     }
 
-    /// Lets the lists that refuse clients answer, for [`SMTP_LISTING_WAIT_MAX`]
-    /// at most. Nothing is read meanwhile.
-    async fn wait_for_lists(&mut self) -> Held {
-        let Some(check) = self.session.client_check() else {
-            return Held::Out;
-        };
+    /// Waits for what the reply to the last command needs. Nothing is read
+    /// meanwhile.
+    async fn settle(&mut self) -> Result<Turn<P::Event>, Held> {
         tokio::select! {
             biased;
-            () = self.stop.goodbye.cancelled() => Held::Stopping,
-            () = &mut self.session_deadline => Held::TooLong,
-            () = check.wait_for_lists() => Held::Out,
-            () = sleep(SMTP_LISTING_WAIT_MAX) => Held::Out,
+            () = self.stop.goodbye.cancelled() => Err(Held::Stopping),
+            () = &mut self.session_deadline => Err(Held::TooLong),
+            turn = self.session.settle() => Ok(turn),
         }
     }
 
     /// Lets [`SMTP_GUESS_WAIT`] go by before the next reply. Nothing is read
     /// meanwhile, so a peer that leaves does not end it: the silence told it
     /// as much as the reply would, and its place is what it pays.
-    async fn hold(&mut self) -> Held {
+    async fn hold(&mut self) -> Result<(), Held> {
         tokio::select! {
             biased;
-            () = self.stop.goodbye.cancelled() => Held::Stopping,
-            () = &mut self.session_deadline => Held::TooLong,
-            () = sleep(SMTP_GUESS_WAIT) => Held::Out,
+            () = self.stop.goodbye.cancelled() => Err(Held::Stopping),
+            () = &mut self.session_deadline => Err(Held::TooLong),
+            () = sleep(SMTP_GUESS_WAIT) => Ok(()),
         }
     }
 
@@ -412,7 +388,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             return Ok(Ended::ByPeer);
         }
         if !is_all_read || more.is_some() {
-            return self.close_with(&Reply::BYTES_BEFORE_TLS, Event::BytesBeforeTls);
+            return self.close_with(&Reply::BYTES_BEFORE_TLS, SharedEvent::BytesBeforeTls.into());
         }
         Reply::START_TLS.write(&mut self.output)?;
         if self.flush().await? == Flushed::Late {
@@ -437,7 +413,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
 
     /// Takes one command from `bytes`, with the chunk it announces, or more
     /// of a message.
-    async fn take(&mut self, bytes: &mut std::slice::Iter<'_, u8>) -> io::Result<Turn> {
+    async fn take(&mut self, bytes: &mut Iter<'_, u8>) -> io::Result<Turn<P::Event>> {
+        if let Some(turn) = P::take_response(&mut self.session, &mut self.commands, bytes) {
+            if !matches!(turn, Turn::Quiet) {
+                self.line_deadline = None;
+            }
+            return Ok(turn);
+        }
         if self.session.place == Place::Command {
             let line = match self.commands.ingest(bytes).map(Request::into_owned) {
                 Err(Error::NeedsMoreData) => match self.commands.refusal() {
@@ -450,7 +432,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             self.line_deadline = None;
             let turn = self.session.answer(line, &mut self.output)?;
             // A chunk may be empty, and is over at once then.
-            if turn != Turn::Quiet || self.session.place == Place::Command {
+            if !matches!(turn, Turn::Quiet) || self.session.place == Place::Command {
                 return Ok(turn);
             }
         }
@@ -472,6 +454,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             biased;
             () = self.stop.goodbye.cancelled(), if !is_receiving => Ok(Waited::Stopping),
             () = self.stop.cut.cancelled() => Ok(Waited::Stopping),
+            () = self.session.policy.ended() => Ok(Waited::Ending),
             () = next => Ok(Waited::TooLong),
             () = &mut self.session_deadline => Ok(Waited::TooLong),
             read = self.stream.read(buffer) => Ok(Waited::Read(read?)),
@@ -528,16 +511,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
 }
 
 /// What to count for a handshake that did not succeed.
-fn event_of_failure(error: &HandshakeError) -> Event {
+fn event_of_failure(error: &HandshakeError) -> SharedEvent {
     match error {
-        HandshakeError::TimedOut => Event::TimedOut,
+        HandshakeError::TimedOut => SharedEvent::TimedOut,
         // Named one by one: another reason has to be thought about here.
         HandshakeError::Policy(_)
         | HandshakeError::NoCertificate
         | HandshakeError::NoName
         | HandshakeError::UnknownName
         | HandshakeError::NoChallenge
-        | HandshakeError::Failed(_) => Event::HandshakeFailed,
+        | HandshakeError::Failed(_) => SharedEvent::HandshakeFailed,
     }
 }
 

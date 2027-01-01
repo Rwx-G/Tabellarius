@@ -10,7 +10,7 @@ use tabellarius_types::limits::{
 };
 
 use crate::reply::Reply;
-use crate::server::Event;
+use crate::session::SharedEvent;
 use crate::trace::ReceivedCounter;
 
 /// How the peer sends the message.
@@ -39,7 +39,7 @@ pub(crate) enum Progress {
     Ended(Option<Reply>),
     /// It is refused and no more of it is read, for the limit or the fault
     /// the event counts: what comes next is no command.
-    Closed(Reply, Event),
+    Closed(Reply, SharedEvent),
 }
 
 /// Why the text of a message is not kept any more.
@@ -134,14 +134,14 @@ impl Incoming {
             self.lines.refusal()
         };
         if malformed == Some(&Error::InvalidFraming) {
-            Progress::Closed(Reply::MALFORMED_MESSAGE, Event::InvalidFraming)
+            Progress::Closed(Reply::MALFORMED_MESSAGE, SharedEvent::InvalidFraming)
         } else if has_ended {
             Progress::Ended(self.refusal(malformed))
         } else if self.left > 0 {
             Progress::More
         } else {
             let reply = self.refusal(malformed).unwrap_or(Reply::TOO_LARGE);
-            Progress::Closed(reply, Event::TooManyBytes)
+            Progress::Closed(reply, SharedEvent::TooManyBytes)
         }
     }
 

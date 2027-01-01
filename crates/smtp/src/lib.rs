@@ -133,6 +133,7 @@ extern crate self as tabellarius_smtp;
 mod connection;
 mod extension;
 mod guesses;
+mod inbound;
 mod incoming;
 pub mod outbound;
 mod reply;
@@ -149,8 +150,9 @@ mod scratch;
 #[expect(dead_code, reason = "the integration tests use the rest")]
 mod support;
 
-pub use connection::{TURNED_AWAY, serve};
+pub use connection::TURNED_AWAY;
 pub use guesses::Guesses;
+pub use inbound::serve;
 pub use server::{
     CopiedRecipient, CopyOutcome, Deliver, Envelope, Event, Message, Notify, OpenSessions,
     OriginalRecipient, Outcome, Recipient, RefusedRecipients, Returned, Server, ShadowCopy, Site,

@@ -18,6 +18,7 @@ use tabellarius_types::limits::SMTP_WAITING_CONNECTIONS_MAX;
 use tabellarius_types::peer::{OriginalClient, Peer};
 
 use crate::guesses::Guesses;
+use crate::session::SharedEvent;
 
 /// What the sessions of a server share.
 pub struct Server {
@@ -229,6 +230,23 @@ events! {
     /// A copy was not judged, for its message was refused or nobody could judge
     /// it. It counts as no other message does.
     CopyNotJudged,
+}
+
+impl From<SharedEvent> for Event {
+    fn from(event: SharedEvent) -> Self {
+        match event {
+            SharedEvent::RecipientRefused => Self::RecipientRefused,
+            SharedEvent::RecipientDeferred => Self::RecipientDeferred,
+            SharedEvent::SessionPanicked => Self::SessionPanicked,
+            SharedEvent::TimedOut => Self::TimedOut,
+            SharedEvent::TooManyCommands => Self::TooManyCommands,
+            SharedEvent::TooManyRefusedRecipients => Self::TooManyRefusedRecipients,
+            SharedEvent::TooManyBytes => Self::TooManyBytes,
+            SharedEvent::InvalidFraming => Self::InvalidFraming,
+            SharedEvent::BytesBeforeTls => Self::BytesBeforeTls,
+            SharedEvent::HandshakeFailed => Self::HandshakeFailed,
+        }
+    }
 }
 
 /// Takes the messages received whole.
