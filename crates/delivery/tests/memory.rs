@@ -140,8 +140,10 @@ fn largest(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_largest_messages_hold_no_more_than_what_is_reserved() {
-    /// All but the first ones wait for a turn.
-    const MESSAGES: usize = 6 * INBOUND_ACCEPTED_AT_ONCE;
+    /// All but the first ones wait for a turn. They are many: what their
+    /// targets would take is then well above what the first ones hold, which
+    /// is measured with it.
+    const MESSAGES: usize = 10 * INBOUND_ACCEPTED_AT_ONCE;
     let root = std::env::temp_dir().join(format!("tabellarius-memory-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let clock = Arc::new(SystemClock);
