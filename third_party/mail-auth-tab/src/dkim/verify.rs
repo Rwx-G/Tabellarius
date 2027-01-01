@@ -17,6 +17,7 @@ use crate::{
 use crate::{DnsError, crypto::CryptoError};
 use encodify::base32;
 
+use super::canonicalize::is_header_whitespace;
 use super::{
     AtpsRecord, DkimError, DkimReportRecord, HashAlgorithm, RR_DNS, RR_EXPIRATION, RR_OTHER,
     RR_SIGNATURE, RR_VERIFICATION, Signature,
@@ -358,7 +359,7 @@ impl<'x> AuthenticatedMessage<'x> {
                     .rev()
                     .enumerate()
                     .skip(header_pos)
-                    .find(|(_, (mh, _))| name.eq_ignore_ascii_case(mh))
+                    .find(|(_, (mh, _))| is_name_of(mh, name))
                 {
                     Some((last_pos, result)) => (last_pos + 1, Some(*result)),
                     None => (self.headers.len(), None),
@@ -370,6 +371,14 @@ impl<'x> AuthenticatedMessage<'x> {
             })
             .chain([(dkim_hdr_name, dkim_hdr_value)])
     }
+}
+
+/// Whether the field written `written` has `name`: the blanks before its colon
+/// are no part of it.
+fn is_name_of(written: &[u8], name: &[u8]) -> bool {
+    let end = written.iter().rposition(|ch| !is_header_whitespace(*ch));
+    let written = written.get(..end.map_or(0, |end| end + 1));
+    written.is_some_and(|written| name.eq_ignore_ascii_case(written))
 }
 
 impl Signature {

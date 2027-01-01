@@ -93,6 +93,26 @@ async fn a_signature_of_a_part_of_the_body_fails_when_there_is_more() {
 }
 
 #[tokio::test]
+async fn blanks_before_a_colon_change_nothing_and_a_form_feed_is_no_blank() {
+    let message = signed(1);
+    for (written, changed, pass) in [
+        ("\nFrom: ", "\nFrom \t: ", true),
+        ("\nFrom: ", "\nFrom\u{c}: ", false),
+        (
+            "example.com\r\nSubject: hello",
+            "example.com\r\nSubject: \u{c}hello",
+            false,
+        ),
+        ("\nSubject: hello\r\n", "\nSubject: hello\u{c}\r\n", false),
+    ] {
+        assert!(message.contains(written));
+        let changed = message.replace(written, changed);
+        let stream = MessageStream::new().strict(false);
+        assert_eq!(passes(stream, &changed).await, [pass], "{changed:?}");
+    }
+}
+
+#[tokio::test]
 async fn no_more_signatures_are_read_than_allowed() {
     let message = signed(5);
     let stream = MessageStream::new().strict(false).max_dkim_signatures(3);
