@@ -38,9 +38,9 @@ impl Egress {
     pub const DNS_AUTHORITATIVE: Egress = Egress {
         name: "dns-authoritative",
         owner: "dns",
-        destination: "every authoritative nameserver of the zone that holds the record of a DNS-01 challenge, and of the zone an alias of that record leads to",
-        when: "again and again while a certificate waits for the record of a name in the setting acme.dns_names",
-        discloses: "the name of the record, which is that of the name to certify with _acme-challenge before it",
+        destination: "every authoritative nameserver of the zone that holds the record of a DNS-01 challenge or of a DKIM key, and of the zone an alias of that record leads to",
+        when: "again and again while a certificate waits for the record of a name in the setting acme.dns_names, and once when an Administrator has new DKIM keys of a domain sign",
+        discloses: "the name of the record, which is that of the name to certify with _acme-challenge before it, or the selector of the key and its domain",
     };
 
     /// The certification authority `acme` orders certificates from.

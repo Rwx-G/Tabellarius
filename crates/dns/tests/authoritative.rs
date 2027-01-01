@@ -13,9 +13,14 @@ use hickory_resolver::proto::op::{Message, ResponseCode};
 use hickory_resolver::proto::rr::rdata::{A, CNAME, NS, SOA, TXT};
 use hickory_resolver::proto::rr::{Name, RData, Record, RecordType};
 use hickory_resolver::proto::serialize::binary::BinEncodable;
-use tabellarius_dns::{Dns, PublishedText, ServerSays, ServerText, Settings, TrustAnchor};
+use tabellarius_crypto::DkimKey;
+use tabellarius_dns::{
+    DkimRecordFound, Dns, PublishedText, ServerSays, ServerText, Settings, TrustAnchor,
+};
 use tabellarius_types::ManualClock;
 use tabellarius_types::alert::NoAlerts;
+use tabellarius_types::dkim::{DkimKeyType, DkimRecord, Selector};
+use tabellarius_types::host::DomainName;
 use tabellarius_types::limits::{
     DNS_ALIASES_MAX, DNS_AUTHORITATIVE_SERVERS_MAX, DNS_TXT_CHARACTERS_MAX, DNS_TXT_RECORDS_MAX,
 };
@@ -447,4 +452,133 @@ async fn a_zone_that_cannot_be_asked_says_why() {
     assert!(error.contains("gives no answer"), "{error}");
     let wrong = resolver.dns.published_text("not a..name", WANTED).await;
     assert!(wrong.is_err());
+}
+
+/// The record of `key`, as an Administrator is told to publish it.
+fn record_of(key: &DkimKey) -> DkimRecord {
+    let selector = Selector::parse("s1").expect("a selector");
+    let domain = DomainName::parse("example.org").expect("a name");
+    let text = key.public_key().record_text();
+    DkimRecord::new(&selector, &domain, text).expect("short")
+}
+
+fn strings<'a>(strings: impl IntoIterator<Item = &'a str>) -> RData {
+    let strings = strings.into_iter().map(str::as_bytes);
+    RData::TXT(TXT::try_new(strings).expect("each is short"))
+}
+
+/// A text in strings of another length than those that were printed.
+fn split_anew(value: &str) -> RData {
+    let mut strings_of_it = Vec::new();
+    let mut rest = value;
+    while !rest.is_empty() {
+        let (string, after) = rest.split_at(rest.len().min(100));
+        strings_of_it.push(string);
+        rest = after;
+    }
+    strings(strings_of_it)
+}
+
+#[tokio::test]
+async fn the_record_of_a_dkim_key_is_right_when_the_key_verifies_under_it() {
+    for key_type in DkimKeyType::ALL {
+        let key = DkimKey::generate(key_type).expect("generated");
+        let record = record_of(&key);
+        let another = record_of(&DkimKey::generate(key_type).expect("generated"));
+        let of_another_type = DkimKeyType::ALL
+            .into_iter()
+            .find(|other| *other != key_type)
+            .and_then(|other| DkimKey::generate(other).ok())
+            .map(|key| record_of(&key))
+            .expect("another type");
+        let printed = || strings(record.strings());
+        let (_, public_key) = record.value().split_once("p=").expect("a key");
+        // As providers and people write it.
+        let rewritten = format!("v=DKIM1;p= {public_key} ;t=s; k={key_type};");
+        let cut = &record.value()[..record.value().len() - 8];
+        let cases = [
+            (vec![printed()], "right"),
+            (vec![split_anew(record.value())], "right"),
+            (vec![split_anew(&rewritten)], "right"),
+            (vec![], "missing"),
+            (vec![printed(), printed()], "several"),
+            (vec![printed(), text("v=spf1 -all")], "several"),
+            (vec![strings(another.strings())], "another key"),
+            (vec![strings(of_another_type.strings())], "another type"),
+            (vec![text(&format!("v=DKIM1; k={key_type}; p="))], "revokes"),
+            (vec![text("v=spf1 -all")], "no record of a DKIM key"),
+        ];
+        let server = Server::start(&[]).await;
+        let host = Server::start(&delegation("example.org", &[("ns1.example.org", &server)])).await;
+        let resolver = Resolver::asking(&host).await;
+        let found = async || {
+            let probe = key.probe().expect("signed");
+            let found = resolver.dns.published_dkim_record(record.name(), probe);
+            let found = found.await.expect("the server is known");
+            assert_eq!(found.name, record.name());
+            found.servers[0].says.clone()
+        };
+        for (records, expected) in cases {
+            let held: Vec<_> = records
+                .into_iter()
+                .map(|data| (record.name(), data))
+                .collect();
+            server.hold(&held);
+            let is_as_expected = match found().await {
+                ServerSays::Values(DkimRecordFound::Right) => expected == "right",
+                ServerSays::Values(DkimRecordFound::Missing) => expected == "missing",
+                ServerSays::Values(DkimRecordFound::Several(2)) => expected == "several",
+                ServerSays::Values(DkimRecordFound::Wrong { problem, text }) => {
+                    assert!(text.len() <= 2 * DNS_TXT_CHARACTERS_MAX, "{text}");
+                    problem.contains(expected)
+                }
+                _ => false,
+            };
+            assert!(
+                is_as_expected,
+                "{key_type}, {expected}: {:?}",
+                found().await
+            );
+        }
+        server.hold(&[(record.name(), split_anew(cut))]);
+        assert!(matches!(
+            found().await,
+            ServerSays::Values(DkimRecordFound::Wrong { .. })
+        ));
+        server.set(Mode::Silent);
+        assert!(matches!(found().await, ServerSays::Silent(_)));
+    }
+}
+
+/// As when one of them still has the record of an older key.
+#[tokio::test]
+async fn each_nameserver_is_told_with_what_it_has_of_a_dkim_key() {
+    let key = DkimKey::generate(DkimKeyType::Rsa).expect("generated");
+    let old = record_of(&DkimKey::generate(DkimKeyType::Rsa).expect("generated"));
+    let record = record_of(&key);
+    let first = Server::start(&[(record.name(), strings(record.strings()))]).await;
+    let second = Server::start(&[(record.name(), strings(old.strings()))]).await;
+    let host = Server::start(&delegation(
+        "example.org",
+        &[("ns1.example.org", &first), ("ns2.example.org", &second)],
+    ))
+    .await;
+    let resolver = Resolver::asking(&host).await;
+    let probe = key.probe().expect("signed");
+    let found = resolver
+        .dns
+        .published_dkim_record(record.name(), probe)
+        .await
+        .expect("the servers are known");
+    let said: Vec<_> = found.servers.iter().map(|server| &server.says).collect();
+    assert!(
+        matches!(
+            said[..],
+            [
+                ServerSays::Values(DkimRecordFound::Right),
+                ServerSays::Values(DkimRecordFound::Wrong { .. })
+            ]
+        ),
+        "{said:?}"
+    );
 }

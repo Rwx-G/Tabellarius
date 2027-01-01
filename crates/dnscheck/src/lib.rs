@@ -1,7 +1,8 @@
 //! The DNS records of a Hosted domain (layer L2, FR-9): whether mail for it
 //! reaches this server, and whether its host names lead here. And whether a
 //! host is fit to send mail at all ([`preflight`], FR-2), and what follows from
-//! it for the mail that leaves ([`outbound`], FR-41).
+//! it for the mail that leaves ([`outbound`], FR-41). And whether the records of
+//! new DKIM keys are on every nameserver ([`dkim_records_lacking`], FR-40).
 //!
 //! # The addresses of the server
 //!
@@ -28,6 +29,7 @@
 
 #![forbid(unsafe_code)]
 
+mod dkim;
 pub mod outbound;
 pub mod preflight;
 mod report;
@@ -47,6 +49,7 @@ use tabellarius_dns::{Dns, OwnCaches};
 use tabellarius_types::host::{DomainName, HostSet};
 use tokio::task::JoinSet;
 
+pub use dkim::{DkimRecordLacking, PublishedDkim, dkim_records_lacking, published_dkim_through};
 pub use report::{Check, Dnssec, Outcome, RECORDS_NOT_VERIFIED, Report, Subject};
 /// What a [`Lookup`] answers with.
 pub use tabellarius_dns::{Absence, Answer, Found, RData, RecordType, rdata};
