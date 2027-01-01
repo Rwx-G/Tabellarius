@@ -7,6 +7,8 @@
 #[path = "support/certificate.rs"]
 #[expect(dead_code, reason = "the tests of the server use the rest")]
 mod certificate;
+#[expect(dead_code, reason = "the tests of the signatures use the rest")]
+mod hosted;
 #[path = "../../types/tests/support/memory.rs"]
 mod memory;
 #[expect(dead_code, reason = "the tests of the delivery use the rest")]
@@ -14,6 +16,7 @@ mod peers;
 #[expect(dead_code, reason = "the tests of the server use the rest")]
 mod scratch;
 
+use std::collections::BTreeSet;
 use std::io::{self, BufRead, BufReader, Lines};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -22,10 +25,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use hosted::Hosted;
 use memory::private_memory;
 use peers::{
-    END, Gate, MAIL_HOST, Net, Peer, Say, Shake, der, message, name, nobody_signs, registry, shows,
-    token,
+    END, Gate, MAIL_HOST, Net, Peer, Say, Shake, der, message, name, registry, shows, token,
 };
 use tabellarius_crypto::sha256;
 use tabellarius_dns::rdata::{MX, TLSA};
@@ -33,8 +36,9 @@ use tabellarius_dns::{Answer, Dane, Found, HostAddresses, RData, TlsaRecords, Un
 use tabellarius_fetch::{
     Failure, FailureKind, Found as Policy, KeepError, KeptPolicy, Policy as Document, PolicyId,
 };
-use tabellarius_queue::{OriginalRecipient, Outbound, TlsRequirement, submit};
-use tabellarius_smtp::outbound::{Delivery, Event, Network, Site, Sources};
+use tabellarius_identity::{Identities, LimitsAsked, NewIdentity};
+use tabellarius_queue::{OriginalRecipient, Outbound, Source, TlsRequirement, submit};
+use tabellarius_smtp::outbound::{Delivery, Event, Network, Signatures, Signer, Site, Sources};
 use tabellarius_store::test_families::test_master_keys;
 use tabellarius_store::{DatabaseName, PausePoint, Store};
 use tabellarius_tls::{ClientTls, PolicyText, TrustAnchors, TrustAnchorsError};
@@ -49,6 +53,7 @@ use tabellarius_types::limits::{
     OUTBOUND_TRANSACTIONS_BYTES, OUTBOUND_TRANSACTIONS_MAX, SENDING_DOMAIN_MAX_LEN,
     TRUST_ANCHORS_BYTES,
 };
+use tabellarius_types::sending::{AllowedSender, SendingIdentityName, SendingIdentityType};
 use tabellarius_types::{Clock, SystemClock};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio_util::sync::CancellationToken;
@@ -58,6 +63,8 @@ const ROLE: &str = "TABELLARIUS_OUTBOUND_MEMORY_ROLE";
 const ROOT: &str = "TABELLARIUS_OUTBOUND_MEMORY_ROOT";
 /// Whether the second server takes every recipient, or the last one alone.
 const TAKES_ALL: &str = "TABELLARIUS_OUTBOUND_MEMORY_TAKES_ALL";
+/// Whether it is List mail of a domain with its keys: a copy for each recipient.
+const IS_LIST: &str = "TABELLARIUS_OUTBOUND_MEMORY_IS_LIST";
 const QUEUES: &str = "queues";
 const SERVES: &str = "serves";
 const MEASURES: &str = "measures";
@@ -291,6 +298,26 @@ async fn open(root: &Path) -> Arc<Store> {
     Arc::new(store.await.expect("opened"))
 }
 
+/// A Sending identity of List mail for `domain`, which gets its keys.
+async fn list_of(store: &Arc<Store>, domain: &str) -> Source {
+    Hosted::load(store).await.with_keys(domain).await;
+    let name = SendingIdentityName::parse_typed("news").expect("a name");
+    let sender = AllowedSender::parse_typed(&format!("shop@{domain}"));
+    let identity = NewIdentity {
+        name: name.clone(),
+        kind: SendingIdentityType::List,
+        senders: BTreeSet::from([sender.expect("a sender")]),
+        sources: BTreeSet::new(),
+        limits: LimitsAsked::default(),
+    };
+    let identities = Identities::load(store).await.expect("loaded");
+    let system = Actor::new(Principal::System);
+    let created = identities.create(store, system, SystemClock.now_unix_ms(), identity);
+    created.await.expect("created");
+    let (id, _) = identities.snapshot().named(&name).expect("there");
+    Source::Identity(id)
+}
+
 /// Queues as many messages as leave at once, each with the longest envelope and
 /// a body that needs a file. Those of the warm-up are due first.
 async fn queue(root: &Path) {
@@ -299,6 +326,10 @@ async fn queue(root: &Path) {
     // With the longest return path there is.
     let domain = format!("{}.{}", ["d"; 90].join("."), "d".repeat(15));
     assert_eq!(domain.len(), SENDING_DOMAIN_MAX_LEN);
+    let list = match std::env::var_os(IS_LIST) {
+        Some(_) => Some(list_of(&store, &domain).await),
+        None => None,
+    };
     let text = format!("From: shop@{domain}\r\n\r\n")
         + &line.repeat(2 * OUTBOUND_SPOOL_MEMORY_PER_MESSAGE_BYTES / line.len());
     let now = SystemClock.now_unix_ms();
@@ -313,6 +344,10 @@ async fn queue(root: &Path) {
         let tls = TlsRequirement::Opportunistic;
         let mut message = message(&to, text.as_bytes(), tls, due);
         message.envelope.id = Some("e".repeat(100));
+        if let Some(list) = list {
+            message.source = list;
+            message.kind = SendingIdentityType::List;
+        }
         for recipient in &mut message.recipients {
             recipient.recipient.original = Some(OriginalRecipient {
                 kind: "rfc822".to_owned(),
@@ -372,20 +407,24 @@ fn await_held(lines: &mut Lines<BufReader<ChildStdout>>, count: usize) {
 
 #[test]
 fn an_attempt_holds_no_more_than_what_is_reserved() {
-    for takes_all in [false, true] {
+    for (takes_all, is_list) in [(false, false), (true, false), (false, true), (true, true)] {
         let root = std::env::temp_dir().join(format!("tabellarius-memory-{}", std::process::id()));
         std::fs::create_dir_all(root.join("data")).expect("created");
-        let queued = child(QUEUES, &root).spawn().expect("started").wait();
+        let (mut queueing, mut measuring) = (child(QUEUES, &root), child(MEASURES, &root));
+        if is_list {
+            queueing.env(IS_LIST, "1");
+            measuring.env(IS_LIST, "1");
+        }
+        let queued = queueing.spawn().expect("started").wait();
         let queued = queued.expect("ended");
         assert!(queued.success(), "{queued}");
-        let mut measuring = child(MEASURES, &root);
         if takes_all {
             measuring.env(TAKES_ALL, "1");
         }
         let measured = measuring.spawn().expect("started").wait_with_output();
         let measured = measured.expect("ended");
         let said = String::from_utf8_lossy(&measured.stdout);
-        println!("takes all: {takes_all}: {said}");
+        println!("takes all: {takes_all}, List mail: {is_list}: {said}");
         let _ = std::fs::remove_dir_all(&root);
         assert!(measured.status.success(), "{}", measured.status);
         assert!(said.contains(" for each attempt"), "nothing was measured");
@@ -413,8 +452,13 @@ async fn measure(root: &Path) {
     ));
     let clock_of_all = Arc::clone(&clock) as Arc<dyn Clock>;
     let outbound = Arc::new(Outbound::new(Arc::clone(&clock_of_all)));
+    let identities = Identities::load(&store).await.expect("loaded");
+    let unsubscribes = peers::unsubscribes(&store, &Arc::new(identities), &outbound).await;
     let results = Arc::new(AtomicUsize::new(0));
     let committed = Arc::clone(&results);
+    let copies = Arc::new(AtomicUsize::new(0));
+    let signed = Arc::clone(&copies);
+    let hosted = Hosted::load(&store).await;
     let worker = Delivery::new(
         Arc::clone(&store),
         Arc::clone(&outbound),
@@ -427,12 +471,21 @@ async fn measure(root: &Path) {
             is_on: Box::new(|| true),
             sources: Box::new(Sources::default),
             is_hosted: Box::new(|_| false),
-            signer: nobody_signs(),
+            signer: Arc::new(Signer::new(
+                Arc::clone(&hosted.keys),
+                Arc::clone(&hosted.alerts) as _,
+            )),
             bounce_token: Box::new(|delivery| Ok(Some(token(delivery)))),
-            happened: Box::new(move |event| {
-                if let Event::Recipient { .. } = event {
+            unsubscribes,
+            web_host: name(MAIL_HOST),
+            happened: Box::new(move |event| match event {
+                Event::Recipient { .. } => {
                     committed.fetch_add(1, Ordering::Relaxed);
                 }
+                Event::Signed(Signatures::Both) => {
+                    signed.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {}
             }),
         },
     );
@@ -470,13 +523,23 @@ async fn measure(root: &Path) {
     let held =
         all.saturating_sub(before) / more as u64 + (peak - all) / OUTBOUND_TRANSACTIONS_MAX as u64;
     let of_the_spool = OUTBOUND_SPOOL_MEMORY_PER_MESSAGE_BYTES as u64;
-    // None of these messages has one: a signature is a text in the same head.
+    // A signature is a text in the same head. Of List mail the one of a copy is
+    // there with it, and that of no other copy.
     let of_the_signatures = (DkimKeyType::ALL.len() * DKIM_SIGNATURE_MAX_BYTES) as u64;
-    println!("{held} bytes for each attempt, {OUTBOUND_TRANSACTION_BYTES} reserved");
+    let reserved = match std::env::var_os(IS_LIST) {
+        Some(_) => {
+            let copies = copies.load(Ordering::Relaxed);
+            let all = OUTBOUND_TRANSACTIONS_MAX * OUTBOUND_RECIPIENTS_MAX;
+            assert!(copies >= all, "{copies} copies were made");
+            OUTBOUND_TRANSACTION_BYTES + of_the_signatures
+        }
+        None => OUTBOUND_TRANSACTION_BYTES,
+    };
+    println!("{held} bytes for each attempt, {reserved} reserved");
     // The addresses of the recipients alone.
     assert!(held > 30_000, "nothing was measured");
     // Before the reserve is passed.
-    let most = OUTBOUND_TRANSACTION_BYTES - OUTBOUND_TRANSACTION_BYTES / 32;
+    let most = reserved - reserved / 32;
     assert!(held <= most, "{held} bytes of {most}");
     assert_eq!(
         OUTBOUND_TRANSACTIONS_BYTES,

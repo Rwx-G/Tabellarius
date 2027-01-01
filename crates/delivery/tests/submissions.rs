@@ -34,7 +34,7 @@ use tabellarius_types::limits::{
     INBOUND_OPEN_RECORDS_MAX, MESSAGE_SIZE_MAX_DEFAULT_BYTES, SUBMISSIONS_ACCEPTED_AT_ONCE,
     SUPPRESSED_RECORDS_WAITING_MAX,
 };
-use tabellarius_types::sending::SendingLimits;
+use tabellarius_types::sending::{SendingIdentityType, SendingLimits};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
@@ -176,6 +176,7 @@ fn with_text<S>(to: &[&str], size: usize, text: S) -> SubmittedMail<S> {
     });
     SubmittedMail {
         source: Source::Identity(SendingIdentityId::from_allocated(NonZeroU64::MIN)),
+        kind: SendingIdentityType::Transactional,
         limits: widest_limits(),
         suppressed: Vec::new(),
         envelope: Envelope {

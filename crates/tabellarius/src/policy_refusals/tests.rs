@@ -14,6 +14,7 @@ use tabellarius_types::actor::{Actor, Principal};
 use tabellarius_types::id::{AllocatedId, SendingIdentityId};
 use tabellarius_types::limits::{ALERTS_OPEN_MAX, POLICY_FAILURE_DOMAINS_TOLD};
 use tabellarius_types::peer::OriginalClient;
+use tabellarius_types::sending::SendingIdentityType;
 
 use super::*;
 use crate::sending_tests::{SHOP, Site};
@@ -35,6 +36,7 @@ async fn refused_with(store: &Store, address: &str, detail: u16, at: i64) {
     let client = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
     let message = OutboundMessage {
         source: Source::Identity(shop()),
+        kind: SendingIdentityType::Transactional,
         envelope: Envelope {
             peer: client,
             hello: String::new(),

@@ -19,7 +19,7 @@ pub(super) fn delivery(number: u64) -> DeliveryId {
 
 /// Has every message of `site`, whose server does not run, delivered as far as it
 /// knows.
-fn deliver_all(site: &Site) {
+pub(super) fn deliver_all(site: &Site) {
     current_thread().block_on(async {
         let store = open_store(site, Registries::assemble(), Arc::new(SystemClock)).await;
         let outbound = Outbound::new(Arc::new(SystemClock));
@@ -63,7 +63,7 @@ fn tokens<const COUNT: usize>(site: &Site, numbers: [u64; COUNT]) -> [BounceToke
 
 /// The codes the server at `address` gives a peer that brings `text` from nobody
 /// to `to`: of the recipient, and of the message.
-fn bring(address: SocketAddr, to: &str, text: &str) -> [String; 2] {
+pub(super) fn bring(address: SocketAddr, to: &str, text: &str) -> [String; 2] {
     let mut stream = TcpStream::connect_timeout(&address, harness::PATIENCE).expect("connected");
     stream
         .set_read_timeout(Some(harness::PATIENCE))

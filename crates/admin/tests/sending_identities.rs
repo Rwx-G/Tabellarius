@@ -395,7 +395,7 @@ async fn a_suppression_list_is_searched_and_a_recipient_taken_off() {
     assert_eq!(found.enhanced.as_deref(), Some("5.1.1"));
     assert_eq!(found.answer.as_deref(), Some("No such user"));
     let lasts = i64::try_from(SUPPRESSION_LIST_RETENTION.as_millis()).expect("small");
-    assert_eq!(found.expires_at_unix_ms, AT + lasts);
+    assert_eq!(found.expires_at_unix_ms, Some(AT + lasts));
     let after = search(json!({ "after": "other@example.com" })).await;
     assert_eq!(after.suppressions.len(), 1);
     assert_eq!(suppression_entries(&api).await, [READ; 3]);

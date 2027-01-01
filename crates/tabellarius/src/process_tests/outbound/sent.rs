@@ -20,6 +20,7 @@ use tabellarius_types::dkim::{DkimKeyType, DkimRecord, Selector};
 use tabellarius_types::host::DomainName;
 use tabellarius_types::id::{DeliveryId, SendingIdentityId};
 use tabellarius_types::limits::{OUTBOUND_HANDSHAKE_TIMEOUT, OUTBOUND_RETRY_PAUSES};
+use tabellarius_types::sending::SendingIdentityType;
 
 use super::super::inbound::mail_in;
 use super::super::submission::{self, Desk};
@@ -32,10 +33,10 @@ const PLAIN_LOG: &str = "TABELLARIUS_E2E_PLAIN_LOG";
 const CHECKED_LOG: &str = "TABELLARIUS_E2E_CHECKED_LOG";
 const OLD_LOG: &str = "TABELLARIUS_E2E_OLD_LOG";
 /// What another verifier finds of the signatures of the mail for [`VERIFIED`].
-const DKIM_LOG: &str = "TABELLARIUS_E2E_DKIM_LOG";
-const VERIFIED: &str = "verified@over-tls.test";
+pub(super) const DKIM_LOG: &str = "TABELLARIUS_E2E_DKIM_LOG";
+pub(super) const VERIFIED: &str = "verified@over-tls.test";
 /// The Hosted domain whose zone takes updates, on each of these nameservers.
-const AUTHOR_DOMAIN: &str = "late.test";
+pub(super) const AUTHOR_DOMAIN: &str = "late.test";
 const ITS_NAMESERVERS: [&str; 2] = ["10.253.53.53", "10.253.53.54"];
 /// The domains they take mail for.
 pub(super) const OVER_TLS: &str = "over-tls.test";
@@ -58,6 +59,16 @@ pub(super) fn text_of(number: usize, lines: usize) -> String {
 /// Queues for each of `recipients` the message `text` gives for its place, and
 /// nothing else has the store then.
 pub(super) fn queue(site: &Site, recipients: &[String], text: impl Fn(usize) -> String) {
+    queue_of(site, SendingIdentityType::Transactional, recipients, text);
+}
+
+/// The same of the first Sending identity there is, which sends mail of `kind`.
+pub(super) fn queue_of(
+    site: &Site,
+    kind: SendingIdentityType,
+    recipients: &[String],
+    text: impl Fn(usize) -> String,
+) {
     let runtime = tokio::runtime::Runtime::new().expect("a runtime");
     runtime.block_on(async {
         let store = open_store(site, Registries::assemble(), Arc::new(SystemClock)).await;
@@ -71,6 +82,7 @@ pub(super) fn queue(site: &Site, recipients: &[String], text: impl Fn(usize) -> 
             };
             let message = OutboundMessage {
                 source: Source::Identity(SendingIdentityId::from_allocated(NonZeroU64::MIN)),
+                kind,
                 envelope: Envelope {
                     peer: std::net::Ipv4Addr::new(192, 0, 2, 10).into(),
                     hello: String::new(),
@@ -297,8 +309,9 @@ fn the_records_are_found_in_what_the_command_shows() {
 }
 
 /// Publishes the records of the keys of [`AUTHOR_DOMAIN`] as the command shows
-/// them for a zone.
-fn publish_its_keys(site: &Site) {
+/// them for a zone, in the place of those an earlier test left: the selectors are of
+/// the day.
+pub(super) fn publish_its_keys(site: &Site) {
     let shown = site.administer(&["dkim", "show", AUTHOR_DOMAIN]);
     let mut published = 0;
     for (name, strings) in zone_records(&shown) {
@@ -337,6 +350,7 @@ fn another_verifier_passes_each_signature_of_what_leaves() {
         "From: user01@late.test\r\nMessage-ID: <2@late.test>\r\n\r\n",
     ];
     site.take_back();
+    let before = read(DKIM_LOG).len();
     queue(&site, &[(); 3].map(|()| VERIFIED.to_owned()), |number| {
         texts[number].to_owned()
     });
@@ -344,7 +358,8 @@ fn another_verifier_passes_each_signature_of_what_leaves() {
     server.wait_ready();
     let_it_leave(&site);
     let verified = || {
-        let mut lines: Vec<String> = read(DKIM_LOG).lines().map(str::to_owned).collect();
+        let log = read(DKIM_LOG).split_off(before);
+        let mut lines: Vec<String> = log.lines().map(str::to_owned).collect();
         lines.sort();
         lines
     };

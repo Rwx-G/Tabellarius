@@ -24,6 +24,7 @@ use tabellarius_types::limits::{
     INBOUND_RECEIVED_LINES_MAX, OUTBOUND_RECIPIENTS_MAX, SUBMISSION_RECORDINGS_BYTES,
     SUBMISSIONS_ACCEPTED_AT_ONCE, TRACE_LINE_MAX_BYTES,
 };
+use tabellarius_types::sending::SendingIdentityType;
 use tokio::task::JoinSet;
 
 #[path = "../../types/tests/support/memory.rs"]
@@ -61,6 +62,7 @@ fn largest() -> SubmittedMail<impl Fn() -> Cursor<&'static [u8]> + Send + 'stati
     });
     SubmittedMail {
         source: Source::Identity(SendingIdentityId::from_allocated(NonZeroU64::MIN)),
+        kind: SendingIdentityType::Transactional,
         limits: support::widest_limits(),
         suppressed: Vec::new(),
         envelope: Envelope {

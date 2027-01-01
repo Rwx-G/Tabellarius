@@ -270,6 +270,7 @@ mod page_key;
 mod random;
 mod signing;
 mod spool;
+mod stored_mac;
 mod working;
 mod wrapped;
 

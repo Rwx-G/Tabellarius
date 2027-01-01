@@ -1,11 +1,20 @@
 //! The signing step alone: what no message of the queue has yet, and the form of
 //! a signature.
 
-use std::path::PathBuf;
+use std::future::poll_fn;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::task::Poll;
+use std::time::Duration;
 
+use tabellarius_crypto::DkimKey;
 use tabellarius_store::test_families::test_master_keys;
 use tabellarius_types::ManualClock;
-use tabellarius_types::limits::OUTGOING_HEADER_MAX_BYTES;
+use tabellarius_types::actor::{Actor, Principal};
+use tabellarius_types::dkim::Selector;
+use tabellarius_types::limits::{
+    DKIM_OPEN_DOMAINS_MAX, DKIM_OPEN_KEY_BYTES, OUTGOING_HEADER_MAX_BYTES,
+};
 
 use super::*;
 use hosted::{Hosted, MADE_AT, families, intents};
@@ -13,28 +22,49 @@ use hosted::{Hosted, MADE_AT, families, intents};
 #[expect(dead_code, reason = "the tests of the delivery use the rest")]
 #[path = "../../../tests/hosted/mod.rs"]
 mod hosted;
+#[expect(dead_code, reason = "the peak is measured, not what stays")]
+#[path = "../../../../types/tests/support/memory.rs"]
+mod memory;
 
 const DOMAIN: &str = "example.org";
 const TEXT: &str = "From: a@example.org\r\nSubject: hello\r\n\r\nhello\r\n";
 
+/// A directory, removed on drop.
+struct Root(PathBuf);
+
+impl Drop for Root {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl Root {
+    fn new(test: &str) -> Self {
+        let process = std::process::id();
+        let root = std::env::temp_dir().join(format!("tabellarius-signing-{process}-{test}"));
+        std::fs::create_dir_all(root.join("data")).expect("created");
+        Self(root)
+    }
+}
+
 struct Site {
-    root: PathBuf,
+    _root: Option<Root>,
     store: Arc<Store>,
     hosted: Hosted,
     signer: Signer,
 }
 
-impl Drop for Site {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
-    }
-}
-
 impl Site {
     async fn open(test: &str) -> Self {
-        let process = std::process::id();
-        let root = std::env::temp_dir().join(format!("tabellarius-signing-{process}-{test}"));
-        std::fs::create_dir_all(root.join("data")).expect("created");
+        let root = Root::new(test);
+        let site = Self::open_at(&root.0).await;
+        Self {
+            _root: Some(root),
+            ..site
+        }
+    }
+
+    async fn open_at(root: &Path) -> Self {
         let store = Store::open_with_intents(
             root.join("data"),
             test_master_keys(&root.join("credentials")).expect("KEK"),
@@ -46,7 +76,7 @@ impl Site {
         let hosted = Hosted::load(&store).await;
         let signer = Signer::new(Arc::clone(&hosted.keys), Arc::clone(&hosted.alerts) as _);
         Self {
-            root,
+            _root: None,
             store,
             hosted,
             signer,
@@ -57,7 +87,7 @@ impl Site {
         let mut writer = self.store.outbound_spool().receive();
         writer.append(text.as_bytes()).await.expect("room");
         Unsigned {
-            recipients: Vec::new(),
+            recipients: Arc::default(),
             head: head.into(),
             text: writer.finish().await.expect("whole"),
             has_eight_bit: false,
@@ -65,6 +95,18 @@ impl Site {
             returned: None,
             id: None,
         }
+    }
+
+    /// The message with `head` and `text`, of which each recipient gets a copy.
+    async fn copies(&self, head: &str, text: &str) -> Copies<'static> {
+        let message = self.message(head, text).await;
+        let origin = OutgoingOrigin::IdentitySubmission;
+        let read = self.signer.read(&self.store, message.text.clone(), origin);
+        let read = read.await.expect("read");
+        let copies = self
+            .signer
+            .finish_copies(&self.store, message, &read, MADE_AT);
+        copies.await.expect("prepared")
     }
 
     /// The lines above the text of the message with `head` and `text` as it
@@ -113,6 +155,161 @@ async fn mail_is_signed_for_those_the_server_vouches_for_alone() {
         let (_, signatures) = finished.expect("released");
         let is_signed = signatures == Some(Signatures::Both);
         assert_eq!(is_signed, !passed_on.contains(&origin), "{origin:?}");
+    }
+}
+
+/// What the fields of one copy alone are in these tests.
+fn own_fields() -> [Field; 2] {
+    ["List-Unsubscribe", "List-Unsubscribe-Post"].map(|name| (name, " a\r\n".to_owned()))
+}
+
+/// Polls `waiting` until none of it has been ready for a while.
+async fn poll_while_it_goes_on<F: Future + Unpin>(
+    waiting: &mut Vec<F>,
+    mut done: impl FnMut(F::Output),
+) {
+    const ROUNDS: usize = 200;
+    let mut left = ROUNDS;
+    while left > 0 && !waiting.is_empty() {
+        left -= 1;
+        poll_fn(|context| {
+            waiting.retain_mut(|one| match Pin::new(one).poll(context) {
+                Poll::Ready(output) => {
+                    done(output);
+                    left = ROUNDS;
+                    false
+                }
+                Poll::Pending => true,
+            });
+            Poll::Ready(())
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// The keys of a copy count among what the signatures hold: those that find no
+/// place among the open ones are held as long as it is signed.
+#[tokio::test]
+async fn a_copy_takes_a_turn_to_be_signed_and_none_to_leave_unsigned() {
+    let site = Site::open("turns").await;
+    site.hosted.with_keys(DOMAIN).await;
+    let head = "Received: from b\r\n";
+    let signed = site.copies(head, TEXT).await;
+    let unsigned = TEXT.replace(DOMAIN, "elsewhere.example");
+    let unsigned = site.copies(head, &unsigned).await;
+    let (store, signer) = (&site.store, &site.signer);
+
+    let most = u32::try_from(OUTBOUND_SIGNINGS_MAX).expect("few");
+    let turns = signer.turns.acquire_many(most).await.expect("open");
+    let mut waiting = vec![Box::pin(signed.with(store, signer, own_fields()))];
+    poll_while_it_goes_on(&mut waiting, |_| panic!("it has a turn")).await;
+    let other = unsigned.with(store, signer, own_fields()).await;
+    assert!(other.expect("made").1 == Signatures::None);
+    drop(turns);
+    let (_, signatures) = waiting.remove(0).await.expect("signed");
+    assert!(signatures == Signatures::Both);
+    // Nobody keeps a turn.
+    let turns = signer.turns.try_acquire_many(most);
+    assert!(turns.is_ok());
+}
+
+/// Far more than stay open: the keys of all of them would take many times what
+/// the signatures may.
+const MANY_DOMAINS: usize = 500;
+/// What the count of the system may be off by, for the one processor there is.
+const COUNT_IS_OFF_BY: u64 = 256 * 1_024;
+/// What a process of the test below does, and where.
+const MEMORY_STEP: &str = "TABELLARIUS_COPIES_MEMORY_STEP";
+const MEMORY_ROOT: &str = "TABELLARIUS_COPIES_MEMORY_ROOT";
+
+/// Hosts that many domains, each with a key of the largest size.
+async fn fill(site: &Site) {
+    let files = include_str!("../../../../crypto/tests/fixtures/dkim-keys.txt");
+    let (_, file) = files.split_once("== rsa-4096-pkcs1\n").expect("there");
+    let (file, _) = file.split_once("== ").expect("another follows");
+    for number in 0..MANY_DOMAINS {
+        let domain = numbered(number);
+        site.hosted.host(domain.as_str()).await;
+        let key = DkimKey::from_pem(file.as_bytes()).expect("a key");
+        let (keys, selector) = (&site.hosted.keys, Selector::parse("s1").expect("one"));
+        let actor = Actor::new(Principal::System);
+        let imported = keys.import(&site.store, actor, MADE_AT, domain, selector, key);
+        imported.await.expect("stored");
+    }
+}
+
+/// Has a copy for each of the domains ask for its keys at once, and measures what
+/// is held while no signature comes to its end.
+async fn hold_for_all(site: &Site) {
+    let domains: Vec<DomainName> = (0..MANY_DOMAINS).map(numbered).collect();
+    let (store, signer) = (&site.store, &site.signer);
+    let ask = |domain| Box::pin(signer.keys_in_turn(store, domain));
+    // What the first ones take once and for all is not of the keys.
+    for domain in &domains[..2 * DKIM_OPEN_DOMAINS_MAX] {
+        let keys = ask(domain).await.expect("read");
+        assert_eq!(keys.expect("it signs").signers.len(), 1);
+    }
+    let mut held = Vec::with_capacity(MANY_DOMAINS);
+    let mut waiting: Vec<_> = domains.iter().map(ask).collect();
+    // The peak starts again from what is held now (proc_pid_clear_refs(5)).
+    std::fs::write("/proc/self/clear_refs", "5").expect("its own");
+    let before = memory::size("self", "VmRSS:").expect("Linux");
+    poll_while_it_goes_on(&mut waiting, |keys| held.push(keys.expect("read"))).await;
+    let peak = memory::size("self", "VmHWM:").expect("Linux");
+    let taken = peak.saturating_sub(before);
+    let of_one = DKIM_OPEN_KEY_BYTES * DkimKeyType::ALL.len() as u64;
+    let most = OUTBOUND_SIGNINGS_MAX as u64 * of_one + COUNT_IS_OFF_BY;
+    println!(
+        "{} of {MANY_DOMAINS} copies have their keys: {taken} bytes of {most}",
+        held.len()
+    );
+    assert!(taken < most, "{taken} of {most}");
+    assert_eq!(held.len(), OUTBOUND_SIGNINGS_MAX);
+
+    // Each of the others has its turn once one is over.
+    let mut done = held.len();
+    while !waiting.is_empty() {
+        held.clear();
+        poll_while_it_goes_on(&mut waiting, |keys| {
+            done += 1;
+            drop(keys);
+        })
+        .await;
+    }
+    assert_eq!(done, MANY_DOMAINS);
+}
+
+/// Alone in its process, whose memory it measures. Another one stored the keys,
+/// and had their room in its heap.
+#[tokio::test]
+async fn the_copies_for_many_domains_at_once_hold_the_keys_of_a_few() {
+    if let Some(step) = std::env::var_os(MEMORY_STEP) {
+        let root = PathBuf::from(std::env::var_os(MEMORY_ROOT).expect("set"));
+        let site = Site::open_at(&root).await;
+        return match step == "fill" {
+            true => fill(&site).await,
+            false => hold_for_all(&site).await,
+        };
+    }
+    let root = Root::new("memory");
+    for step in ["fill", "measure"] {
+        // The count of the system is off by so much for each processor.
+        let done = std::process::Command::new("taskset")
+            .args(["--cpu-list", "0"])
+            .arg(std::env::current_exe().expect("this test"))
+            .args(["--exact", "--nocapture"])
+            .arg("outbound::signing::tests::the_copies_for_many_domains_at_once_hold_the_keys_of_a_few")
+            .env(MEMORY_STEP, step)
+            .env(MEMORY_ROOT, &root.0)
+            .output();
+        let done = done.expect("util-linux");
+        let said = String::from_utf8_lossy(&done.stdout);
+        let failed = String::from_utf8_lossy(&done.stderr);
+        println!("{said}");
+        assert!(said.contains("1 passed"), "{step}: {said}");
+        let status = done.status;
+        assert!(status.success(), "{step}: {status}\n{said}\n{failed}");
     }
 }
 

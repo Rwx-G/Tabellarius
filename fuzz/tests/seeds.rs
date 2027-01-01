@@ -78,15 +78,19 @@ use tabellarius_store::{
 use tabellarius_tls::Certificate;
 use tabellarius_types::SystemClock;
 use tabellarius_types::address::Address;
+use tabellarius_types::address_key::AddressKey;
 use tabellarius_types::bounce::BounceToken;
 use tabellarius_types::host::DomainName;
-use tabellarius_types::id::{AccountId, AllocatedId, DeliveryId, MessageId};
+use tabellarius_types::id::{
+    AccountId, AllocatedId, DeliveryId, MessageId, SendingIdentityId, SendingRecipientId,
+};
 use tabellarius_types::limits::{
     IMAP_BAD_COMMANDS_MAX, IMAP_COMMAND_MAX_BYTES, MIME_DEPTH_MAX, MIME_ENCODED_NESTING_MAX,
     MIME_PARTS_MAX, PIM_ADDRESS_MAX_BYTES, QUERY_DEPTH_MAX, QUERY_KEYS_MAX, QUERY_TEXT_KEYS_MAX,
 };
 use tabellarius_types::lookalike::{DomainKey, NameKey, ShownDomain, addresses_in, names_before};
 use tabellarius_types::mta_sts::{MtaStsMode, VERSION};
+use tabellarius_types::unsubscribe::{IdHolder, UnsubscribeToken, Unsubscriber};
 
 const WRITE_SEEDS: &str = "TABELLARIUS_WRITE_SEEDS";
 const WRITE_DERIVED: &str = "derived";
@@ -1730,6 +1734,38 @@ fn bounce_token_seeds() -> BTreeMap<String, Vec<u8>> {
     ])
 }
 
+fn unsubscribe_token_seeds() -> BTreeMap<String, Vec<u8>> {
+    let of = Unsubscriber {
+        recipient: SendingRecipientId::from_allocated(NonZeroU64::MIN),
+        delivery: DeliveryId::from_allocated(NonZeroU64::MIN),
+    };
+    let address = AddressKey::of("user01@example.net").expect("an address");
+    let holder = IdHolder {
+        identity: SendingIdentityId::from_allocated(NonZeroU64::MIN),
+        address: &address,
+    };
+    let mac = [0xa5; UnsubscribeToken::MAC_BYTES];
+    let token = UnsubscribeToken::signed(1, of, holder, |_| mac);
+    let (link, address) = (token.to_string(), token.local_part().to_string());
+    let quoted = format!("\"{address}\"");
+    let upper = [&link, &address].map(|text| text.to_uppercase());
+    for text in [&link, &upper[0]] {
+        assert!(UnsubscribeToken::read(text).is_some(), "{text}");
+    }
+    for text in [&address, &quoted, &upper[1]] {
+        assert!(UnsubscribeToken::read_local_part(text).is_some(), "{text}");
+    }
+    let [upper_link, upper_address] = upper;
+    named([
+        ("link", link.into_bytes()),
+        ("link-upper-case", upper_link.into_bytes()),
+        ("address", address.into_bytes()),
+        ("address-quoted", quoted.into_bytes()),
+        ("address-upper-case", upper_address.into_bytes()),
+        ("ordinary", b"u+news".to_vec()),
+    ])
+}
+
 /// Every private key the tests of `crypto` read, those that are refused too.
 fn dkim_key_seeds() -> BTreeMap<String, Vec<u8>> {
     let keys = include_str!("../../crates/crypto/tests/fixtures/dkim-keys.txt");
@@ -2152,6 +2188,7 @@ fn seeds_and_fixtures_mean_what_the_targets_expect() {
     derived_seeds("mime_message", &mime_seeds());
     derived_seeds("delivery_report", &report_seeds());
     derived_seeds("bounce_token", &bounce_token_seeds());
+    derived_seeds("unsubscribe_token", &unsubscribe_token_seeds());
     derived_seeds("dkim_key", &dkim_key_seeds());
     derived_seeds("dkim_signed", &dkim_signed_seeds());
     derived_seeds("file_kind", &file_kind_seeds());

@@ -45,7 +45,7 @@ const SENDER: &str = "shop@example.org";
 pub(crate) const POINT: PausePoint = PausePoint::WriterCommit;
 
 /// A data directory, removed on drop, with the clock of its stores.
-pub(crate) struct Site(PathBuf, Arc<ManualClock>);
+pub(crate) struct Site(PathBuf, pub(crate) Arc<ManualClock>);
 
 impl Drop for Site {
     fn drop(&mut self) {
@@ -74,7 +74,7 @@ impl Site {
         Self(root, Arc::new(ManualClock::new(AT)))
     }
 
-    async fn open(&self) -> Arc<Store> {
+    pub(crate) async fn open(&self) -> Arc<Store> {
         let registry = Registry::builder()
             .family::<KeyringFamily>()
             .family::<SequenceFamily>()
@@ -165,7 +165,7 @@ impl Server {
             .map(|(_, changed)| changed)
     }
 
-    async fn suspend(&self, name: &str) -> Result<Changed, ChangeError> {
+    pub(crate) async fn suspend(&self, name: &str) -> Result<Changed, ChangeError> {
         self.identities
             .suspend(&self.store, peer(), AT, named(name))
             .await
@@ -206,7 +206,7 @@ impl Server {
         self.stops.load(Ordering::Relaxed)
     }
 
-    async fn count(&self, table: &str) -> i64 {
+    pub(crate) async fn count(&self, table: &str) -> i64 {
         let sql = format!("SELECT count(*) FROM {table}");
         self.store
             .read(GLOBAL, move |connection| {

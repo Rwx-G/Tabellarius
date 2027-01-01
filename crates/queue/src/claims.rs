@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use tabellarius_identity::{Failure, Identities, SuppressionPeriod};
+use tabellarius_identity::{Failure, Identities, Suppression, SuppressionPeriod};
 use tabellarius_store::{Batch, Rounds, Store, StoreError};
 use tabellarius_types::Clock;
 use tabellarius_types::actor::{Actor, Origin, Principal};
@@ -51,10 +51,17 @@ struct Shares {
     freed: BTreeSet<Share>,
 }
 
-#[derive(Clone, Copy)]
+/// The recipients of a claim whose result is not committed.
+type Left = Arc<Mutex<BTreeSet<DeliveryId>>>;
+
+fn left(left: &Left) -> MutexGuard<'_, BTreeSet<DeliveryId>> {
+    left.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[derive(Clone)]
 enum Held {
     /// By a claim.
-    Claimed,
+    Claimed(Left),
     /// By nobody, for a while: the claim ended without results.
     Lost,
 }
@@ -88,7 +95,15 @@ impl Holds {
     /// Whether the results of a claim may be missing from what a look reads.
     fn is_claimed(&self, share: &Share) -> bool {
         let shares = self.shares();
-        matches!(shares.held.get(share), Some(Held::Claimed)) || shares.freed.contains(share)
+        matches!(shares.held.get(share), Some(Held::Claimed(_))) || shares.freed.contains(share)
+    }
+
+    /// Whether a claim has `delivery`, of `share`, without a result yet.
+    fn is_in_hand(&self, share: &Share, delivery: DeliveryId) -> bool {
+        match self.shares().held.get(share) {
+            Some(Held::Claimed(of_claim)) => left(of_claim).contains(&delivery),
+            Some(Held::Lost) | None => false,
+        }
     }
 
     fn lose(&self, share: Share) {
@@ -118,13 +133,14 @@ impl Holds {
 struct Hold {
     holds: Arc<Holds>,
     share: Share,
-    /// The recipients whose result is not committed.
-    left: Mutex<BTreeSet<DeliveryId>>,
+    left: Left,
 }
 
 impl Hold {
-    fn take(holds: &Arc<Holds>, share: Share, left: Mutex<BTreeSet<DeliveryId>>) -> Self {
-        holds.shares().held.insert(share.clone(), Held::Claimed);
+    fn take(holds: &Arc<Holds>, share: Share, left: BTreeSet<DeliveryId>) -> Self {
+        let left = Arc::new(Mutex::new(left));
+        let claimed = Held::Claimed(Arc::clone(&left));
+        holds.shares().held.insert(share.clone(), claimed);
         Self {
             holds: Arc::clone(holds),
             share,
@@ -136,16 +152,15 @@ impl Hold {
 impl Hold {
     /// Notes that the recipients that `have_ended` have.
     fn let_go(&self, have_ended: impl Fn(&DeliveryId) -> bool) {
-        let mut left = self.left.lock().unwrap_or_else(PoisonError::into_inner);
-        left.retain(|delivery| !have_ended(delivery));
+        left(&self.left).retain(|delivery| !have_ended(delivery));
     }
 }
 
 impl Drop for Hold {
     fn drop(&mut self) {
         let share = std::mem::take(&mut self.share);
-        let left = self.left.get_mut().unwrap_or_else(PoisonError::into_inner);
-        if left.is_empty() {
+        let is_done = left(&self.left).is_empty();
+        if is_done {
             self.holds.free(share);
         } else {
             self.holds.lose(share);
@@ -199,9 +214,8 @@ impl Claim {
     /// are due again at once, as when the server of the domain takes no other
     /// connection now. Whoever gives it back has its domain in the `skip` of
     /// [`Outbound::claim`] until a connection there ends, or gets it again.
-    pub fn release(mut self) {
-        let left = self.hold.left.get_mut();
-        left.unwrap_or_else(PoisonError::into_inner).clear();
+    pub fn release(self) {
+        left(&self.hold.left).clear();
     }
 }
 
@@ -223,6 +237,31 @@ pub struct WaitingRecipients {
     pub waiting: u64,
     /// Those that are due, claimed ones included.
     pub due: u64,
+}
+
+/// The recipients of a claim that get nothing now ([`Outbound::look_up`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LookedUp {
+    /// Those a Suppression list has, which ended for it now.
+    pub ended: Vec<DeliveryId>,
+    /// Those that had ended before this look: their recipients unsubscribed while
+    /// the claim had them ([`Unsubscribes`](crate::Unsubscribes)), which left it to
+    /// the claim to tell.
+    pub had_ended: Vec<DeliveryId>,
+    /// Those whose entry cannot be read.
+    pub unread: Vec<DeliveryId>,
+}
+
+impl LookedUp {
+    /// Whether nothing is sent to `delivery` ever again.
+    pub fn is_over(&self, delivery: DeliveryId) -> bool {
+        self.ended.contains(&delivery) || self.had_ended.contains(&delivery)
+    }
+
+    /// Whether nothing is sent to `delivery` now.
+    pub fn is_out(&self, delivery: DeliveryId) -> bool {
+        self.is_over(delivery) || self.unread.contains(&delivery)
+    }
 }
 
 /// Where the Suppression lists are, and how long an entry counts.
@@ -284,44 +323,53 @@ impl Outbound {
     }
 
     /// What keeps `source` from writing to `address` now, if something does. An
-    /// index finds it, however long the list is.
+    /// index finds it, however long the list is. In a domain this server hosts
+    /// (`is_hosted`) some entries do not count
+    /// ([`SuppressionCause::counts_where_hosted`](tabellarius_identity::SuppressionCause::counts_where_hosted)).
     pub async fn suppression(
         &self,
         store: &Store,
         source: Source,
         address: &AddressKey,
+        is_hosted: bool,
     ) -> Result<Option<SuppressedBy>, QueueError> {
         let Some((identities, period)) = self.suppressions(store)? else {
             return Ok(None);
         };
         let Source::Identity(identity) = source;
         let found = identities.suppression(store, identity, address, period);
-        Ok(found.await?.as_ref().map(SuppressedBy::from))
+        let found = found.await?;
+        let counts = |entry: &&Suppression| !is_hosted || entry.cause.counts_where_hosted();
+        Ok(found.as_ref().filter(counts).map(SuppressedBy::from))
     }
 
-    /// Ends the recipients of `claim` that a Suppression list has by now, which
-    /// may be since an earlier attempt or another message, and takes them out of
-    /// the claim. Returns them. Nothing may have been sent to them: this comes
-    /// before the attempt. A claim that has no recipient left is over.
+    /// Looks up those recipients of `claim` that `are_next` in the Suppression
+    /// list, which may have them since an earlier attempt, another message or a
+    /// moment ago, and ends those that it has. Nothing may have been sent to them
+    /// yet in this attempt. What `is_hosted` says of the domain of the claim counts
+    /// as for [`Outbound::suppression`].
     ///
-    /// One whose entry cannot be read is taken out too, with a line in the log: it
-    /// may be one nobody may write to. It has no result, so it is due again after
+    /// One whose entry cannot be read may be one nobody may write to. It has a line
+    /// in the log and no result, so it is due again after
     /// [`OUTBOUND_CLAIM_LOST_PAUSE`], and the others are delivered to.
     ///
-    /// After an error the claim is as it was.
-    pub async fn end_suppressed(
+    /// After an error none has ended.
+    pub async fn look_up(
         &self,
         store: &Store,
-        claim: &mut Claim,
-    ) -> Result<Vec<DeliveryId>, QueueError> {
+        claim: &Claim,
+        are_next: impl Fn(DeliveryId) -> bool,
+        is_hosted: bool,
+    ) -> Result<LookedUp, QueueError> {
         let (mut recipients, mut unread) = (Vec::new(), Vec::new());
-        for claimed in &claim.recipients {
+        let claimed = claim.recipients.iter();
+        for claimed in claimed.filter(|claimed| are_next(claimed.delivery)) {
             // Every one that waits has a key: its row has the domain of it.
             let Some(key) = AddressKey::of(&claimed.recipient.address) else {
                 continue;
             };
             let delivery = claimed.delivery;
-            match self.suppression(store, claim.source, &key).await {
+            match self.suppression(store, claim.source, &key, is_hosted).await {
                 Ok(None) => {}
                 Ok(Some(by)) => recipients.push((delivery, by)),
                 Err(error @ QueueError::Suppression(_)) => {
@@ -331,7 +379,10 @@ impl Outbound {
                 Err(error) => return Err(error),
             }
         }
-        let ended: Vec<_> = recipients.iter().map(|(delivery, _)| *delivery).collect();
+        let listed = recipients.iter().map(|(delivery, _)| *delivery).collect();
+        let (ended, had_ended) = ended_by_now(store, listed).await?;
+        claim.hold.let_go(|delivery| had_ended.contains(delivery));
+        recipients.retain(|(delivery, _)| ended.contains(delivery));
         if !ended.is_empty() {
             let at_unix_ms = self.holds.clock.now_unix_ms();
             let mut batch = batch(at_unix_ms);
@@ -343,11 +394,24 @@ impl Outbound {
             claim.hold.let_go(|delivery| ended.contains(delivery));
             release_if_closed(store, claim.message).await;
         }
-        claim.recipients.retain(|claimed| {
-            let delivery = &claimed.delivery;
-            !ended.contains(delivery) && !unread.contains(delivery)
-        });
-        Ok(ended)
+        Ok(LookedUp {
+            ended,
+            had_ended,
+            unread,
+        })
+    }
+
+    /// Waits until nobody looks for what to claim or to end, and keeps others from
+    /// it until what is returned is dropped.
+    pub(crate) async fn look_alone(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.looking.lock().await
+    }
+
+    /// Whether a claim has `delivery`, to a recipient in `domain` of the message at
+    /// `position`, without a result yet. None begins to have it while somebody
+    /// [looks alone](Outbound::look_alone).
+    pub(crate) fn is_in_hand(&self, position: i64, domain: String, delivery: DeliveryId) -> bool {
+        self.holds.is_in_hand(&(position, domain), delivery)
     }
 
     /// Says that a message was queued.
@@ -416,6 +480,10 @@ impl Outbound {
     /// them was refused with such an answer.
     ///
     /// Returns whether those that are deferred ended as expired.
+    ///
+    /// One whose recipient unsubscribed during the attempt has ended already
+    /// ([`Unsubscribes`](crate::Unsubscribes)): its record gets what was final, and
+    /// stays as it is for a deferral.
     ///
     /// After an error the same results may be given again: those that were
     /// committed change nothing, nor do they put back an entry that an
@@ -683,9 +751,31 @@ fn batch(at_unix_ms: i64) -> Batch {
     Batch::new(Actor::new(Principal::System), Origin::System, at_unix_ms)
 }
 
+/// Those of `deliveries` that wait still, and the others.
+async fn ended_by_now(
+    store: &Store,
+    deliveries: Vec<DeliveryId>,
+) -> Result<(Vec<DeliveryId>, Vec<DeliveryId>), StoreError> {
+    if deliveries.is_empty() {
+        return Ok(Default::default());
+    }
+    let read = store.read(QUEUE, move |connection| {
+        let mut waits = connection.prepare(sql::WAITS_IN)?;
+        let (mut waiting, mut over) = (Vec::new(), Vec::new());
+        for delivery in deliveries {
+            match waits.exists([stored(delivery)])? {
+                true => waiting.push(delivery),
+                false => over.push(delivery),
+            }
+        }
+        Ok((waiting, over))
+    });
+    read.await
+}
+
 /// Deletes the body of `message` if it is closed. The commit that may have
 /// closed it stands, so a failure is for the log.
-async fn release_if_closed(store: &Store, message: OutboundId) {
+pub(crate) async fn release_if_closed(store: &Store, message: OutboundId) {
     match is_open(store, sql::MESSAGE_IS_OPEN, message.body()).await {
         Ok(Some(true)) => {}
         Ok(Some(false) | None) | Err(_) => release(store, message.body()).await,
@@ -837,7 +927,7 @@ impl ShareRows {
         });
         let recipients: Vec<_> = recipients.collect::<Result<_, _>>()?;
         let left = recipients.iter().map(|recipient| recipient.delivery);
-        let left = Mutex::new(left.collect());
+        let left = left.collect();
         let domain = DomainName::parse(&self.share.1).map_err(|_| DamagedRow::Domain)?;
         Ok(Claim {
             message: message.id.parse().map_err(|_| DamagedRow::Id)?,
@@ -902,7 +992,7 @@ mod tests {
     #[test]
     fn a_share_let_go_during_a_look_is_held_until_the_next_one() {
         let holds = Arc::new(holds());
-        let hold = Hold::take(&holds, share(1), Mutex::default());
+        let hold = Hold::take(&holds, share(1), BTreeSet::new());
         holds.begin_look();
         drop(hold);
         assert!(holds.is_held(&share(1)) && holds.is_claimed(&share(1)));

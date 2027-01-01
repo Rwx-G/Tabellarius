@@ -149,15 +149,25 @@ pub const SENDING_IDENTITY_SOURCES_MAX: usize = 32;
 pub const SENDING_CREDENTIALS_PER_IDENTITY_MAX: usize = 8;
 
 /// The longest domain a Sending identity may send as, in characters. Its mail
-/// has a return path there, whose local part the server makes: a bounce token,
-/// and some room for a longer one.
+/// has addresses there whose local part the server makes: that of its bounces, and
+/// that which takes an unsubscribe.
 pub const SENDING_DOMAIN_MAX_LEN: usize = 195;
 
-const _: () = assert!(
-    crate::bounce::BounceToken::TEXT_LEN + 1 + SENDING_DOMAIN_MAX_LEN
-        <= crate::address::Address::MAX_LEN,
-    "an address the server makes for a bounce is too long"
-);
+const _: () = {
+    let (bounce, unsubscribe) = (
+        crate::bounce::BounceToken::TEXT_LEN,
+        crate::unsubscribe::UnsubscribeToken::LOCAL_PART_LEN,
+    );
+    let longest = if bounce > unsubscribe {
+        bounce
+    } else {
+        unsubscribe
+    };
+    assert!(
+        longest + 1 + SENDING_DOMAIN_MAX_LEN <= crate::address::Address::MAX_LEN,
+        "an address the server makes is too long"
+    );
+};
 
 /// How long a bounce is still taken that comes to a token whose key signs no
 /// more. Each attempt makes its token anew, so this covers the queue of the
@@ -169,6 +179,55 @@ pub const BOUNCE_KEY_TAKEN_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 6
 /// those whose bounces are still taken. An initial value: who rotates it as
 /// often within [`BOUNCE_KEY_TAKEN_AFTER`] waits.
 pub const BOUNCE_KEYS_MAX: usize = 16;
+
+/// How long a key signs the tokens of an unsubscribe before the server makes
+/// another.
+pub const UNSUBSCRIBE_KEY_SIGNS: Duration = Duration::from_secs(90 * DAY_SECONDS);
+
+/// How long a token is still taken whose key signs no more: no link works for
+/// less.
+pub const UNSUBSCRIBE_KEY_TAKEN_AFTER: Duration = Duration::from_secs(180 * DAY_SECONDS);
+
+/// How long a recipient of List mail is known after the last message that was
+/// submitted for it: as long as the links of that message may work.
+pub const SENDING_RECIPIENT_RETENTION: Duration = Duration::from_secs(180 * DAY_SECONDS);
+
+/// How often the date of a known recipient moves at most: one that is written to
+/// again and again costs one write of it a day.
+pub const SENDING_RECIPIENT_DATED_EVERY: Duration = Duration::from_secs(DAY_SECONDS);
+
+/// The known recipients one prune op deletes at most. An initial value, as
+/// [`SUPPRESSIONS_PER_PRUNE`].
+pub const SENDING_RECIPIENTS_PER_PRUNE: u32 = 1_000;
+
+/// The bytes of a request to unsubscribe, which are read and not looked at.
+pub const UNSUBSCRIBE_BODY_MAX_BYTES: usize = 4 * 1024;
+
+/// The unsubscribes over the web that are written at once. Past them a client is
+/// asked to come back.
+pub const UNSUBSCRIBES_AT_ONCE: usize = 8;
+
+/// When such a client is asked to come back.
+pub const UNSUBSCRIBE_RETRY_AFTER: Duration = Duration::from_secs(30);
+
+/// The copies that wait for a recipient which one commit of their unsubscribe ends,
+/// the latest messages first. Others follow until none is left.
+pub const UNSUBSCRIBE_ENDS_MAX: usize = 256;
+
+/// The tokens nobody here made that one
+/// [`source_network`](crate::peer::source_network) may ask for over the web in
+/// [`UNSUBSCRIBE_GUESSES_PERIOD`] before it is told to stop.
+pub const UNSUBSCRIBE_GUESSES_MAX: usize = 20;
+
+/// For how long they are counted, from the first one.
+pub const UNSUBSCRIBE_GUESSES_PERIOD: Duration = Duration::from_secs(60);
+
+/// The networks whose bad tokens are counted at once. Past it no other one is
+/// counted: a token cannot be guessed, and the limit is for the noise alone.
+pub const UNSUBSCRIBE_GUESSERS_MAX: usize = 448;
+
+/// What counting them takes at most; nothing on an idle server.
+pub const UNSUBSCRIBE_GUESSERS_BYTES: u64 = 32 * KIB;
 
 /// The recipients a Sending identity may write to in a minute, an hour and a
 /// day until somebody says otherwise (FR-48).
@@ -198,6 +257,10 @@ pub const SENDING_QUEUE_EXPIRY_DEFAULT: Duration = Duration::from_secs(5 * DAY_S
 pub const SENDING_QUEUE_EXPIRY_MIN: Duration = Duration::from_secs(60 * 60);
 /// The longest that can be.
 pub const SENDING_QUEUE_EXPIRY_MAX: Duration = Duration::from_secs(7 * DAY_SECONDS);
+const _: () = assert!(
+    SENDING_QUEUE_EXPIRY_MAX.as_secs() < SENDING_RECIPIENT_RETENTION.as_secs(),
+    "a message would wait for a recipient that is known no more"
+);
 
 /// The recipients of each Sending identity in the last minute, hour and day, in
 /// memory. Taken from [`PROCESS_BASELINE_BYTES`]; `queue` holds its types to it.
@@ -1321,8 +1384,10 @@ pub const WEB_HEADER_MAX_BYTES: usize = 16 * KIB as usize;
 /// The header fields of one web request (AD-15).
 pub const WEB_HEADERS_MAX: usize = 64;
 
-/// The body of one web request (AD-15), while nothing served takes one.
+/// The body of one web request (AD-15): the routes that take one have their own
+/// limit, below it.
 pub const WEB_BODY_MAX_BYTES: usize = 4 * KIB as usize;
+const _: () = assert!(UNSUBSCRIBE_BODY_MAX_BYTES <= WEB_BODY_MAX_BYTES);
 
 /// How long a web peer may take to send the headers of its next request, and
 /// how long it may leave a response unread (AD-15).
@@ -2565,6 +2630,7 @@ const _: () = assert!(
         + SANDBOX_OWN_BYTES
         + SMTP_SESSIONS_BYTES
         + SMTP_GUESSERS_BYTES
+        + UNSUBSCRIBE_GUESSERS_BYTES
         + CLIENT_CHECKS_BYTES
         + SENDER_CHECKS_BYTES
         + INBOUND_DELIVERIES_BYTES
@@ -3081,8 +3147,9 @@ pub const OUTBOUND_PIECE_BYTES: usize = 16 * KIB as usize;
 /// excluded: the envelope with its results, the command lines, the pieces of the
 /// message and of the spool file, the TLS session with the TLSA records it is
 /// checked by, the addresses that failed before, and the commit of the results.
-/// `crates/smtp/tests` measures it, and about a thirteenth more is reserved.
-pub const OUTBOUND_TRANSACTION_BYTES: u64 = 408 * KIB;
+/// `crates/smtp/tests` measures it, which gives a tenth more in one run than in
+/// another: an eighth is reserved above the highest of them.
+pub const OUTBOUND_TRANSACTION_BYTES: u64 = 448 * KIB;
 
 /// The rows that say where the attempts went, while they wait for their turn of
 /// the journal. An attempt whose rows find no room keeps its place.
@@ -3091,15 +3158,17 @@ pub const OUTBOUND_ATTEMPT_ROWS_BYTES: usize = 512 * KIB as usize;
 /// How long it does before its rows are given up: no row decides anything.
 pub const OUTBOUND_ATTEMPT_ROWS_PATIENCE: Duration = Duration::from_secs(60);
 
-/// The messages read at once to be signed; the others wait for their turn. It
-/// takes the disk and a processor, no server elsewhere. An initial value.
+/// The messages read at once to be signed, and the copies of List mail signed at
+/// once, together; the others wait for their turn. It takes the disk and a
+/// processor, no server elsewhere. An initial value.
 pub const OUTBOUND_SIGNINGS_MAX: usize = 4;
 
 /// The memory of one of them, the pieces of the message excluded: the fields a
 /// signature covers, in a buffer that grows, and the keys of a domain, which are
 /// held until it is signed even when they left the open ones
 /// ([`DKIM_OPEN_KEYS_BYTES`]). `crates/smtp/tests/signing_memory.rs` measures it
-/// as the system counts, and `fuzz/tests/signing_memory.rs` each allocation.
+/// as the system counts, and `fuzz/tests/signing_memory.rs` each allocation; the
+/// keys of the copies are measured beside the signer.
 pub const OUTBOUND_SIGNING_BYTES: u64 = 2 * SIGNED_FIELDS_BYTES_MAX as u64
     + crate::dkim::DkimKeyType::ALL.len() as u64 * DKIM_OPEN_KEY_BYTES;
 

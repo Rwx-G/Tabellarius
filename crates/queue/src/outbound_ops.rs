@@ -186,7 +186,8 @@ pub struct FinishAttempt {
     /// The time by which what is over has ended: that one, or an earlier one if
     /// the clock may have jumped.
     pub(crate) aged_to_unix_ms: i64,
-    /// `prepare` leaves out those of a try that has its result already.
+    /// `prepare` leaves out those of a try that has its result already, and the
+    /// deferrals of who unsubscribed meanwhile.
     pub(crate) results: Vec<FinishedTry>,
 }
 
@@ -249,6 +250,9 @@ pub(crate) fn prepare_finish(
                 Ok((row.get(0)?, row.get(1)?))
             })?;
         let Some((tries, expires_at)) = waits else {
+            if has_come_true(&result, prepare)? {
+                results.push(result);
+            }
             continue;
         };
         if tries.checked_add(1) != Some(result.number) {
@@ -263,6 +267,19 @@ pub(crate) fn prepare_finish(
         });
     }
     Ok(FinishAttempt { results, ..finish })
+}
+
+/// Whether `result`, of a recipient that waits no more, is that of a transaction
+/// that was under way while an unsubscribe ended it. What a server said for good is
+/// so then, and a deferral asks for nothing.
+fn has_come_true(result: &FinishedTry, prepare: &Prepare<'_>) -> Result<bool, QueueOpError> {
+    if matches!(result.result, AttemptResult::Deferred(_)) {
+        return Ok(false);
+    }
+    let delivery = stored(result.delivery);
+    let status: Option<u8> =
+        prepare.query_optional(sql::SENT_DELIVERY, [delivery], |row| row.get(3))?;
+    Ok(status == Some(u8::from(DeliveryStatus::Suppressed)))
 }
 
 pub(crate) fn apply_submit(submit: &SubmitOutbound, tx: &Tx<'_>) -> Result<(), QueueOpError> {
@@ -324,9 +341,21 @@ pub(crate) fn add_event(
     at: i64,
     detail: Option<&EventDetail>,
 ) -> Result<(), QueueOpError> {
-    let (kind, detail) = (u8::from(kind), detail.map(EventDetail::to_row).transpose()?);
-    tx.execute(sql::ADD_EVENT, (delivery, kind, at, detail))?;
-    tx.execute(sql::SET_STATUS, (delivery, kind, at))?;
+    record_event(tx, delivery, kind, at, detail)?;
+    tx.execute(sql::SET_STATUS, (delivery, u8::from(kind), at))?;
+    Ok(())
+}
+
+/// Adds an event and leaves the status as it is.
+pub(crate) fn record_event(
+    tx: &Tx<'_>,
+    delivery: i64,
+    kind: DeliveryStatus,
+    at: i64,
+    detail: Option<&EventDetail>,
+) -> Result<(), QueueOpError> {
+    let detail = detail.map(EventDetail::to_row).transpose()?;
+    tx.execute(sql::ADD_EVENT, (delivery, u8::from(kind), at, detail))?;
     Ok(())
 }
 
@@ -345,8 +374,7 @@ pub(crate) fn apply_finish(finish: &FinishAttempt, tx: &Tx<'_>) -> Result<(), Qu
             number: Some(tried.number),
             answer: Some(tried.result.answer().clone()),
             next_attempt_at_unix_ms: next,
-            report: None,
-            suppressed_by: None,
+            ..EventDetail::default()
         };
         add_event(tx, delivery, kind, at, Some(&detail))?;
         match next {
@@ -368,8 +396,9 @@ pub(crate) fn apply_expire(expire: &ExpireOutbound, tx: &Tx<'_>) -> Result<(), Q
         let Some(message) = message else {
             continue;
         };
+        let but = u8::from(DeliveryStatus::Unsubscribed);
         let last: Option<Vec<u8>> = tx
-            .query_optional(sql::LAST_DETAIL, [delivery], |row| row.get(0))?
+            .query_optional(sql::LAST_DETAIL, (delivery, but), |row| row.get(0))?
             .flatten();
         // One that cannot be read must not keep the recipient waiting for ever.
         let last = last.and_then(|row| EventDetail::from_row(&row).ok());

@@ -88,6 +88,10 @@ pub enum LifecycleEvent {
     /// ([`SUPPRESSION_LIST_RETENTION`](crate::limits::SUPPRESSION_LIST_RETENTION)
     /// by default), an Administrator removes it, or its identity is deleted.
     SuppressionEnded,
+    /// The last List mail an identity sent to a recipient is older than
+    /// [`SENDING_RECIPIENT_RETENTION`](crate::limits::SENDING_RECIPIENT_RETENTION),
+    /// or the identity is deleted.
+    SendingRecipientForgotten,
     /// A credential of a Sending identity is revoked, by itself or with the
     /// identity.
     SendingCredentialRevoked,

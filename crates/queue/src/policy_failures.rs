@@ -49,7 +49,7 @@ impl Found {
 }
 
 impl DeliveryStatus {
-    /// What a record whose last event is this one, with `detail`, says of its
+    /// What a record with this status, whose event has `detail`, says of its
     /// failure; none when it is no failure a receiver had a part in.
     fn judged(self, detail: &EventDetail) -> Option<Judgment> {
         let answer = detail.answer.as_ref();
@@ -63,7 +63,8 @@ impl DeliveryStatus {
             | Self::Deferred
             | Self::Delivered
             | Self::Dropped
-            | Self::Suppressed => None,
+            | Self::Suppressed
+            | Self::Unsubscribed => None,
         }
     }
 

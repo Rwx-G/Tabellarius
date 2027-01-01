@@ -5,12 +5,13 @@
 use std::num::NonZeroU64;
 
 use tabellarius_delivery::{Delivery, Reception};
-use tabellarius_identity::{Failure, SuppressionPeriod};
+use tabellarius_identity::{Failure, KnownRecipient, SuppressionPeriod, Unsubscribed};
 use tabellarius_queue::{DeliveryStatus, Outbound, SendingPeriod, SuppressionCause};
 use tabellarius_smtp::Guesses;
 use tabellarius_store::{Batch, DatabaseName, PausePoint};
 use tabellarius_tls::{Certificates, ClientStream, ClientTls, PolicyText, ServerTls, TrustAnchors};
 use tabellarius_types::actor::{Actor, Origin, Principal};
+use tabellarius_types::address_key::AddressKey;
 use tabellarius_types::id::{AllocatedId, DeliveryId};
 use tabellarius_types::limits::SUPPRESSION_LIST_RETENTION;
 use tabellarius_types::{Clock as _, SystemClock};
@@ -378,6 +379,20 @@ async fn a_suppressed_recipient_is_refused_and_recorded_with_and_without_a_messa
     stage
         .shown("tabellarius_submission_events_total{event=\"recipient_suppressed\"} 2")
         .await;
+    // They may have been mailed to elsewhere before their domain came here: what
+    // they asked for holds.
+    let known = KnownRecipient {
+        identity,
+        recipient: USER.to_owned(),
+        address: AddressKey::of(USER).expect("an address"),
+    };
+    let delivery = DeliveryId::from_allocated(NonZeroU64::new(8).expect("not zero"));
+    let asked = identities.unsubscribe(store, known, delivery, now, |_| ());
+    assert_eq!(asked.await.expect("committed"), Unsubscribed::Now);
+    client.say(&format!("MAIL FROM:<{SENDER}>\r\n")).await;
+    let reply = client.say(&named(USER)).await;
+    assert!(reply.starts_with("550 5.7.1 "), "{reply}");
+    client.say("RSET\r\n").await;
     stage.submissions.finish().await;
     let sql = "SELECT group_concat(line, ' ') FROM (
                    SELECT recipient_key || ':' || (message IS NULL) AS line
@@ -386,7 +401,7 @@ async fn a_suppressed_recipient_is_refused_and_recorded_with_and_without_a_messa
     let read = store.read(DatabaseName::Queue, move |reader| {
         reader.query_row(sql, [suppressed], |row| row.get::<_, String>(0))
     });
-    let expected = format!("{with_others}:0 {alone}:1");
+    let expected = format!("{with_others}:0 {alone}:1 {USER}:1");
     assert_eq!(read.await.expect("read"), expected);
     let log = captured.text();
     for private in [USER, "elsewhere.example"] {

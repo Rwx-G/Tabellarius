@@ -117,6 +117,16 @@
 //! and nothing of it is stored but what it reports ([`TakeBounces`]). Nobody ever
 //! answers it.
 //!
+//! # Unsubscribes
+//!
+//! A recipient in a Hosted domain that has the structure of an
+//! [`UnsubscribeToken`](tabellarius_types::unsubscribe::UnsubscribeToken) is the
+//! address that a copy of List mail has for its recipient, and is taken or refused
+//! as that of a bounce is. An account `u` with any other tag gets its mail. The
+//! message is read and dropped: whoever sent it and whatever it says, its end
+//! unsubscribes that recipient ([`TakeUnsubscribes`]). `RCPT` alone changes
+//! nothing.
+//!
 //! # Bytes
 //!
 //! Only CRLF ends a line. A bare CR or LF, in a command or in a message, gets
@@ -174,6 +184,7 @@ mod server;
 mod session;
 mod submission;
 mod trace;
+mod unsubscribes;
 
 #[cfg(test)]
 #[path = "../tests/scratch/mod.rs"]
@@ -200,3 +211,4 @@ pub use submission::{
     SubmissionEvent, SubmissionRefusal, SubmissionServer, SubmissionSite, SubmissionStart,
     Submitted, SubmittedReader, SubmittedText, SuppressionUnread, serve_submission,
 };
+pub use unsubscribes::{MailedUnsubscribes, TakeUnsubscribes};

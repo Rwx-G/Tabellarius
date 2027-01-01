@@ -6,12 +6,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use tabellarius_identity::{IdentityFamily, IdentityOp, KnowRecipients};
+use tabellarius_mime::WithoutFields;
 use tabellarius_store::{Batch, Rounds, Spooled, Store, StoreError};
 use tabellarius_types::actor::{Actor, Origin, Principal};
 use tabellarius_types::address_key::AddressKey;
 use tabellarius_types::clock::milliseconds;
 use tabellarius_types::id::DeliveryId;
 use tabellarius_types::limits::{OUTBOUND_EVENTS_PER_PRUNE, OUTBOUND_MESSAGES_PER_PRUNE};
+use tabellarius_types::sending::SendingIdentityType;
 
 use crate::inbound::{QUEUE, QueueError, commit_or_release, is_open, last_to_prune, write_body};
 use crate::message::{InvalidMessage, OutboundId, Recipient, Target, checked_targets};
@@ -26,7 +29,8 @@ use crate::suppressed::prune_suppressed;
 
 /// Makes `message` durable: its body first, then in one commit the message
 /// with a Delivery record for each recipient, and for the local ones the
-/// inbound record their copies are made from, [`OutboundId::inbound`]. Whoever
+/// inbound record their copies are made from, [`OutboundId::inbound`]. That
+/// commit notes the external recipients of List mail too. Whoever
 /// submitted it may be told so once this returns `Ok`.
 ///
 /// `commit`, what an error means and what a dropped future leaves are as for
@@ -46,6 +50,7 @@ where
 {
     let OutboundMessage {
         source,
+        kind,
         mut envelope,
         recipients,
         findings,
@@ -58,6 +63,18 @@ where
     envelope.check()?;
     findings.check()?;
     let targets = local_targets(&recipients)?;
+    let Source::Identity(identity) = source;
+    let known = match kind {
+        SendingIdentityType::List => {
+            let external = recipients
+                .iter()
+                .filter(|each| each.route == Route::External);
+            let external = external.map(|each| each.recipient.address.as_str());
+            // A clock that was set back must not have them forgotten too early.
+            KnowRecipients::of(identity, store.wall_time_unix_ms()?, external)
+        }
+        SendingIdentityType::Transactional => None,
+    };
     envelope.recipients = given(&recipients, |route| matches!(route, Route::Local(_)));
     let recipients = submitted(recipients)?;
 
@@ -86,6 +103,9 @@ where
     };
     let mut batch = Batch::new(actor, Origin::Delivery, submitted_at_unix_ms);
     batch.push::<QueueFamily>(QueueOp::SubmitOutbound(Box::new(submit)));
+    if let Some(known) = known {
+        batch.push::<IdentityFamily>(IdentityOp::KnowRecipients(Box::new(known)));
+    }
     if !targets.is_empty() {
         batch.push::<QueueFamily>(QueueOp::AcceptInbound(Box::new(AcceptInbound {
             position: None,
@@ -189,13 +209,20 @@ pub async fn read_outbound_body<W: Write + Send + 'static>(
 }
 
 /// The body of the open message `message`, read whole into the spool of the mail
-/// that leaves: what fails later fails before its first byte is sent.
+/// that leaves: what fails later fails before its first byte is sent. The fields
+/// of its header whose names are in `left_out` are not there.
 pub async fn spool_outbound_body(
     store: &Store,
     message: OutboundId,
+    left_out: &'static [&'static str],
 ) -> Result<Spooled, QueueError> {
     expect_open(store, message).await?;
-    let spooled = store.spool_queue_blob(message.body()).await;
+    let mut text = WithoutFields::new(left_out);
+    let edit = move |piece: Option<&[u8]>, keep: &mut dyn FnMut(&[u8])| match piece {
+        Some(piece) => text.push(piece, keep),
+        None => text.end(keep),
+    };
+    let spooled = store.spool_queue_blob(message.body(), edit).await;
     body_read(store, message, spooled).await
 }
 

@@ -33,8 +33,13 @@ use crate::dkim_ops::{
     AddDkimKeys, ConfirmDkimKeys, DKIM_KEYS, DiscardDkimKeys, DkimKeyState, DkimRefusal, OfDomain,
     PruneDkimKeys, SealDkimKey,
 };
+use crate::recipient_ops::{self, DeleteKnownRecipients, KnowRecipients, PruneKnownRecipients};
 use crate::suppression_ops::{
     self, DeleteSuppressionList, PruneSuppressions, RemoveSuppression, SuppressRecipient,
+};
+use crate::unsubscribe_ops::{
+    self, MakeUnsubscribeKey, PruneUnsubscribeKeys, SealUnsubscribeKey, UNSUBSCRIBE_KEYS,
+    UnsubscribeRecipient,
 };
 
 /// The Sending identities.
@@ -137,6 +142,9 @@ pub enum IdentityError {
     /// The change was decided on what is no longer so.
     #[error("what this change is about changed since it was decided")]
     Outdated,
+    /// A recipient unsubscribes who did before.
+    #[error("the recipient unsubscribed already")]
+    AlreadyUnsubscribed,
     /// The key generation an op names cannot exist.
     #[error(transparent)]
     Generation(#[from] CryptoError),
@@ -212,10 +220,25 @@ pub enum IdentityOp {
     MakeBounceKey(MakeBounceKey),
     /// Variant 18.
     PruneBounceKeys(PruneBounceKeys),
+    /// Variant 19, in `queue.db` as those up to 22.
+    KnowRecipients(Box<KnowRecipients>),
+    /// Variant 20.
+    PruneKnownRecipients(PruneKnownRecipients),
+    /// Variant 21: what follows the deletion of the identity.
+    DeleteKnownRecipients(DeleteKnownRecipients),
+    /// Variant 22.
+    UnsubscribeRecipient(Box<UnsubscribeRecipient>),
+    /// Variant 23, in `global.db` as those after it.
+    MakeUnsubscribeKey(MakeUnsubscribeKey),
+    /// Variant 24.
+    SealUnsubscribeKey(SealUnsubscribeKey),
+    /// Variant 25.
+    PruneUnsubscribeKeys(PruneUnsubscribeKeys),
 }
 
 /// The family owning the Sending identities, the DKIM keys, the Suppression
-/// lists and the keys of the bounce tokens (AD-4).
+/// lists, the recipients of List mail, and the keys of the bounce tokens and of
+/// those of an unsubscribe (AD-4).
 pub struct IdentityFamily;
 
 const fn variant(number: u16, name: &'static str, storage: StorageEffect) -> Variant {
@@ -267,6 +290,14 @@ impl OpFamily for IdentityFamily {
         suppression_ops::variant(16, "DeleteSuppressionList"),
         variant(17, "MakeBounceKey", StorageEffect::Grows),
         variant(18, "PruneBounceKeys", StorageEffect::DoesNotGrow),
+        recipient_ops::KNOW_VARIANT,
+        suppression_ops::variant(20, "PruneKnownRecipients"),
+        suppression_ops::variant(21, "DeleteKnownRecipients"),
+        // It takes room, but whoever asked for no more mail is heard all the same.
+        suppression_ops::variant(22, "UnsubscribeRecipient"),
+        variant(23, "MakeUnsubscribeKey", StorageEffect::Grows),
+        variant(24, "SealUnsubscribeKey", StorageEffect::DoesNotGrow),
+        variant(25, "PruneUnsubscribeKeys", StorageEffect::DoesNotGrow),
     ];
     const TABLES: &'static [Table] = &[
         Table {
@@ -313,6 +344,8 @@ impl OpFamily for IdentityFamily {
         DKIM_KEYS,
         suppression_ops::TABLE,
         BOUNCE_KEYS,
+        recipient_ops::TABLE,
+        UNSUBSCRIBE_KEYS,
     ];
     const LIFECYCLE: &'static [TableLifecycle] = &[
         lifecycle(
@@ -330,6 +363,8 @@ impl OpFamily for IdentityFamily {
         dkim_ops::LIFECYCLE,
         suppression_ops::LIFECYCLE,
         bounce_ops::LIFECYCLE,
+        recipient_ops::LIFECYCLE,
+        unsubscribe_ops::LIFECYCLE,
     ];
 
     type Op = IdentityOp;
@@ -355,6 +390,13 @@ impl OpFamily for IdentityFamily {
             IdentityOp::DeleteSuppressionList(_) => 16,
             IdentityOp::MakeBounceKey(_) => 17,
             IdentityOp::PruneBounceKeys(_) => 18,
+            IdentityOp::KnowRecipients(_) => 19,
+            IdentityOp::PruneKnownRecipients(_) => 20,
+            IdentityOp::DeleteKnownRecipients(_) => 21,
+            IdentityOp::UnsubscribeRecipient(_) => 22,
+            IdentityOp::MakeUnsubscribeKey(_) => 23,
+            IdentityOp::SealUnsubscribeKey(_) => 24,
+            IdentityOp::PruneUnsubscribeKeys(_) => 25,
         }
     }
 
@@ -379,6 +421,13 @@ impl OpFamily for IdentityFamily {
             IdentityOp::PruneSuppressions(payload) => encode_payload(payload),
             IdentityOp::MakeBounceKey(payload) => encode_payload(payload),
             IdentityOp::PruneBounceKeys(payload) => encode_payload(payload),
+            IdentityOp::KnowRecipients(payload) => encode_payload(payload),
+            IdentityOp::PruneKnownRecipients(payload) => encode_payload(payload),
+            IdentityOp::DeleteKnownRecipients(payload) => encode_payload(payload),
+            IdentityOp::UnsubscribeRecipient(payload) => encode_payload(payload),
+            IdentityOp::MakeUnsubscribeKey(payload) => encode_payload(payload),
+            IdentityOp::SealUnsubscribeKey(payload) => encode_payload(payload),
+            IdentityOp::PruneUnsubscribeKeys(payload) => encode_payload(payload),
         }
     }
 
@@ -402,11 +451,24 @@ impl OpFamily for IdentityFamily {
             (16, 1) => decode_payload(payload).map(IdentityOp::DeleteSuppressionList),
             (17, 1) => decode_payload(payload).map(IdentityOp::MakeBounceKey),
             (18, 1) => decode_payload(payload).map(IdentityOp::PruneBounceKeys),
+            (19, 1) => decode_payload(payload).map(IdentityOp::KnowRecipients),
+            (20, 1) => decode_payload(payload).map(IdentityOp::PruneKnownRecipients),
+            (21, 1) => decode_payload(payload).map(IdentityOp::DeleteKnownRecipients),
+            (22, 1) => decode_payload(payload).map(IdentityOp::UnsubscribeRecipient),
+            (23, 1) => decode_payload(payload).map(IdentityOp::MakeUnsubscribeKey),
+            (24, 1) => decode_payload(payload).map(IdentityOp::SealUnsubscribeKey),
+            (25, 1) => decode_payload(payload).map(IdentityOp::PruneUnsubscribeKeys),
             _ => Err(CodecError::UnknownVariant { variant, version }),
         }
     }
 
     fn prepare(op: IdentityOp, prepare: &mut Prepare<'_>) -> Result<IdentityOp, IdentityError> {
+        let op = match op {
+            IdentityOp::KnowRecipients(know) => {
+                return Ok(IdentityOp::KnowRecipients(Box::new(know.prepare(prepare)?)));
+            }
+            other => other,
+        };
         match &op {
             IdentityOp::Create(create) => {
                 check(prepare, &create.attributes)?;
@@ -444,15 +506,23 @@ impl OpFamily for IdentityFamily {
             IdentityOp::DiscardDkimKeys(discard) => discard.check(prepare)?,
             IdentityOp::SealDkimKey(seal) => seal.check(prepare)?,
             IdentityOp::MakeBounceKey(make) => make.check(prepare)?,
+            IdentityOp::UnsubscribeRecipient(unsubscribe) => unsubscribe.check(prepare)?,
+            IdentityOp::MakeUnsubscribeKey(make) => make.check(prepare)?,
+            IdentityOp::SealUnsubscribeKey(seal) => seal.check(prepare)?,
             IdentityOp::PruneDkimKeys(_)
             | IdentityOp::DeleteDkimKeys(_)
-            | IdentityOp::PruneBounceKeys(_) => {}
+            | IdentityOp::PruneBounceKeys(_)
+            | IdentityOp::PruneUnsubscribeKeys(_) => {}
             // `queue.db` does not have the identities: who adds an entry holds
-            // the turn of their changes.
+            // the turn of their changes. Who adds a recipient does not, and those
+            // that come after their identity went count for nothing.
             IdentityOp::Suppress(_)
             | IdentityOp::RemoveSuppression(_)
             | IdentityOp::PruneSuppressions(_)
-            | IdentityOp::DeleteSuppressionList(_) => {}
+            | IdentityOp::DeleteSuppressionList(_)
+            | IdentityOp::KnowRecipients(_)
+            | IdentityOp::PruneKnownRecipients(_)
+            | IdentityOp::DeleteKnownRecipients(_) => {}
         }
         Ok(op)
     }
@@ -521,6 +591,13 @@ impl OpFamily for IdentityFamily {
             IdentityOp::DeleteSuppressionList(delete) => delete.apply(tx)?,
             IdentityOp::MakeBounceKey(make) => make.apply(tx)?,
             IdentityOp::PruneBounceKeys(prune) => prune.apply(tx)?,
+            IdentityOp::KnowRecipients(op) => op.apply(tx)?,
+            IdentityOp::PruneKnownRecipients(op) => op.apply(tx)?,
+            IdentityOp::DeleteKnownRecipients(op) => op.apply(tx)?,
+            IdentityOp::UnsubscribeRecipient(op) => op.apply(tx)?,
+            IdentityOp::MakeUnsubscribeKey(op) => op.apply(tx)?,
+            IdentityOp::SealUnsubscribeKey(op) => op.apply(tx)?,
+            IdentityOp::PruneUnsubscribeKeys(op) => op.apply(tx)?,
         }
         Ok(())
     }
@@ -571,6 +648,8 @@ impl OpFamily for IdentityFamily {
         samples.extend(dkim_ops::golden_samples());
         samples.extend(suppression_ops::golden_samples(id));
         samples.extend(bounce_ops::golden_samples());
+        samples.extend(recipient_ops::golden_samples(id));
+        samples.extend(unsubscribe_ops::golden_samples(id));
         samples
     }
 }

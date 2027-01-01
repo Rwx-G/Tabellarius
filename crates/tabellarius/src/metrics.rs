@@ -13,6 +13,7 @@ use prometheus_client::registry::Registry;
 use tabellarius_auth::{LimitedBy, Protocol};
 use tabellarius_delivery::Reception;
 use tabellarius_imap::Event as ImapEvent;
+use tabellarius_queue::UnsubscribeWay;
 use tabellarius_queue::{
     Answer as DeliveryAnswer, AppliedPolicy, AttemptDetail, AttemptResult, Downgrade,
     FallbackCause, OwnCause, PolicyMode, Protection, TlsWay,
@@ -27,6 +28,7 @@ use tabellarius_spam::shadow::{Kept, Outcome};
 use tabellarius_spam::{Decision, LayerFailure, Patience, PictureWithoutHash};
 use tabellarius_store::Spool;
 use tabellarius_types::egress::reputation::Service;
+use tabellarius_types::unsubscribe::UnsubscribeOutcome;
 
 /// The name of `event` in the metrics.
 const fn event_name(event: Event) -> &'static str {
@@ -371,6 +373,9 @@ pub(crate) struct Metrics {
     inbound_usage: InboundUsage,
     /// What came to the addresses of the bounces, by outcome: never of whom.
     bounces: Family<[(&'static str, &'static str); 1], Counter>,
+    /// What came of the requests and the mail to unsubscribe, by way in and by
+    /// outcome: never of whom.
+    unsubscribes: Family<[(&'static str, &'static str); 2], Counter>,
     /// What the attempts to deliver gave, by recipient, never by domain.
     outbound_recipients: Family<[(&'static str, &'static str); 1], Counter>,
     /// Why those that did not deliver did not.
@@ -558,6 +563,12 @@ impl Metrics {
             "Recipients refused and messages received at the addresses bounces come back to, by outcome",
             bounces.clone(),
         );
+        let unsubscribes = Family::default();
+        registry.register(
+            "unsubscribes",
+            "Requests and messages to unsubscribe from List mail, and links that did not open, by way in and by outcome",
+            unsubscribes.clone(),
+        );
         let outbound_recipients = Family::default();
         registry.register(
             "outbound_recipients",
@@ -653,6 +664,7 @@ impl Metrics {
             shadow_verdicts,
             inbound_usage,
             bounces,
+            unsubscribes,
             outbound_recipients,
             outbound_failures,
             outbound_attempts,
@@ -806,6 +818,17 @@ impl Metrics {
             .inc();
     }
 
+    /// Counts what came of an unsubscribe that came in by `way`.
+    pub(crate) fn count_unsubscribe(&self, way: UnsubscribeWay, outcome: UnsubscribeOutcome) {
+        let way = match way {
+            UnsubscribeWay::Link => "link",
+            UnsubscribeWay::Mail => "mail",
+        };
+        self.unsubscribes
+            .get_or_create(&[("way", way), ("outcome", outcome.name())])
+            .inc();
+    }
+
     /// Counts what happens to the mail that leaves.
     pub(crate) fn count_outbound(&self, event: OutboundEvent<'_>) {
         let shown = |count: u64| i64::try_from(count).unwrap_or(i64::MAX);
@@ -852,6 +875,13 @@ impl Metrics {
                 self.outbound_due.set(shown(recipients.due));
             }
         }
+    }
+
+    /// Counts `ended` copies that waited for a recipient who unsubscribed.
+    pub(crate) fn count_suppressed(&self, ended: usize) {
+        self.outbound_recipients
+            .get_or_create(&[("outcome", "suppressed")])
+            .inc_by(ended as u64);
     }
 
     /// Counts `ended` recipients whose time was over while nobody tried.
@@ -1050,6 +1080,19 @@ mod tests {
         assert_counted_under_their_names("greylist", "client", Patience::ALL, count);
         let count = Metrics::count_bounce;
         assert_counted_under_their_names("bounces", "outcome", BounceOutcome::ALL, count);
+        for (way, name) in [
+            (UnsubscribeWay::Link, "link"),
+            (UnsubscribeWay::Mail, "mail"),
+        ] {
+            let label = format!("way=\"{name}\",outcome");
+            let count = |metrics: &Metrics, outcome| metrics.count_unsubscribe(way, outcome);
+            assert_counted_under_their_names(
+                "unsubscribes",
+                &label,
+                UnsubscribeOutcome::ALL,
+                count,
+            );
+        }
         let known = [Answer::Plain, Answer::Faint];
         let count = |metrics: &Metrics, answer| metrics.pictures()(answer);
         assert_counted_under_their_names("sandbox_pictures", "answer", &known, count);

@@ -265,6 +265,11 @@ pub enum CryptoError {
     #[error("the sealed item holds no signing key of a known type")]
     NotASigningKey,
 
+    /// A sealed item opened, and what it holds does not have the length of a
+    /// MAC key.
+    #[error("the sealed item holds no MAC key")]
+    NotAMacKey,
+
     /// A sealed item opened, and what it holds is not a DKIM key this build
     /// knows.
     #[error("the sealed item holds no DKIM key of a known type")]

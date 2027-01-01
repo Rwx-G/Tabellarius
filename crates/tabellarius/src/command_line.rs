@@ -1273,7 +1273,8 @@ mod tests {
         assert_eq!(options.after.as_deref(), Some("-1.2"));
         assert!(search(&[]).is_ok());
         for status in DeliveryStatus::ALL {
-            let is_one = *status != DeliveryStatus::Submitted;
+            use DeliveryStatus::{Submitted, Unsubscribed};
+            let is_one = !matches!(status, Submitted | Unsubscribed);
             assert_eq!(search(&["--status", status.name()]).is_ok(), is_one);
         }
         for refused in [

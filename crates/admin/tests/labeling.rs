@@ -390,6 +390,8 @@ async fn no_route_answers_whom_it_is_not_for() {
         if route.method == Method::GET {
             continue;
         }
+        // A page of anybody could ask for one: the links to unsubscribe alone may.
+        assert_ne!(route.class, RouteClass::SignedUrl, "{path}");
         for (name, value) in [
             ("tabellarius-request", "1"),
             ("origin", origin().as_str()),

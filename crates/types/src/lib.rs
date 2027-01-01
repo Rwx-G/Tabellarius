@@ -28,6 +28,7 @@ pub mod registered;
 pub mod sending;
 pub mod shadow;
 pub mod text;
+pub mod unsubscribe;
 pub mod utc;
 pub mod week;
 

@@ -377,6 +377,12 @@ impl HostSet {
         &self.mail_host
     }
 
+    /// The host of the pages of the server, and of the links in the mail it sends:
+    /// the mail host, until another one can be set (epic 7).
+    pub fn web_host(&self) -> &DomainName {
+        &self.mail_host
+    }
+
     /// The host the content of messages is served under, and nothing else.
     pub fn content_host(&self) -> &DomainName {
         &self.content_host

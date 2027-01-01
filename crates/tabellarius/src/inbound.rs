@@ -42,7 +42,7 @@ use tabellarius_delivery::{
 use tabellarius_directory::{Directory, Resolution};
 use tabellarius_smtp::{
     CopyOutcome, Deliver, Event, Guesses, Message, OpenSessions, Outcome, RefusedRecipients,
-    Returned, Server, ShadowCopy, Site, TURNED_AWAY, TakeBounces, serve,
+    Returned, Server, ShadowCopy, Site, TURNED_AWAY, TakeBounces, TakeUnsubscribes, serve,
 };
 use tabellarius_spam::shadow::Missed;
 use tabellarius_spam::{ClientCheck, ClientChecks, LayerFailure, SenderCheck, SenderChecks};
@@ -624,6 +624,7 @@ impl Smtp {
     pub(crate) fn new(
         site: InboundSite,
         bounces: Arc<dyn TakeBounces>,
+        unsubscribes: Arc<dyn TakeUnsubscribes>,
         tls: Arc<ServerTls>,
         clock: Arc<dyn tabellarius_types::Clock>,
         patience: impl Fn() -> Duration + Send + Sync + 'static,
@@ -646,6 +647,7 @@ impl Smtp {
             }),
             site,
             bounces,
+            unsubscribes,
             spool,
             guesses,
             open: OpenSessions::default(),

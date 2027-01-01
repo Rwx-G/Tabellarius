@@ -82,6 +82,7 @@
 9 queue 9 RecordSuppressed grows
 9 queue 10 EndSuppressed does-not-grow
 9 queue 11 PruneSuppressed does-not-grow
+9 queue 12 RecordUnsubscribe does-not-grow
 10 auth 1 IssueActivationLink grows
 10 auth 2 RedeemActivationLink grows
 10 auth 3 ReplacePasswordHash grows
@@ -133,3 +134,10 @@
 14 identity 16 DeleteSuppressionList does-not-grow
 14 identity 17 MakeBounceKey grows
 14 identity 18 PruneBounceKeys does-not-grow
+14 identity 19 KnowRecipients grows
+14 identity 20 PruneKnownRecipients does-not-grow
+14 identity 21 DeleteKnownRecipients does-not-grow
+14 identity 22 UnsubscribeRecipient does-not-grow
+14 identity 23 MakeUnsubscribeKey grows
+14 identity 24 SealUnsubscribeKey does-not-grow
+14 identity 25 PruneUnsubscribeKeys does-not-grow

@@ -188,12 +188,13 @@ impl<S> Connections<S> {
     }
 
     /// Has `connection` wait for another message. Returns one to end instead,
-    /// if there is: this one when it was used enough, or that which waited the
-    /// longest.
+    /// if there is: this one when it was used enough, or for no message at all,
+    /// since one that waited is known by its use; or that which waited the longest.
     pub(super) fn keep(&self, connection: Connection<S>) -> Option<Connection<S>> {
         let server = connection.way.server.clone();
         let mut table = self.table();
-        if table.is_closed || connection.used >= OUTBOUND_MESSAGES_PER_CONNECTION_MAX {
+        let is_used_enough = connection.used >= OUTBOUND_MESSAGES_PER_CONNECTION_MAX;
+        if table.is_closed || connection.used == 0 || is_used_enough {
             return Some(connection);
         }
         let until = self.clock.monotonic() + OUTBOUND_IDLE_CONNECTION_TIME;

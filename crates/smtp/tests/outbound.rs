@@ -14,6 +14,7 @@ mod scratch;
 
 use std::collections::BTreeSet;
 use std::net::IpAddr;
+use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -25,7 +26,9 @@ use peers::{
 use tabellarius_delivery::OutgoingOrigin;
 use tabellarius_directory::Directory;
 use tabellarius_dns::{Absence, Answer as Dns, Found};
-use tabellarius_identity::{Identities, IdentityFamily, LimitsAsked, NewIdentity};
+use tabellarius_identity::{
+    Identities, IdentityFamily, LimitsAsked, NewIdentity, SuppressionCause, SuppressionPeriod,
+};
 use tabellarius_queue::{
     Answer, AnsweredCommand, DeliveryRecord, DeliveryStatus, Downgrade, Notify, OriginalRecipient,
     Outbound, OwnCause, Protection, Returned, TlsRequirement,
@@ -34,13 +37,14 @@ use tabellarius_smtp::outbound::{
     ClientSession, Deadline, Failure, Opening, Outgoing, Receiver, Sources, Transaction, Transport,
     Unsigned, Verdict,
 };
-use tabellarius_store::{DatabaseKind, DatabaseName, OpFamily};
+use tabellarius_store::{Batch, DatabaseKind, DatabaseName, OpFamily};
 use tabellarius_tls::{
     CertificateCheck, ClientTls, Groups, PolicyText, versions_offered_to_mail_servers,
 };
-use tabellarius_types::actor::{Actor, Principal};
+use tabellarius_types::actor::{Actor, Origin, Principal};
 use tabellarius_types::alert::NoAlerts;
 use tabellarius_types::host::HostSet;
+use tabellarius_types::id::{AllocatedId, SendingIdentityId};
 use tabellarius_types::limits::{
     OUTBOUND_ADDRESSES_PER_TRY_MAX, OUTBOUND_CLAIM_LOST_PAUSE, OUTBOUND_CONNECTIONS_PER_HOST_MAX,
     OUTBOUND_DOMAIN_PAUSE, OUTBOUND_DOMAINS_PAUSED_MAX, OUTBOUND_IDLE_CONNECTION_TIME,
@@ -1493,6 +1497,37 @@ async fn no_list_ends_mail_for_a_domain_that_is_hosted_here_by_now() {
     stage.stop().await;
 }
 
+/// A person asked for it: that holds wherever their mail is.
+#[tokio::test]
+async fn an_unsubscribe_ends_mail_for_a_domain_that_is_hosted_here_too() {
+    let mut stage = stage_of_the_shop("unsubscribed-hosted").await;
+    stage.net.domain("example.net", 1, Peer::new(MODERN));
+    stage.hosted.lock().unwrap().insert(name("example.net"));
+    let first = stage.send(&["user01@example.net"], TEXT).await;
+    assert_eq!(stage.tried(first).await.status, DeliveryStatus::Delivered);
+    let (store, now) = (&stage.scratch.store, stage.clock.now_unix_ms());
+    let asked = [tabellarius_identity::Failure {
+        identity: SendingIdentityId::from_allocated(NonZeroU64::MIN),
+        recipient: "user01@example.net",
+        cause: SuppressionCause::Unsubscribed,
+        delivery: peers::delivery(first),
+        code: None,
+        enhanced: None,
+        answer: None,
+    }];
+    let period = SuppressionPeriod {
+        now_unix_ms: now,
+        lasts: SUPPRESSION_LIST_RETENTION,
+    };
+    let identities = Identities::load(store).await.expect("loaded");
+    let batch = Batch::new(Actor::new(Principal::System), Origin::System, now);
+    let added = identities.submit_failures(store, batch, &asked, period);
+    added.await.expect("committed");
+    let second = stage.send(&["user01@example.net"], TEXT).await;
+    assert_eq!(stage.tried(second).await.status, DeliveryStatus::Suppressed);
+    stage.stop().await;
+}
+
 /// Its entry may say that nothing is to be sent: it waits.
 #[tokio::test]
 async fn mail_waits_while_the_suppression_list_cannot_be_read() {
@@ -1952,7 +1987,7 @@ async fn each_command_can_fail_in_each_way() {
         notify: None,
     };
     let message = Unsigned {
-        recipients: vec![receiver("a@example.net"), receiver("b@example.net")],
+        recipients: [receiver("a@example.net"), receiver("b@example.net")].into(),
         head: Vec::new(),
         text: writer.finish().await.expect("whole"),
         has_eight_bit: false,

@@ -38,6 +38,7 @@ use cut_line::drop_cut_line;
 use peers::{MAIL_HOST, message, name, nobody_signs, registry, token};
 use tabellarius_dns::{Absence, Answer, Dane, Found, HostAddresses, Undecided};
 use tabellarius_fetch::{Found as Policy, KeepError};
+use tabellarius_identity::Identities;
 use tabellarius_queue::{DeliveryStatus, Outbound, TlsRequirement, submit};
 use tabellarius_smtp::outbound::{Delivery, Network, Site, Sources};
 use tabellarius_store::test_families::test_master_keys;
@@ -210,8 +211,14 @@ async fn open(root: &Path) -> Arc<Store> {
     Arc::new(store.await.expect("opened"))
 }
 
-fn delivery(store: &Arc<Store>, outbound: &Arc<Outbound>, to: SocketAddr) -> Delivery<ToTheParent> {
+async fn delivery(
+    store: &Arc<Store>,
+    outbound: &Arc<Outbound>,
+    to: SocketAddr,
+) -> Delivery<ToTheParent> {
     let clock = Arc::new(SystemClock) as Arc<dyn Clock>;
+    let identities = Identities::load(store).await.expect("loaded");
+    let unsubscribes = peers::unsubscribes(store, &Arc::new(identities), outbound).await;
     let site = Site {
         mail_host: name(MAIL_HOST),
         is_on: Box::new(|| true),
@@ -219,6 +226,8 @@ fn delivery(store: &Arc<Store>, outbound: &Arc<Outbound>, to: SocketAddr) -> Del
         is_hosted: Box::new(|_| false),
         signer: nobody_signs(),
         bounce_token: Box::new(|delivery| Ok(Some(token(delivery)))),
+        unsubscribes,
+        web_host: name(MAIL_HOST),
         happened: Box::new(|_| ()),
     };
     let tls = ClientTls::new(Arc::new(PolicyText::default), Arc::clone(&clock));
@@ -278,7 +287,7 @@ fn child_process() {
     runtime().block_on(async {
         let store = open(&root).await;
         let outbound = Arc::new(Outbound::new(Arc::new(SystemClock)));
-        let worker = delivery(&store, &outbound, server);
+        let worker = delivery(&store, &outbound, server).await;
         tokio::spawn(worker.run(CancellationToken::new(), || Duration::ZERO));
         loop {
             for _ in 0..AT_ONCE {
@@ -399,7 +408,9 @@ fn outbound_mail_survives_forced_kills() {
         let store = open(root).await;
         let outbound = Arc::new(Outbound::new(Arc::new(SystemClock)));
         let stop = CancellationToken::new();
-        let worker = delivery(&store, &outbound, server).run(stop.clone(), || PATIENCE);
+        let worker = delivery(&store, &outbound, server)
+            .await
+            .run(stop.clone(), || PATIENCE);
         let worker = tokio::spawn(worker);
         let emptied = async {
             loop {

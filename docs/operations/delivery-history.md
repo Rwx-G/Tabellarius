@@ -31,7 +31,7 @@ The id is the first word of a line of the search.
 
 It shows the identity, the sender, the recipient, the size, and the id the application got with the `250` that took the message. Then comes what happened, in order:
 
-- the events: `submitted`, `queued`, `deferred` with the time of the next attempt, `delivered`, `bounced-sync` when the server refused it during the attempt, `bounced-async` when it took the message and gave it up later, `expired` when its time in the queue was over, with why the last attempt failed, `dropped` when the local accounts were gone, `suppressed` when the recipient was on the Suppression list of the identity, with the entry as it was then. One refused at `RCPT` has a record of its own, without a message when none was taken for the others;
+- the events: `submitted`, `queued`, `deferred` with the time of the next attempt, `delivered`, `bounced-sync` when the server refused it during the attempt, `bounced-async` when it took the message and gave it up later, `expired` when its time in the queue was over, with why the last attempt failed, `dropped` when the local accounts were gone, `suppressed` when the recipient was on the Suppression list of the identity, with the entry as it was then. One refused at `RCPT` has a record of its own, without a message when none was taken for the others. `unsubscribed` says that the recipient asked for no more mail, by the link or by the address of this message ([List mail](list-identities.md)). It is no status to search by: a message that was delivered stays so, and one that waited is `suppressed`;
 - before the result of each attempt, every connection it made: the name and the address of the server, the address the connection left from, the version of TLS with the group of its key exchange, or why there was none, why it was made with less than usual (`fallback`, below), the policy that held (DANE, MTA-STS or none), and what was not as the policy asks;
 - what the server answered, as it wrote it, and what that means where it is known.
 
@@ -46,7 +46,7 @@ A message goes in plaintext only when nothing requires TLS for it: no DANE, no M
 
 An answer is the text of a stranger: characters that would move the cursor or turn a line are shown as codes. The result for a recipient is written as soon as it is known, the details of the attempt when all of it has ended: when the recipients of the same message at that domain have their results too, from whichever of its servers. That is a matter of seconds, or of many minutes when a server is slow. Until then the record says that the details are not on record, and it goes on saying so when the server stopped in between.
 
-When the recipient is on the Suppression list of the identity now, the record says why, until when, and the command that takes it off ([bounces.md](bounces.md)).
+When the recipient is on the Suppression list of the identity now, the record says why, until when or that it has no end, and the command that takes it off ([bounces.md](bounces.md)).
 
 ## What an answer means
 

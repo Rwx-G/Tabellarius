@@ -498,6 +498,7 @@ fn use_policy(stage: &mut Stage, policy: PolicySource) {
         site: stage.site.clone(),
         delivery: stage.delivery.clone(),
         bounces: stage.bounces.clone(),
+        unsubscribes: stage.unsubscribes.clone(),
         spool: stage.server.spool.clone(),
         clock: stage.clock.clone(),
         tls: Arc::new(ServerTls::new(

@@ -63,7 +63,8 @@ pub struct SuppressionView {
     pub recipient: String,
     /// The name of the cause.
     pub cause: String,
-    /// The id of the Delivery record that put it there.
+    /// The id of the Delivery record that put it there, or of the message whose
+    /// link an unsubscribe came by.
     pub delivery: String,
     /// The code of the answer; none for what this server found by itself.
     pub code: Option<u16>,
@@ -73,8 +74,9 @@ pub struct SuppressionView {
     pub answer: Option<String>,
     /// Since when it is there (UTC Unix milliseconds).
     pub at_unix_ms: i64,
-    /// When it is written to again (UTC Unix milliseconds).
-    pub expires_at_unix_ms: i64,
+    /// When it is written to again (UTC Unix milliseconds); none for one who
+    /// unsubscribed, which has no end.
+    pub expires_at_unix_ms: Option<i64>,
 }
 
 /// The body that takes a recipient off a Suppression list. The answer is a

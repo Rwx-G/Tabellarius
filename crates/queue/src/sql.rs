@@ -89,8 +89,17 @@ statements! {
     END_RECIPIENT = "DELETE FROM outbound_recipients WHERE delivery = ?1";
     /// The message a recipient waits in.
     WAITS_IN = "SELECT message FROM outbound_recipients WHERE delivery = ?1";
-    /// What the last event of a recipient says.
-    LAST_DETAIL = "SELECT detail FROM delivery_events WHERE delivery = ?1
+    /// The latest of the copies of a submitter that wait for a recipient at another
+    /// server, each with its message.
+    WAITING_TO = "SELECT delivery_records.id, outbound_messages.id, position, domain
+         FROM delivery_records INDEXED BY delivery_records_by_recipient
+                CROSS JOIN outbound_recipients ON delivery = delivery_records.id
+                CROSS JOIN outbound_messages ON position = outbound_recipients.message
+         WHERE recipient_key = ?1 AND delivery_records.origin = ?2
+               AND delivery_records.submitter = ?3
+         ORDER BY delivery_records.submitted_at DESC LIMIT ?4";
+    /// What the last event of a recipient says, but for those of one kind.
+    LAST_DETAIL = "SELECT detail FROM delivery_events WHERE delivery = ?1 AND kind <> ?2
          ORDER BY number DESC LIMIT 1";
 
     /// The local recipients of a message that wait for an account.
@@ -260,9 +269,9 @@ statements! {
     PRUNE_SUPPRESSED = "DELETE FROM delivery_records INDEXED BY delivery_records_by_status
          WHERE status = ?1 AND (status_at, id) <= (?2, ?3) AND message IS NULL";
     /// The Delivery records that came to a status from one time to another, each
-    /// with what its last event says.
+    /// with what the event of that status says: an unsubscribe may follow.
     ENDED_BETWEEN = "SELECT origin, submitter, recipient_key, status_at,
-                (SELECT detail FROM delivery_events WHERE delivery = id
+                (SELECT detail FROM delivery_events WHERE delivery = id AND kind = status
                  ORDER BY number DESC LIMIT 1)
          FROM delivery_records WHERE status = ?1 AND status_at BETWEEN ?2 AND ?3";
 

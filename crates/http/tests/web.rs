@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,6 +17,7 @@ use tokio::sync::watch;
 use tower::ServiceExt;
 
 const MAIL: &str = "mail.example.com";
+const CLIENT: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
 
 fn name(text: &str) -> DomainName {
     DomainName::parse(text).expect("a name")
@@ -161,8 +163,8 @@ async fn a_request_names_one_host() {
     let plain = plain_web(challenges, hosts.subscribe());
     let secure_web = secure(&hosts, &testing());
     let (secure, nameless) = (
-        secure_web.after_handshake(Some(MAIL)),
-        secure_web.after_handshake(None),
+        secure_web.after_handshake(Some(MAIL), CLIENT),
+        secure_web.after_handshake(None, CLIENT),
     );
     let challenge = "/.well-known/acme-challenge/token";
     let (redirected, misdirected) = (
@@ -316,7 +318,7 @@ async fn https_serves_the_name_of_the_handshake_alone() {
         ),
         (Some(MAIL), "/", MAIL, absent),
     ] {
-        let served = web.after_handshake(handshake);
+        let served = web.after_handshake(handshake, CLIENT);
         let (status, location, _) = ask(&served, Method::GET, target, Some(host)).await;
         let case = format!("{handshake:?} {target} {host}");
         assert_eq!((status, location), (expected, None), "{case}");
@@ -326,7 +328,7 @@ async fn https_serves_the_name_of_the_handshake_alone() {
 #[tokio::test]
 async fn the_policy_is_one_document_whatever_reads_it() {
     let web = secure(&watch::Sender::new(hosted()), &testing());
-    let served = web.after_handshake(Some(POLICY_HOST));
+    let served = web.after_handshake(Some(POLICY_HOST), CLIENT);
     let request = |method| {
         Request::builder()
             .method(method)
@@ -366,7 +368,7 @@ async fn a_change_is_in_the_next_answer_of_an_open_connection() {
     let hosts = watch::Sender::new(hosted());
     let policy = testing();
     let web = secure(&hosts, &policy);
-    let served = web.after_handshake(Some(POLICY_HOST));
+    let served = web.after_handshake(Some(POLICY_HOST), CLIENT);
     let get = async || ask(&served, Method::GET, POLICY_PATH, Some(POLICY_HOST)).await;
     for mode in MtaStsMode::ALL {
         let max_age = Duration::from_secs(60);

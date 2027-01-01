@@ -165,6 +165,8 @@ messages! {
 
     /// The recipient was suppressed, as an address that is none.
     SuppressedInvalidAddress = "delivery.suppressed.invalid-address",
+    /// The recipient was suppressed, as one who had unsubscribed.
+    SuppressedUnsubscribed = "delivery.suppressed.unsubscribed",
 
     /// A connection has classical groups alone, after one that failed.
     ClassicalAfterFailure { host } = "delivery.tls.classical-after-failure",
@@ -174,6 +176,26 @@ messages! {
     PlaintextAfterFailure { host } = "delivery.tls.plaintext-after-failure",
     /// The same, for what an earlier attempt learned.
     PlaintextRemembered { host } = "delivery.tls.plaintext-remembered",
+
+    /// The recipient unsubscribed with the link of the message.
+    UnsubscribedByLink = "delivery.unsubscribed.link",
+    /// The recipient unsubscribed by a mail.
+    UnsubscribedByMail = "delivery.unsubscribed.mail",
+
+    /// The page of a link that works, before anything happened.
+    UnsubscribeAsks = "unsubscribe.asks",
+    /// The button of that page.
+    UnsubscribeButton = "unsubscribe.button",
+    /// The recipient is unsubscribed.
+    UnsubscribeDone = "unsubscribe.done",
+    /// The server cannot do it now.
+    UnsubscribeLater = "unsubscribe.later",
+    /// The link is none of this server.
+    UnsubscribeNoSuchLink = "unsubscribe.no-such-link",
+    /// The request did not arrive whole.
+    UnsubscribeNotRead = "unsubscribe.not-read",
+    /// The title of each of these pages.
+    UnsubscribeTitle = "unsubscribe.title",
 }
 
 /// The English sentence of the message `code`, where `told` gives its parameters
@@ -258,7 +280,9 @@ mod tests {
             let said = sentence(code, |name| params.contains(&name).then_some("X"));
             let said = said.expect("a sentence");
             assert!(!said.contains(['{', '}']), "{said}");
-            assert!(said.ends_with('.') || said.ends_with('X'), "{said}");
+            let is_label = [".button", ".title"].iter().any(|it| code.ends_with(it));
+            let is_sentence = said.ends_with('.') || said.ends_with('X');
+            assert_ne!(is_sentence, is_label, "{said}");
             assert_eq!(said.contains('X'), !params.is_empty(), "{said}");
         }
     }

@@ -5722,6 +5722,7 @@ So that a dead host costs me hours, not my mail, and deleted accounts never come
 **Then** their signatures are verified with the checkpoint public keys of the `server.keys` copy carried in the backup set, or, for a generation added after the backup, with the public key named by the rotation checkpoint that an already verified generation signed (story 12.8); an unknown generation or a bad signature stops the restore naming the checkpoint file, and the tombstoned accounts are destroyed again before any listener opens
 **And** without checkpoints restore refuses to open listeners unless the Operator passes the explicit override, which is written to the audit log
 **And** ids allocated after restore never equal an id that a restored row or a tombstone holds
+**And** the ids of deliveries and of known recipients (`queue.db`) go on above every id given before the restore, those given after the backup included, so that no return path and no link to unsubscribe in mail sent before is of a delivery or a recipient that comes after (stories 5.9 and 5.12)
 
 **Given** the restore drill in the e2e Docker harness `[ASSUMPTION: nightly tier, and a release gate]`
 **When** host A with seeded accounts, messages, a Sending identity, DKIM keys, settings and App passwords is backed up, the target is copied to a fresh container B, and B is restored and checked with `tabellarius check`
@@ -6046,6 +6047,7 @@ So that every operation is scriptable and every command action is attributed in 
 **Then** it exits 0 on success and with documented distinct codes for refused, service not running and invalid input, and `--json` prints machine-readable output `[ASSUMPTION: exit code set and --json flag]`
 **And** no command prints a secret except once at creation (App passwords, tokens, Activation links), and nothing secret reaches the journal (NFR-24)
 **And** an Operator who knowingly lost or rolled back a database accepts the copy on disk with a root-only command that calls `Store::open_accepting` (story 1.20): it names each accepted database and the new restore epoch, refuses without an explicit confirmation flag, and writes its audit entry before the store serves
+**And** when it accepts `queue.db`, the ids of deliveries and of known recipients go on above every id given before, as after a restore (story 12.6)
 **And** accepting an older `global.db` raises the next account id above every id that has a directory under `accounts/`, since a new account given one of them would meet a store sealed under other keys and never get its own (from story 2.5)
 **And** accepting an older `account.db` gives each of its Mailboxes a new UIDVALIDITY, since the UIDs it would give next were given already, to messages the copy does not have: a client would show one for the other (from story 2.9)
 **And** `tabellarius admin intents list` shows every open intent with its kind, id, age and last failure, flagging those past `INTENT_RUN_WINDOW`, and an Administrator settles one by abandoning it or by running it once after checking that no target applied it, the settlement recorded as `LifecycleEvent::IntentSettled` `[ASSUMPTION: subcommand name]` (from story 1.16)

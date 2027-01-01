@@ -23,6 +23,7 @@ use tabellarius_types::limits::{
 };
 use tokio::sync::{Semaphore, SemaphorePermit};
 
+use super::list::Field;
 use super::release::{ReleaseError, Seen, Unsigned};
 
 #[cfg(test)]
@@ -90,7 +91,8 @@ impl Signatures {
 }
 
 /// A message as it leaves, its signatures on top. Nothing changes it any more,
-/// for nothing but [`Signer::finish`] makes one.
+/// for nothing but this module makes one: [`Signer::finish`], and for List mail what
+/// takes its place.
 #[derive(Clone, Debug)]
 pub struct Outgoing<'a>(Unsigned<'a>);
 
@@ -186,6 +188,13 @@ async fn read_text(
     }
     let has_utf8_header = reading.seen.end()?;
     Ok((has_utf8_header, reading.covered.map(CoveredSoFar::end)))
+}
+
+/// The keys one copy is signed with.
+struct KeysInTurn<'s> {
+    signers: Arc<[DkimSigner]>,
+    /// Held as long as they are.
+    _turn: Option<SemaphorePermit<'s>>,
 }
 
 /// A text that was read, for every message that has it: its copies are signed
@@ -306,6 +315,24 @@ impl Signer {
             told: Mutex::default(),
             turns: Semaphore::new(OUTBOUND_SIGNINGS_MAX),
         }
+    }
+
+    /// The keys `domain` has now, for the signatures of one copy, in a turn of their
+    /// own: those that find no place among the open ones stay open as long as they
+    /// are used, and no more of them than there are turns. `None` when its mail
+    /// leaves without a signature.
+    async fn keys_in_turn(
+        &self,
+        store: &Arc<Store>,
+        domain: &DomainName,
+    ) -> Result<Option<KeysInTurn<'_>>, ReleaseError> {
+        // It is never closed.
+        let turn = self.turns.acquire().await.ok();
+        let signers = signers_of(self.keys.signing(store, domain).await?)?;
+        Ok(signers.map(|signers| KeysInTurn {
+            signers,
+            _turn: turn,
+        }))
     }
 
     /// Reads `text` of a message from `origin` whole, which no line may end but
@@ -442,37 +469,137 @@ impl Signer {
         covered: &Arc<Covered>,
         now_unix_ms: i64,
     ) -> Result<(Outgoing<'a>, Signatures), ReleaseError> {
-        let mut above = SignedFieldsReader::new(SIGNED_FIELDS_BYTES_MAX);
-        above.push(&message.head);
-        let (Some(above), Some(fields)) = (above.finish(), &covered.fields) else {
+        let prepared = self.prepare(store, &message.head, covered, now_unix_ms);
+        let Some((to_sign, signers)) = prepared.await? else {
             return Ok((Outgoing(message), Signatures::None));
         };
-        let Some(domain) = SignedFields::author_domain(&[&above, fields]) else {
-            return Ok((Outgoing(message), Signatures::None));
-        };
-        let signing = self.keys.signing(store, &domain).await?;
-        self.tell(&domain, Standing::of(&signing), now_unix_ms);
-        let signers = match signing {
-            DkimSigning::NotHosted | DkimSigning::NoKey { .. } => {
-                return Ok((Outgoing(message), Signatures::None));
-            }
-            DkimSigning::NoneOpens { .. } => return Err(ReleaseError::DkimKeysUnusable),
-            DkimSigning::With(signers) | DkimSigning::Partly { signers, .. } => signers,
-        };
-        let covered = Arc::clone(covered);
-        let sign = move || {
-            let fields: Vec<&SignedFields> = [&above].into_iter().chain(&covered.fields).collect();
-            signatures(
-                &fields,
-                &covered.body_digest,
-                &domain,
-                &signers,
-                now_unix_ms,
-            )
-        };
+        let sign = move || to_sign.signatures(&signers, &[]);
         let signatures = store.blocking().run(sign).await??;
         let outgoing = Outgoing::signed(message, &signatures.concat());
         Ok((outgoing, Signatures::of(signatures.len())))
+    }
+
+    /// What the signatures cover of a message with `head` above the text that has
+    /// `covered`, and the keys the domain of its author has now. `None` when it
+    /// leaves without any.
+    async fn prepare(
+        &self,
+        store: &Arc<Store>,
+        head: &[u8],
+        covered: &Covered,
+        now_unix_ms: i64,
+    ) -> Result<Option<(ToSign, Arc<[DkimSigner]>)>, ReleaseError> {
+        let mut above = SignedFieldsReader::new(SIGNED_FIELDS_BYTES_MAX);
+        above.push(head);
+        let (Some(above), Some(fields)) = (above.finish(), &covered.fields) else {
+            return Ok(None);
+        };
+        let fields = [&above, fields];
+        let Some(domain) = SignedFields::author_domain(&fields) else {
+            return Ok(None);
+        };
+        let signing = self.keys.signing(store, &domain).await?;
+        self.tell(&domain, Standing::of(&signing), now_unix_ms);
+        let Some(signers) = signers_of(signing)? else {
+            return Ok(None);
+        };
+        let to_sign = ToSign::new(&fields, &covered.body_digest, domain, now_unix_ms);
+        Ok(to_sign.map(|to_sign| (to_sign, signers)))
+    }
+
+    /// [`Signer::finish`] for a message of which each recipient gets a copy of
+    /// their own, with fields above the text that no other copy has:
+    /// [`Copies::with`] makes them one at a time.
+    pub(super) async fn finish_copies<'a>(
+        &self,
+        store: &Arc<Store>,
+        mut message: Unsigned<'a>,
+        read: &ReadText<'_>,
+        now_unix_ms: i64,
+    ) -> Result<Copies<'a>, ReleaseError> {
+        message.text = read.text.clone();
+        message.has_utf8_header |= read.has_utf8_header;
+        let to_sign = match &read.covered {
+            Some(covered) => {
+                let prepared = self.prepare(store, &message.head, covered, now_unix_ms);
+                prepared.await?.map(|(to_sign, _)| Arc::new(to_sign))
+            }
+            None => None,
+        };
+        Ok(Copies { message, to_sign })
+    }
+}
+
+/// The keys of `signing`, or none when the mail of the domain is not signed.
+fn signers_of(signing: DkimSigning) -> Result<Option<Arc<[DkimSigner]>>, ReleaseError> {
+    match signing {
+        DkimSigning::NotHosted | DkimSigning::NoKey { .. } => Ok(None),
+        DkimSigning::NoneOpens { .. } => Err(ReleaseError::DkimKeysUnusable),
+        DkimSigning::With(signers) | DkimSigning::Partly { signers, .. } => Ok(Some(signers)),
+    }
+}
+
+/// A message of which each recipient gets a copy of their own. It was read and
+/// hashed once. What is kept for the signatures is as long as the names of the
+/// fields they cover, and no copy is.
+pub(super) struct Copies<'a> {
+    /// As every copy has it.
+    message: Unsigned<'a>,
+    /// `None` when they leave without a signature.
+    to_sign: Option<Arc<ToSign>>,
+}
+
+impl<'a> Copies<'a> {
+    /// As every copy has it.
+    pub(super) fn message(&self) -> &Unsigned<'a> {
+        &self.message
+    }
+
+    /// The copy with `fields` right above its text, which nothing in the message
+    /// has the names of, under each signature. `signer` has the keys of this
+    /// moment.
+    pub(super) async fn with(
+        &self,
+        store: &Arc<Store>,
+        signer: &Signer,
+        fields: [Field; 2],
+    ) -> Result<(Outgoing<'a>, Signatures), ReleaseError> {
+        let keys = match &self.to_sign {
+            Some(to_sign) => signer.keys_in_turn(store, &to_sign.domain).await?,
+            None => None,
+        };
+        let (signatures, fields) = match (&self.to_sign, &keys) {
+            (Some(to_sign), Some(keys)) => {
+                let (to_sign, signers) = (Arc::clone(to_sign), Arc::clone(&keys.signers));
+                let sign = move || Ok((to_sign.signatures(&signers, &fields)?, fields));
+                store.blocking().run(sign).await?
+            }
+            _ => Ok::<_, CryptoError>((Vec::new(), fields)),
+        }?;
+        drop(keys);
+        let common = &self.message;
+        let length = |texts: &[String]| texts.iter().map(String::len).sum::<usize>();
+        let own: usize = fields
+            .iter()
+            .map(|(name, value)| name.len() + b":".len() + value.len())
+            .sum();
+        let mut head = Vec::with_capacity(length(&signatures) + common.head.len() + own);
+        for signature in &signatures {
+            head.extend_from_slice(signature.as_bytes());
+        }
+        head.extend_from_slice(&common.head);
+        for (name, value) in &fields {
+            for part in [name, ":", value] {
+                head.extend_from_slice(part.as_bytes());
+            }
+        }
+        let copy = Unsigned {
+            recipients: Arc::clone(&common.recipients),
+            head,
+            text: common.text.clone(),
+            ..*common
+        };
+        Ok((Outgoing(copy), Signatures::of(signatures.len())))
     }
 }
 
@@ -493,74 +620,111 @@ pub fn signatures_of<'p>(
     let Some(fields) = &covered.fields else {
         return Ok(Vec::new());
     };
-    signatures(
-        &[fields],
-        &covered.body_digest,
-        domain,
-        signers,
-        now_unix_ms,
-    )
+    match ToSign::new(&[fields], &covered.body_digest, domain.clone(), now_unix_ms) {
+        Some(to_sign) => to_sign.signatures(signers, &[]),
+        None => Ok(Vec::new()),
+    }
 }
 
-/// The signature of each of `signers` for `domain`, as a header field with its
-/// end, the RSA one first: some servers look at the first one alone. Without
-/// those that are too long. None covers another one.
-fn signatures(
-    fields: &[&SignedFields],
-    body_digest: &[u8; 32],
-    domain: &DomainName,
-    signers: &[DkimSigner],
+/// What every signature of a message covers, but for itself and the fields one
+/// copy alone has.
+struct ToSign {
+    domain: DomainName,
     now_unix_ms: i64,
-) -> Result<Vec<String>, CryptoError> {
-    // A header of a few bytes a field has thousands: they are left alone once
-    // their names alone are too long.
-    let mut names = String::new();
-    let mut digest = Sha256Hasher::default();
-    SignedFields::each(fields, |name, field| {
-        if names.len() <= DKIM_SIGNATURE_MAX_BYTES {
-            names.push_str(name);
-            names.push(':');
-            digest.update(field);
-        }
-    });
-    if names.len() > DKIM_SIGNATURE_MAX_BYTES {
-        return Ok(Vec::new());
+    /// For the tag `h=`, each with a colon.
+    names: String,
+    /// The fields, in that order.
+    fields: Sha256Hasher,
+    /// How many bytes they have in the header.
+    written: usize,
+    body_digest: [u8; 32],
+}
+
+impl ToSign {
+    /// `None` when there are too many fields for a signature.
+    fn new(
+        fields: &[&SignedFields],
+        body_digest: &[u8; 32],
+        domain: DomainName,
+        now_unix_ms: i64,
+    ) -> Option<Self> {
+        // A header of a few bytes a field has thousands: they are left alone once
+        // their names alone are too long.
+        let mut names = String::new();
+        let mut digest = Sha256Hasher::default();
+        SignedFields::each(fields, |name, field| {
+            if names.len() <= DKIM_SIGNATURE_MAX_BYTES {
+                names.push_str(name);
+                names.push(':');
+                digest.update(field);
+            }
+        });
+        names.shrink_to_fit();
+        (names.len() <= DKIM_SIGNATURE_MAX_BYTES).then(|| Self {
+            domain,
+            now_unix_ms,
+            names,
+            fields: digest,
+            written: fields.iter().map(|part| part.written_bytes()).sum(),
+            body_digest: *body_digest,
+        })
     }
-    let written: usize = fields.iter().map(|part| part.written_bytes()).sum();
-    let body_digest = STANDARD.encode(body_digest);
-    let mut signers: Vec<&DkimSigner> = signers.iter().collect();
-    signers.sort_by_key(|signer| signer.key.key_type() != DkimKeyType::Rsa);
-    let mut signatures = Vec::new();
-    for signer in signers {
-        let mut header = Folded::new();
-        header.word("v=1;");
-        header.word(&format!("a={};", algorithm(signer.key.key_type())));
-        header.word("c=relaxed/relaxed;");
-        header.word(&format!("d={domain};"));
-        header.word(&format!("s={};", signer.selector));
-        header.word(&format!("t={};", now_unix_ms.div_euclid(1_000)));
-        let mut names = names.trim_end_matches(':').split_inclusive(':').peekable();
-        let mut lead = Some("h=");
-        while let Some(name) = names.next() {
-            let end = if names.peek().is_none() { ";" } else { "" };
-            match lead.take() {
-                Some(lead) => header.word(&format!("{lead}{name}{end}")),
-                None => header.more(&format!("{name}{end}")),
+
+    /// The signature of each of `signers`, as a header field with its end, the RSA
+    /// one first: some servers look at the first one alone. They cover `own` too,
+    /// fields whose names no other field of the message has. Without those that
+    /// are too long. None covers another one.
+    fn signatures(
+        &self,
+        signers: &[DkimSigner],
+        own: &[Field],
+    ) -> Result<Vec<String>, CryptoError> {
+        let mut digest = self.fields.clone();
+        let mut written = self.written;
+        for (name, value) in own {
+            digest.update(&relaxed_field(name, value.as_bytes()));
+            digest.update(b"\r\n");
+            written += name.len() + b":".len() + value.len();
+        }
+        let names = || {
+            let common = self.names.split_terminator(':');
+            common.chain(own.iter().map(|(name, _)| *name))
+        };
+        let body_digest = STANDARD.encode(self.body_digest);
+        let mut signers: Vec<&DkimSigner> = signers.iter().collect();
+        signers.sort_by_key(|signer| signer.key.key_type() != DkimKeyType::Rsa);
+        let mut signatures = Vec::new();
+        for signer in signers {
+            let mut header = Folded::new();
+            header.word("v=1;");
+            header.word(&format!("a={};", algorithm(signer.key.key_type())));
+            header.word("c=relaxed/relaxed;");
+            header.word(&format!("d={};", self.domain));
+            header.word(&format!("s={};", signer.selector));
+            header.word(&format!("t={};", self.now_unix_ms.div_euclid(1_000)));
+            let mut names = names().peekable();
+            let mut lead = Some("h=");
+            while let Some(name) = names.next() {
+                let end = if names.peek().is_none() { ";" } else { ":" };
+                match lead.take() {
+                    Some(lead) => header.word(&format!("{lead}{name}{end}")),
+                    None => header.more(&format!("{name}{end}")),
+                }
+            }
+            header.word(&format!("bh={body_digest};"));
+            header.word("b=");
+            let mut digest = digest.clone();
+            digest.update(&relaxed_field(SIGNATURE, header.value()));
+            header.text(&STANDARD.encode(signer.key.sign_digest(&digest.finish())?));
+            let header = header.end();
+            if header.len() <= DKIM_SIGNATURE_MAX_BYTES
+                && written + header.len() <= SIGNED_FIELDS_BYTES_MAX
+            {
+                signatures.push(header);
             }
         }
-        header.word(&format!("bh={body_digest};"));
-        header.word("b=");
-        let mut digest = digest.clone();
-        digest.update(&relaxed_field(SIGNATURE, header.value()));
-        header.text(&STANDARD.encode(signer.key.sign_digest(&digest.finish())?));
-        let header = header.end();
-        if header.len() <= DKIM_SIGNATURE_MAX_BYTES
-            && written + header.len() <= SIGNED_FIELDS_BYTES_MAX
-        {
-            signatures.push(header);
-        }
+        Ok(signatures)
     }
-    Ok(signatures)
 }
 
 /// The name of the algorithm `key_type` signs with, for the tag `a=`.

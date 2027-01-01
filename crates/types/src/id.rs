@@ -198,6 +198,12 @@ allocated_id! {
 }
 
 allocated_id! {
+    /// The id of a recipient that one Sending identity sent List mail to. Never
+    /// drawn again: the links of that mail name the recipient by it.
+    SendingRecipientId
+}
+
+allocated_id! {
     /// The id of a credential of a Sending identity.
     SendingCredentialId
 }
@@ -472,6 +478,7 @@ mod tests {
             same_form::<MessageId>(&text, value);
             same_form::<SendingCredentialId>(&text, value);
             same_form::<SendingIdentityId>(&text, value);
+            same_form::<SendingRecipientId>(&text, value);
             same_form::<ThreadId>(&text, value);
         }
     }

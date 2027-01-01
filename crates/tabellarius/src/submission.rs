@@ -174,11 +174,14 @@ impl SubmissionSite for StoredIdentities {
         &'a self,
         identity: SendingIdentityId,
         recipient: &'a AddressKey,
+        is_local: bool,
     ) -> Pin<Box<dyn Future<Output = Result<Option<SuppressedBy>, SuppressionUnread>> + Send + 'a>>
     {
         Box::pin(async move {
             let source = Source::Identity(identity);
-            let found = self.queue.suppression(&self.store, source, recipient);
+            let found = self
+                .queue
+                .suppression(&self.store, source, recipient, is_local);
             found.await.map_err(|error| {
                 if self.lookup_faults.is_to_log() {
                     tracing::error!(
@@ -288,6 +291,7 @@ fn submitted(
     let Submission {
         id,
         identity,
+        kind,
         limits,
         peer,
         hello,
@@ -309,6 +313,7 @@ fn submitted(
     let (gate, at_commit) = (Arc::clone(gate), Arc::clone(gate));
     SubmittedMail {
         source: Source::Identity(identity),
+        kind,
         limits,
         suppressed,
         envelope: Envelope {

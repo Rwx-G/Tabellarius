@@ -31,6 +31,7 @@ use tabellarius_types::limits::{
     SPOOL_MEMORY_PER_MESSAGE_BYTES,
 };
 use tabellarius_types::peer::{OriginalClient, TrustedRelays};
+use tabellarius_types::unsubscribe::{UnsubscribeToken, Unsubscriber};
 use tabellarius_types::{Clock, SystemClock};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::task::JoinHandle;
@@ -90,6 +91,28 @@ impl TakeBounces for NoBounces {
     fn not_received(&self, _: &Bounced) {}
 
     fn take(&self, _: BounceMail) -> Pin<Box<dyn Future<Output = BounceTaken> + Send + '_>> {
+        Box::pin(async { BounceTaken::NotNow })
+    }
+}
+
+/// The same for the addresses of List mail.
+struct NoUnsubscribes;
+
+impl TakeUnsubscribes for NoUnsubscribes {
+    fn find(
+        &self,
+        _: UnsubscribeToken,
+    ) -> Pin<Box<dyn Future<Output = Result<Unsubscriber, BounceRefusal>> + Send + '_>> {
+        Box::pin(async { Err(BounceRefusal::Unknown) })
+    }
+
+    fn not_received(&self, _: Unsubscriber) {}
+
+    fn take(
+        &self,
+        _: Unsubscriber,
+        _: i64,
+    ) -> Pin<Box<dyn Future<Output = BounceTaken> + Send + '_>> {
         Box::pin(async { BounceTaken::NotNow })
     }
 }
@@ -457,10 +480,14 @@ impl Stage {
             Arc::clone(&clock),
             Arc::clone(&self.certificates),
         ));
-        let bounces = Arc::new(NoBounces);
-        Arc::new(Smtp::new(self.site(), bounces, tls, clock, move || {
-            patience
-        }))
+        Arc::new(Smtp::new(
+            self.site(),
+            Arc::new(NoBounces),
+            Arc::new(NoUnsubscribes),
+            tls,
+            clock,
+            move || patience,
+        ))
     }
 
     /// The accounts of [`Way::recipients`].

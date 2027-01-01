@@ -1510,6 +1510,35 @@ fn collect(
     Ok(collected)
 }
 
+/// Writes what `edit` makes of what is written to it.
+struct Edited<W, E> {
+    output: W,
+    edit: E,
+}
+
+impl<W: Write, E: FnMut(Option<&[u8]>, &mut dyn FnMut(&[u8]))> Edited<W, E> {
+    fn pass(&mut self, piece: Option<&[u8]>) -> io::Result<()> {
+        let mut written = Ok(());
+        (self.edit)(piece, &mut |kept| {
+            if written.is_ok() {
+                written = self.output.write_all(kept);
+            }
+        });
+        written
+    }
+}
+
+impl<W: Write, E: FnMut(Option<&[u8]>, &mut dyn FnMut(&[u8]))> Write for Edited<W, E> {
+    fn write(&mut self, piece: &[u8]) -> io::Result<usize> {
+        self.pass(Some(piece))?;
+        Ok(piece.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.output.flush()
+    }
+}
+
 impl Store {
     /// Writes `plaintext` as a blob of `account` (AD-8): sealed under the
     /// account's newest DEK generation into a temporary file of its blob
@@ -1665,8 +1694,13 @@ impl Store {
     }
 
     /// Opens queue blob `id`, whole and checked, into
-    /// [`Store::outbound_spool`].
-    pub async fn spool_queue_blob(&self, id: QueueBlobId) -> Result<Spooled, StoreError> {
+    /// [`Store::outbound_spool`], as `edit` has it: it is called for each piece in
+    /// order, and once without one at the end, each time with who takes what is to
+    /// be kept.
+    pub async fn spool_queue_blob<E>(&self, id: QueueBlobId, edit: E) -> Result<Spooled, StoreError>
+    where
+        E: FnMut(Option<&[u8]>, &mut dyn FnMut(&[u8])) + Send + 'static,
+    {
         let state = Arc::clone(self.state()?);
         let path = state
             .data_directory
@@ -1678,8 +1712,14 @@ impl Store {
                 let file = tree::open_private_file(on_pool, &path, state.user, FileAccess::Read)?;
                 let keyring = Arc::clone(&lock(&state.server_deks));
                 let mut sink = spool.sink(on_pool);
-                match open_queue_blob(&keyring, &id, file, &mut sink) {
-                    Ok(_) => sink.finish(),
+                let mut edited = Edited {
+                    output: &mut sink,
+                    edit,
+                };
+                let opened = open_queue_blob(&keyring, &id, file, &mut edited)
+                    .and_then(|_| Ok(edited.pass(None)?));
+                match opened {
+                    Ok(()) => sink.finish(),
                     Err(error) => Err(sink.failure().unwrap_or_else(|| blob_error(&path)(error))),
                 }
             })

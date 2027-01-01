@@ -21,24 +21,24 @@ use crate::tests::{AT, POINT, Server, Site, held, named, new, peer};
 use crate::{
     ChangeError, DeleteSuppressionList, Failure, IdentityFamily, IdentityOp, OfIdentity, Refusal,
     RemoveSuppressionList, Suppression, SuppressionCause, SuppressionError, SuppressionPeriod,
-    SuppressionQuery, prune_suppressions, remove_deleted_lists,
+    SuppressionQuery, prune_suppressions, recipient_ops, remove_deleted_lists, unsubscribe_ops,
 };
 
-const QUEUE: DatabaseName = DatabaseName::Queue;
-const RECIPIENT: &str = "User@example.net";
+pub(crate) const QUEUE: DatabaseName = DatabaseName::Queue;
+pub(crate) const RECIPIENT: &str = "User@example.net";
 
-fn at(now_unix_ms: i64) -> SuppressionPeriod {
+pub(crate) fn at(now_unix_ms: i64) -> SuppressionPeriod {
     SuppressionPeriod {
         now_unix_ms,
         lasts: SUPPRESSION_LIST_RETENTION,
     }
 }
 
-fn delivery(number: u64) -> DeliveryId {
+pub(crate) fn delivery(number: u64) -> DeliveryId {
     DeliveryId::from_allocated(NonZeroU64::new(number).expect("not zero"))
 }
 
-fn refused(identity: SendingIdentityId, recipient: &str, number: u64) -> Failure<'_> {
+pub(crate) fn refused(identity: SendingIdentityId, recipient: &str, number: u64) -> Failure<'_> {
     Failure {
         identity,
         recipient,
@@ -50,11 +50,11 @@ fn refused(identity: SendingIdentityId, recipient: &str, number: u64) -> Failure
     }
 }
 
-fn key(address: &str) -> AddressKey {
+pub(crate) fn key(address: &str) -> AddressKey {
     AddressKey::of(address).expect("an address")
 }
 
-async fn submit(store: &Store, op: IdentityOp) {
+pub(crate) async fn submit(store: &Store, op: IdentityOp) {
     let mut batch = Batch::new(Actor::new(Principal::System), Origin::System, AT);
     batch.push::<IdentityFamily>(op);
     store.submit(QUEUE, batch).await.expect("committed");
@@ -62,12 +62,12 @@ async fn submit(store: &Store, op: IdentityOp) {
 
 impl Server {
     /// The identity `name`, created.
-    async fn identity(&self, name: &str) -> SendingIdentityId {
+    pub(crate) async fn identity(&self, name: &str) -> SendingIdentityId {
         self.create(new(name)).await.expect("created");
         self.get(name).expect("there").0
     }
 
-    async fn submit(
+    pub(crate) async fn submit(
         &self,
         failure: &Failure<'_>,
         period: SuppressionPeriod,
@@ -80,19 +80,19 @@ impl Server {
             .map(|_| ())
     }
 
-    async fn suppress(&self, failure: &Failure<'_>, period: SuppressionPeriod) {
+    pub(crate) async fn suppress(&self, failure: &Failure<'_>, period: SuppressionPeriod) {
         self.submit(failure, period).await.expect("committed");
     }
 
     /// How many ops `queue.db` has.
-    async fn ops(&self) -> i64 {
+    pub(crate) async fn ops(&self) -> i64 {
         let read = self.store.read(QUEUE, |connection| {
             connection.query_row("SELECT count(*) FROM oplog", [], |row| row.get(0))
         });
         read.await.expect("read")
     }
 
-    async fn find(
+    pub(crate) async fn find(
         &self,
         id: SendingIdentityId,
         address: &str,
@@ -105,14 +105,14 @@ impl Server {
         found.expect("read")
     }
 
-    async fn remove(&self, name: &str, address: &str) -> Result<bool, ChangeError> {
+    pub(crate) async fn remove(&self, name: &str, address: &str) -> Result<bool, ChangeError> {
         self.identities
             .remove_suppression(&self.store, peer(), AT, named(name), key(address), at(AT))
             .await
     }
 
     /// The identities and addresses of every row, whether or not it counts.
-    async fn rows(&self) -> Vec<(i64, String)> {
+    pub(crate) async fn rows(&self) -> Vec<(i64, String)> {
         let sql = "SELECT identity, address FROM sending_suppressions ORDER BY 1, 2";
         let read = self.store.read(QUEUE, move |connection| {
             let mut select = connection.prepare(sql)?;
@@ -122,7 +122,7 @@ impl Server {
         read.await.expect("read")
     }
 
-    async fn entries(&self, action: &'static str) -> i64 {
+    pub(crate) async fn entries(&self, action: &'static str) -> i64 {
         let read = self.store.read(DatabaseName::Global, move |connection| {
             let sql = "SELECT count(*) FROM audit_entries WHERE action = ?1";
             connection.query_row(sql, [action], |row| row.get(0))
@@ -152,7 +152,7 @@ async fn an_entry_is_that_of_one_identity_whatever_the_case_and_has_its_answer()
         enhanced: Some("5.1.1".to_owned()),
         answer: Some("No such user".to_owned()),
         at_unix_ms: AT,
-        expires_at_unix_ms: at(AT).expiry_unix_ms(AT),
+        expires_at_unix_ms: Some(at(AT).expiry_unix_ms(AT)),
     };
     assert_eq!(found, Some(expected.clone()));
     assert_eq!(server.find(news, RECIPIENT, at(AT)).await, None);
@@ -487,14 +487,14 @@ async fn an_entry_of_the_future_lasts_no_longer_than_one_made_now() {
     let many = i64::from(SUPPRESSIONS_PER_PRUNE) + 1;
     fill(&server.store, shop, many, ahead.now_unix_ms).await;
     let found = server.find(shop, RECIPIENT, at(AT)).await;
-    assert_eq!(found.expect("it counts").expires_at_unix_ms, end);
+    assert_eq!(found.expect("it counts").expires_at_unix_ms, Some(end));
     prune_suppressions(&server.store, at(AT))
         .await
         .expect("pruned");
     let left = i64::try_from(server.rows().await.len());
     assert_eq!(left, Ok(many + 1), "none expired");
     let found = server.find(shop, RECIPIENT, at(end - 1)).await;
-    assert_eq!(found.expect("it counts").expires_at_unix_ms, end);
+    assert_eq!(found.expect("it counts").expires_at_unix_ms, Some(end));
     assert_eq!(server.find(shop, RECIPIENT, at(end)).await, None);
     prune_suppressions(&server.store, at(end))
         .await
@@ -554,6 +554,10 @@ async fn a_list_goes_with_its_identity_and_the_next_of_that_name_has_none() {
     server.stop().await;
 }
 
+/// A step of the removal of a list is an op on the entries, and one on the
+/// recipients known.
+const TABLES: i64 = 2;
+
 /// The identity is gone for its callers, and so is its list. What is left goes
 /// in the background of the next start, as after a kill between two commits,
 /// and a few rows at a time.
@@ -588,11 +592,11 @@ async fn a_list_whose_removal_stopped_counts_no_more_and_goes_in_steps() {
     let before = server.ops().await;
     remove_deleted_lists(&server.store).await.expect("removed");
     assert_eq!(server.rows().await, []);
-    assert_eq!(server.ops().await - before, 3, "one for each step");
+    assert_eq!(server.ops().await - before, 3 * TABLES, "one for each step");
     remove_deleted_lists(&server.store)
         .await
         .expect("nothing to do");
-    assert_eq!(server.ops().await - before, 3);
+    assert_eq!(server.ops().await - before, 3 * TABLES);
     let flows = server
         .store
         .owned_flows::<RemoveSuppressionList>(None)
@@ -616,7 +620,7 @@ async fn the_deletion_of_an_identity_removes_a_long_list_in_steps() {
     let before = server.ops().await;
     server.delete("shop").await.expect("deleted");
     assert_eq!(server.rows().await, []);
-    assert_eq!(server.ops().await - before, 2);
+    assert_eq!(server.ops().await - before, 2 * TABLES);
     server.stop().await;
 }
 
@@ -780,7 +784,8 @@ async fn every_statement_finds_its_rows_by_an_index_in_a_long_list() {
     fill(&server.store, shop, MANY, AT).await;
     let found = server.find(shop, "a099999@example.net", at(AT)).await;
     assert_eq!(found.expect("there").delivery, delivery(99_999));
-    for statement in STATEMENTS {
+    let statements = STATEMENTS.iter().chain(&recipient_ops::STATEMENTS);
+    for &statement in statements.chain(&unsubscribe_ops::STATEMENTS) {
         let explain = format!("EXPLAIN QUERY PLAN {statement}");
         let plan = server.store.read(QUEUE, move |connection| {
             let mut explained = connection.prepare(&explain)?;
@@ -837,7 +842,6 @@ async fn a_row_this_build_refuses_is_named_and_hides_no_address() {
     server.stop().await;
 }
 
-/// 5.12 adds causes that do not expire: the statements name the one that does.
 #[test]
 fn a_cause_has_a_code_and_a_name_of_its_own() {
     for cause in SuppressionCause::ALL {

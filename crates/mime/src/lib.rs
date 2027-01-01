@@ -53,6 +53,7 @@ mod headers;
 mod html;
 mod identifiers;
 mod kept;
+mod left_out;
 mod message;
 mod outgoing;
 mod parameters;
@@ -99,6 +100,7 @@ pub use html::{
     LinkTarget, MessageUrl, Outline, PageLink, PagePicture, PictureSource, RewriteUrl, Shown,
     StyledText, StyledTexts, TextStyle, UrlKind, UrlUse, percent_decoded,
 };
+pub use left_out::WithoutFields;
 pub use message::{
     AddressEntry, AddressGroup, Content, Date, Disposition, FileName, Header, Limit, Mailbox,
     Message, Part, Source, TransferEncoding,

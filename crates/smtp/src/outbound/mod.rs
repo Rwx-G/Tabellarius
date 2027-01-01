@@ -80,7 +80,11 @@
 //!
 //! Before each attempt the recipients are looked up in the Suppression list of
 //! their identity, which may have them since they were queued. One that is there
-//! ends without a connection, unless this server hosts its domain by now.
+//! ends without a connection. Each is looked up once more when its turn comes: a
+//! server that takes its time over the others may keep it waiting for long, and
+//! only a transaction that is under way goes on. Where this server hosts the
+//! domain by now, who unsubscribed counts, and what another server said of an
+//! address does not ([`Outbound::suppression`]).
 //!
 //! # What stays apart
 //!
@@ -99,6 +103,13 @@
 //! [`Outgoing`]. Mail passed on for others is not signed
 //! ([`vouches_for_author`]).
 //!
+//! # How to unsubscribe
+//!
+//! Each recipient of List mail gets a copy with a link and an address of their own
+//! ([`Site::unsubscribes`]), in fields each signature covers (RFC 8058). The body
+//! is read and hashed once for the whole release; the fields and the signatures of
+//! a copy are made when its turn comes, and one copy is held at a time.
+//!
 //! # What the log says
 //!
 //! The id of a message and of its Delivery record, the outcome and its code. No
@@ -109,6 +120,7 @@ mod command;
 mod connections;
 mod internet;
 mod kept;
+mod list;
 mod order;
 mod release;
 mod route;
@@ -121,8 +133,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tabellarius_queue::{
-    AttemptDetail, AttemptResult, Claim, Outbound, Protection, TlsFallbacks, TlsWay,
-    WaitingRecipients,
+    AttemptDetail, AttemptResult, Claim, LookedUp, Outbound, Protection, TlsFallbacks, TlsWay,
+    Unsubscribes, WaitingRecipients,
 };
 use tabellarius_store::{Store, StoreError};
 use tabellarius_tls::ClientTls;
@@ -172,7 +184,7 @@ pub enum Event<'a> {
     /// was there, and this is how it was protected, and what it was made with.
     Connected(&'a Protection, TlsWay),
     /// A message whose author this server vouches for is about to leave with
-    /// these.
+    /// these: once for all its recipients, or for each copy of List mail.
     Signed(Signatures),
     /// The same, or a server was left without a connection, and this is what the
     /// Delivery history gets to know of it. Comes at the end of the attempt, and
@@ -207,6 +219,10 @@ pub struct Site {
     /// The token a bounce of a delivery comes back to; none while no key signs,
     /// and then no message leaves.
     pub bounce_token: BounceTokenOf,
+    /// Whose links the copies of List mail have.
+    pub unsubscribes: Arc<Unsubscribes>,
+    /// The host those links are on.
+    pub web_host: DomainName,
     /// Told of each event.
     pub happened: Box<dyn Fn(Event<'_>) + Send + Sync>,
 }
@@ -461,26 +477,42 @@ impl<N: Network> Delivery<N> {
 
 /// Ends the recipients of `claim` that a Suppression list has by now. Whether
 /// one is left to deliver to.
-///
-/// No list counts for a domain that is hosted here now: its entries are from
-/// when another server had it, and who submits is not refused for them either.
 async fn is_anybody_left<N: Network>(shared: &Shared<N>, claim: &mut Claim) -> bool {
-    if (shared.site.is_hosted)(&claim.domain) {
-        return true;
-    }
+    let Some(looked) = look_up(shared, claim, |_| true).await else {
+        return false;
+    };
+    let recipients = &mut claim.recipients;
+    recipients.retain(|claimed| !looked.is_out(claimed.delivery));
+    !claim.recipients.is_empty()
+}
+
+/// Looks up those recipients of `claim` that `are_next` in the Suppression list of
+/// its identity ([`Outbound::look_up`]), and tells of those that end for it, or that
+/// an unsubscribe ended since they were claimed. None when it cannot be told now.
+async fn look_up<N: Network>(
+    shared: &Shared<N>,
+    claim: &Claim,
+    are_next: impl Fn(DeliveryId) -> bool,
+) -> Option<LookedUp> {
+    let Shared {
+        store,
+        outbound,
+        site,
+        ..
+    } = shared;
     let message = claim.message;
-    let ended = shared.outbound.end_suppressed(&shared.store, claim).await;
-    match ended {
-        Ok(ended) => {
-            for delivery in ended {
+    let is_hosted = (site.is_hosted)(&claim.domain);
+    match outbound.look_up(store, claim, are_next, is_hosted).await {
+        Ok(looked) => {
+            for delivery in looked.ended.iter().chain(&looked.had_ended) {
                 tracing::info!(%message, %delivery, outcome = "suppressed", "not sent");
-                (shared.site.happened)(Event::Suppressed);
+                (site.happened)(Event::Suppressed);
             }
-            !claim.recipients.is_empty()
+            Some(looked)
         }
         Err(error) => {
             tracing::error!(%message, %error, "cannot look for the recipients of a message in the Suppression lists");
-            false
+            None
         }
     }
 }

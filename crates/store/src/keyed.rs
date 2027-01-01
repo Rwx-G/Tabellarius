@@ -4,9 +4,9 @@
 //! row found under an older generation with the newest on its next
 //! successful use. The daily key of the log pseudonyms comes from the same
 //! DEK, and so do the keys that check the audit log, those of the URLs the
-//! server signs and those of the bounce tokens. The signing keys of the server
-//! and those of its mail (DKIM) are sealed under it: a row names the generation
-//! the same way.
+//! server signs and those of the bounce tokens. The signing keys of the server,
+//! those of its mail (DKIM) and those of what has to hold for longer than a DEK
+//! are sealed under it: a row names the generation the same way.
 
 use tabellarius_crypto::{
     BlobError, BlobHeader, CredentialLabel, DkimKey, KeyGeneration, Keyring, MAC_TAG_LEN, MacKey,
@@ -46,7 +46,7 @@ impl KeyedHasher {
     }
 }
 
-/// A signing key as a row stores it.
+/// A key that signs, as a row stores it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SealedSigningKey {
     /// The server DEK generation it is sealed under, which its row records
@@ -97,6 +97,30 @@ impl Store {
         DkimKey::open(&server_deks, context, sealed).map_err(StoreError::SigningKey)
     }
 
+    /// Draws a MAC key and seals it for the row `context` names, as
+    /// [`Store::seal_signing_key`] does. It is derived from nothing, so what it
+    /// signs holds on when the DEK retires: its owner seals it again before
+    /// ([`Store::seal_mac_key_again`]).
+    pub fn new_mac_key(&self, context: &[u8]) -> Result<SealedSigningKey, StoreError> {
+        self.seal_key(|server_deks| MacKey::new_sealed(server_deks, context))
+    }
+
+    /// Opens what [`Store::new_mac_key`] sealed for the row `context` names.
+    pub fn open_mac_key(&self, sealed: &[u8], context: &[u8]) -> Result<MacKey, StoreError> {
+        let server_deks = lock(&self.state()?.server_deks).clone();
+        MacKey::open(&server_deks, context, sealed).map_err(StoreError::SigningKey)
+    }
+
+    /// The key `sealed` for the row `context` names, sealed again under the
+    /// newest server DEK generation.
+    pub fn seal_mac_key_again(
+        &self,
+        sealed: &[u8],
+        context: &[u8],
+    ) -> Result<SealedSigningKey, StoreError> {
+        self.seal_key(|server_deks| MacKey::seal_again(server_deks, context, sealed))
+    }
+
     fn seal_key(
         &self,
         seal: impl FnOnce(&Keyring) -> Result<Vec<u8>, BlobError>,
@@ -112,9 +136,9 @@ impl Store {
             .map_err(StoreError::SigningKey)
     }
 
-    /// The generation [`Store::seal_signing_key`] and [`Store::seal_dkim_key`]
-    /// seal under: the owner of a key sealed under an older one seals it
-    /// again, which lets the older one retire.
+    /// The generation [`Store::seal_signing_key`] and those beside it seal under: the
+    /// owner of a key sealed under an older one seals it again, which lets the
+    /// older one retire.
     pub fn newest_server_dek_generation(&self) -> Result<KeyGeneration, StoreError> {
         let state = self.state()?;
         lock(&state.server_deks)

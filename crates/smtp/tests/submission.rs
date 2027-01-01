@@ -21,8 +21,8 @@ use logs::Lines;
 use scratch::Scratch;
 use smuggling::{SMUGGLING, smuggled};
 use submitting::{
-    Desk, GONE, LOGIN, SECRET, SENDER, SENDER_OF_A_PATTERN, SOME_ID, SUBMISSIONS, identity, plain,
-    sign_in,
+    Desk, GONE, LOGIN, SECRET, SENDER, SENDER_OF_A_PATTERN, SOME_ID, SUBMISSIONS, UNSUBSCRIBED,
+    identity, plain, sign_in,
 };
 use support::{MAIL_HOST, MAX_SIZE, NOW_UNIX_MS, PEER};
 use tabellarius_queue::{NoPlaces, SendingPeriod};
@@ -721,6 +721,23 @@ async fn a_suppressed_recipient_is_refused_with_the_reason_and_the_others_procee
     assert_eq!(queued.recipients, [to[0], to[2]]);
     assert_eq!(queued.suppressed, [GONE]);
     assert!(desk.site.noted.lock().unwrap().is_empty(), "twice");
+}
+
+/// What the application learns of an unsubscribe: it has no end to wait for.
+#[tokio::test]
+async fn a_recipient_who_unsubscribed_is_refused_without_an_end() {
+    let (_scratch, desk) = desk("unsubscribed").await;
+    let said = named([UNSUBSCRIBED, "a@elsewhere.example"].map(str::to_owned));
+    let heard = desk.submit(&format!("{said}DATA\r\n{MESSAGE}.\r\n")).await;
+    assert_eq!(
+        heard.lines[1],
+        "550 5.7.1 The Suppression list of this identity has this recipient (unsubscribed)"
+    );
+    let [queued] = &heard.queued[..] else {
+        panic!("{heard:?}");
+    };
+    assert_eq!(queued.recipients, ["a@elsewhere.example"]);
+    assert_eq!(queued.suppressed, [UNSUBSCRIBED]);
 }
 
 /// Each way a transaction without a message stored ends.

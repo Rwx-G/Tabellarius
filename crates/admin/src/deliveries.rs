@@ -23,8 +23,8 @@ use tabellarius_identity::SuppressionPeriod;
 use tabellarius_queue::{
     Answer, AnsweredCommand, AppliedPolicy, Attempt, BounceReport, DeliveryEvent, DeliveryHistory,
     DeliveryStatus, DeliveryStep, DeliverySummary, Downgrade, HistoryPosition, HistoryQuery,
-    PolicyMode, Protection, QueueError, Reply, Source, SuppressedBy, TlsFailure, read_delivery,
-    search_history,
+    PolicyMode, Protection, QueueError, Reply, Source, SuppressedBy, TlsFailure, UnsubscribeWay,
+    read_delivery, search_history,
 };
 use tabellarius_types::actor::{Actor, Origin};
 use tabellarius_types::address_key::AddressKey;
@@ -121,7 +121,7 @@ pub struct DeliveryMessageView {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "step", rename_all = "kebab-case")]
 pub enum DeliveryStepView {
-    /// It stands elsewhere since.
+    /// It stands elsewhere since, or its recipient unsubscribed.
     Event(Box<DeliveryEventView>),
     /// An attempt went to a server, or was kept from one.
     Attempt(Box<DeliveryAttemptView>),
@@ -130,7 +130,7 @@ pub enum DeliveryStepView {
 /// An event of a Delivery record.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeliveryEventView {
-    /// The name of where it stands since.
+    /// The name of where it stands since, or of what its recipient did.
     pub status: String,
     /// When (UTC Unix milliseconds).
     pub at_unix_ms: i64,
@@ -317,7 +317,8 @@ pub struct DeliveryReportView {
 pub struct SuppressedByView {
     /// The name of its cause.
     pub cause: String,
-    /// The Delivery record of the failure that made it, which may be gone.
+    /// The Delivery record of the failure that made it, or of the message by which
+    /// the recipient unsubscribed. It may be gone.
     pub delivery: String,
     /// Until when it counted (UTC Unix milliseconds); none for one without an end.
     pub expires_at_unix_ms: Option<i64>,
@@ -446,9 +447,11 @@ impl DeliveryEventView {
             }
             _ => {
                 let suppressed = detail.suppressed_by.map(|by| by.message());
-                let suppressed = suppressed.map(|cause| CauseView::of(cause, false));
+                let unsubscribed = detail.unsubscribed_by.map(UnsubscribeWay::message);
+                let own = suppressed.or(unsubscribed);
+                let own = own.map(|cause| CauseView::of(cause, false));
                 let reported = reported.map(|cause| CauseView::of(cause, true));
-                (reported.or(suppressed).or(cause), None)
+                (reported.or(own).or(cause), None)
             }
         };
         Self {

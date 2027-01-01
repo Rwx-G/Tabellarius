@@ -25,6 +25,7 @@ use crate::message::{
 use crate::outbound_message::DamagedRow;
 use crate::outbound_ops::{self, ExpireOutbound, FinishAttempt, PruneOutbound, SubmitOutbound};
 use crate::suppressed::{self, EndSuppressed, PruneSuppressed, RecordSuppressed};
+use crate::unsubscribes::{self, RecordUnsubscribe};
 use crate::{attempts, fallbacks, policies, sending_counts, sql};
 
 /// The table of the records, which their positions are allocated from.
@@ -226,6 +227,8 @@ pub enum QueueOp {
     EndSuppressed(EndSuppressed),
     /// Variant 11.
     PruneSuppressed(PruneSuppressed),
+    /// Variant 12.
+    RecordUnsubscribe(RecordUnsubscribe),
 }
 
 /// The family owning the messages in transit.
@@ -293,6 +296,8 @@ impl OpFamily for QueueFamily {
         // As `ExpireOutbound`.
         variant(10, "EndSuppressed", StorageEffect::DoesNotGrow),
         variant(11, "PruneSuppressed", StorageEffect::DoesNotGrow),
+        // It takes room, but whoever asked for no more mail is heard all the same.
+        variant(12, "RecordUnsubscribe", StorageEffect::DoesNotGrow),
     ];
     const TABLES: &'static [Table] = &[
         // `body` is `id` while the record is open, and `NULL` after: the
@@ -382,8 +387,8 @@ impl OpFamily for QueueFamily {
             outbound_ops::EVENTS,
             PersonalData::Metadata,
             LifecycleEvent::OutboundMessageClosed,
-            "the ops of the attempts for a pruned message and of its bounces, with what the \
-             receivers answered",
+            "the ops of the attempts for a pruned message, of its bounces and of the \
+             recipients who unsubscribed by it, with what the receivers answered",
         ),
         attempts::ATTEMPTS_LIFECYCLE,
         sending_counts::COUNTS_LIFECYCLE,
@@ -427,6 +432,7 @@ impl OpFamily for QueueFamily {
             QueueOp::RecordSuppressed(_) => 9,
             QueueOp::EndSuppressed(_) => 10,
             QueueOp::PruneSuppressed(_) => 11,
+            QueueOp::RecordUnsubscribe(_) => 12,
         }
     }
 
@@ -443,6 +449,7 @@ impl OpFamily for QueueFamily {
             QueueOp::RecordSuppressed(payload) => encode_payload(payload),
             QueueOp::EndSuppressed(payload) => encode_payload(payload),
             QueueOp::PruneSuppressed(payload) => encode_payload(payload),
+            QueueOp::RecordUnsubscribe(payload) => encode_payload(payload),
         }
     }
 
@@ -463,6 +470,7 @@ impl OpFamily for QueueFamily {
             (9, 1) => decode_payload(payload).map(QueueOp::RecordSuppressed),
             (10, 1) => decode_payload(payload).map(QueueOp::EndSuppressed),
             (11, 1) => decode_payload(payload).map(QueueOp::PruneSuppressed),
+            (12, 1) => decode_payload(payload).map(QueueOp::RecordUnsubscribe),
             _ => Err(CodecError::UnknownVariant { variant, version }),
         }
     }
@@ -501,7 +509,8 @@ impl OpFamily for QueueFamily {
             | QueueOp::ExpireOutbound(_)
             | QueueOp::PruneOutbound(_)
             | QueueOp::EndSuppressed(_)
-            | QueueOp::PruneSuppressed(_)) => op,
+            | QueueOp::PruneSuppressed(_)
+            | QueueOp::RecordUnsubscribe(_)) => op,
         })
     }
 
@@ -518,6 +527,7 @@ impl OpFamily for QueueFamily {
             QueueOp::RecordSuppressed(record) => suppressed::apply_record(record, tx),
             QueueOp::EndSuppressed(end) => suppressed::apply_end(end, tx),
             QueueOp::PruneSuppressed(prune) => suppressed::apply_prune(*prune, tx),
+            QueueOp::RecordUnsubscribe(unsubscribe) => unsubscribe.apply(tx),
         }
     }
 
@@ -595,6 +605,7 @@ impl OpFamily for QueueFamily {
             of_inbound,
             outbound_ops::golden_samples(),
             bounces::golden_samples(),
+            unsubscribes::golden_samples(),
         ]
         .concat()
     }

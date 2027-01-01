@@ -131,11 +131,12 @@ pub(crate) struct Submitting {
     excused: usize,
 }
 
-/// A recipient at another server that may be written to, unless its identity may
-/// not.
+/// A recipient that may be written to, unless its identity may not.
 struct Named {
     address: String,
     key: AddressKey,
+    /// Whether it is in a domain of this server.
+    is_local: bool,
 }
 
 /// Where a sign-in is.
@@ -586,24 +587,27 @@ impl Session {
         if mail.is_some_and(|mail| mail.recipients.contains(&key)) {
             return Turn::Reply(Reply::RECIPIENT_TAKEN);
         }
-        // The directory knows better than a list what is here: another server had
-        // the domain when it said that the address is none.
-        if is_local {
-            return self.take_recipient(address, key);
-        }
-        self.policy.named = Some(Named { address, key });
+        self.policy.named = Some(Named {
+            address,
+            key,
+            is_local,
+        });
         Turn::Wait
     }
 
     /// Takes the recipient `named`, unless the Suppression list of the identity
     /// has it or the message is full.
     async fn settle_recipient(&mut self, named: Named) -> Turn {
-        let Named { address, key } = named;
+        let Named {
+            address,
+            key,
+            is_local,
+        } = named;
         let server = Arc::clone(&self.policy.server);
         let Some(Transaction { mail, .. }) = &self.transaction else {
             return Turn::Reply(Reply::OUT_OF_ORDER);
         };
-        match server.site.suppression(mail.id, &key).await {
+        match server.site.suppression(mail.id, &key, is_local).await {
             Ok(None) => self.take_recipient(address, key),
             Ok(Some(by)) => self.refuse_suppressed(address, key, by),
             Err(SuppressionUnread) => self.defer_recipient(Reply::RECIPIENT_NOT_NOW),
@@ -684,6 +688,7 @@ impl Session {
         let submission = Submission {
             id: id.clone(),
             identity: mail.id,
+            kind: mail.identity.kind,
             limits: mail.identity.attributes.limits,
             peer: self.policy.peer.clone(),
             hello: hello.map_or_else(String::new, |hello| hello.name.clone()),
