@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tabellarius_store::test_families::test_master_keys;
@@ -34,7 +35,11 @@ impl Scratch {
         registry: Registry,
         intents: IntentRegistry,
     ) -> Self {
-        let root = parent.join(format!("tabellarius-smtp-{name}-{}", std::process::id()));
+        // A test that opens several may have the one before still closing.
+        static OPENED: AtomicUsize = AtomicUsize::new(0);
+        let number = OPENED.fetch_add(1, Ordering::Relaxed);
+        let process = std::process::id();
+        let root = parent.join(format!("tabellarius-smtp-{name}-{process}-{number}"));
         let _ = fs::remove_dir_all(&root);
         let data = root.join("data");
         fs::create_dir_all(&data).expect("a data directory");
