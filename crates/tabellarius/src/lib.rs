@@ -33,6 +33,7 @@ mod admin_client;
 mod admin_socket;
 mod command_line;
 mod content;
+mod delivery_reports;
 mod dns_status;
 mod exit_status;
 mod imap;
@@ -86,8 +87,8 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use tabellarius_admin::{
-    AccountChange, AuditVerification, ClockStatus, IssuedLink, MessageName, MessagePlace,
-    MetricQuery, MistakeQuery, OutboundCheck, OutboundEnabling, RejectionSearch,
+    AccountChange, AuditVerification, ClockStatus, DeliverySearch, IssuedLink, MessageName,
+    MessagePlace, MetricQuery, MistakeQuery, OutboundCheck, OutboundEnabling, RejectionSearch,
     SendingIdentityAddition, SendingIdentityChange, ShadowSample, SuppressionSearch,
 };
 use tabellarius_identity::LimitsAsked;
@@ -98,10 +99,10 @@ use crate::admin_client::{AdminClient, ClientError, OneLine};
 use crate::command_line::{
     AccountCommand, AdminCommand, AdminOptions, AlertsCommand, AliasCommand, AppPasswordCommand,
     AuditCommand, BounceKeyCommand, CertificatesCommand, ClockCommand, Command, CommandLine,
-    ConfigCommand, DkimCommand, DnsCommand, DomainCommand, HolderCommand, HolderOptions,
-    HostNameCommand, KeysCommand, OfText, OutboundCommand, ReputationCommand, ReputationKeyCommand,
-    SendingCredentialCommand, SendingIdentityCommand, SendingLimitOptions, ShadowCommand,
-    SpamCommand, SpamTextCommand, SuppressionCommand,
+    ConfigCommand, DeliveryCommand, DeliveryOptions, DkimCommand, DnsCommand, DomainCommand,
+    HolderCommand, HolderOptions, HostNameCommand, KeysCommand, OfText, OutboundCommand,
+    ReputationCommand, ReputationKeyCommand, SendingCredentialCommand, SendingIdentityCommand,
+    SendingLimitOptions, ShadowCommand, SpamCommand, SpamTextCommand, SuppressionCommand,
 };
 use crate::prompt::{Interruptions, PromptError};
 use crate::registry::{InvalidRegistry, Registries};
@@ -272,6 +273,7 @@ fn administer(options: &AdminOptions) -> Result<(), Failed> {
         AdminCommand::SendingIdentity { command } => {
             administer_sending_identities(&server, command)
         }
+        AdminCommand::Delivery { command } => show_deliveries(&server, command),
         AdminCommand::Spam { command } => administer_spam(&server, command),
         AdminCommand::Shadow { command } => administer_shadow(&server, command),
         AdminCommand::Clock { command } => administer_clock(&server, command),
@@ -289,6 +291,47 @@ fn administer(options: &AdminOptions) -> Result<(), Failed> {
             }
             ReputationCommand::Key { command } => administer_reputation_keys(server, command),
         },
+    }
+}
+
+fn show_deliveries(server: &AdminClient, command: &DeliveryCommand) -> Result<(), Failed> {
+    match command {
+        DeliveryCommand::Search(options) => {
+            let DeliveryOptions {
+                identity,
+                identity_id,
+                recipient,
+                since,
+                until,
+                status,
+                after,
+            } = options;
+            let identity = match identity {
+                None => identity_id.map(|id| id.to_string()),
+                Some(name) => {
+                    let found = server.sending_identity_id(name)?;
+                    Some(found.ok_or_else(|| Failed {
+                        status: exit_status::FAILURE,
+                        problem: format!(
+                            "there is no Sending identity `{}`: --identity-id finds the records of a deleted one",
+                            OneLine(name)
+                        ),
+                    })?)
+                }
+            };
+            let found = server.deliveries(DeliverySearch {
+                identity,
+                recipient: recipient.clone(),
+                since_unix_ms: since.map(|since| since.0),
+                until_unix_ms: until.map(|until| until.0),
+                status: status.clone(),
+                after: after.clone(),
+            })?;
+            print(delivery_reports::Deliveries(&found))
+        }
+        DeliveryCommand::Show { id } => {
+            print(delivery_reports::DeliveryRecord(&server.delivery(*id)?))
+        }
     }
 }
 

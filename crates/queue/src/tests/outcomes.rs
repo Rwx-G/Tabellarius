@@ -505,23 +505,11 @@ async fn closed_records_slow_no_search() {
     };
     let [names_blob, named_blobs] = blob_reference_statements(inbound);
     let [names_outbound, named_outbound] = blob_reference_statements(outbound);
-    let searched = |filter: &str| {
-        format!(
-            "SELECT id FROM delivery_records WHERE {filter} (submitted_at, id) < (?1, ?2)
-             ORDER BY submitted_at DESC, id DESC LIMIT ?3"
-        )
-    };
-    let by_recipient = searched("recipient_key = ?4 AND");
-    let by_submitter = searched("origin = ?4 AND submitter = ?5 AND");
-    let by_time = searched("");
     let others = [
         ("a body", &*names_blob),
         ("the bodies", &*named_blobs),
         ("a body that leaves", &*names_outbound),
         ("the bodies that leave", &*named_outbound),
-        ("the history of a recipient", &*by_recipient),
-        ("the history of a submitter", &*by_submitter),
-        ("the history", &*by_time),
         (
             "the history by status",
             "SELECT count(*) FROM delivery_records WHERE status = ?1 AND status_at >= ?2",
@@ -559,14 +547,13 @@ async fn closed_records_slow_no_search() {
         ),
         (sql::PRUNE_MESSAGES, "outbound_messages_by_end (closed_at<?"),
         (
-            &by_recipient,
-            "delivery_records_by_recipient (recipient_key=?",
+            sql::HISTORY_OF_RECIPIENT,
+            "delivery_records_by_recipient (recipient_key=? AND submitted_at>? AND submitted_at<?)",
         ),
         (
-            &by_submitter,
-            "delivery_records_by_submitter (origin=? AND submitter=?",
+            sql::HISTORY_OF_SUBMITTER,
+            "delivery_records_by_submitter (origin=? AND submitter=? AND submitted_at>? AND submitted_at<?)",
         ),
-        (&by_time, "delivery_records_by_time ("),
         (
             sql::RECORDED_SINCE,
             "delivery_records_by_recipient (recipient_key=? AND submitted_at>? AND submitted_at<?)",
@@ -588,7 +575,11 @@ async fn closed_records_slow_no_search() {
             "delivery_records_by_status (status=? AND status_at>? AND status_at<?)",
         ),
         (
-            others[7].1,
+            sql::HISTORY,
+            "delivery_records_by_time (submitted_at>? AND submitted_at<?)",
+        ),
+        (
+            others[4].1,
             "delivery_records_by_status (status=? AND status_at>?)",
         ),
         (

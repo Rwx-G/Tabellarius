@@ -115,6 +115,42 @@ coded! {
     Suppressed = 9,
 }
 
+impl DeliveryStatus {
+    /// Its name, as people give and read it.
+    ///
+    /// ```
+    /// use tabellarius_queue::DeliveryStatus;
+    ///
+    /// assert_eq!(DeliveryStatus::BouncedSync.name(), "bounced-sync");
+    /// assert_eq!(DeliveryStatus::named("expired"), Some(DeliveryStatus::Expired));
+    /// assert_eq!(DeliveryStatus::named("gone"), None);
+    /// ```
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Submitted => "submitted",
+            Self::Queued => "queued",
+            Self::Deferred => "deferred",
+            Self::Delivered => "delivered",
+            Self::BouncedSync => "bounced-sync",
+            Self::Expired => "expired",
+            Self::Dropped => "dropped",
+            Self::BouncedAsync => "bounced-async",
+            Self::Suppressed => "suppressed",
+        }
+    }
+
+    /// The one of this name.
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|it| it.name() == name)
+    }
+
+    /// Those a record can have: a submission is only ever its first event.
+    pub fn of_records() -> impl Iterator<Item = Self> {
+        let all = Self::ALL.iter().copied();
+        all.filter(|it| *it != Self::Submitted)
+    }
+}
+
 coded! {
     /// What the receiver answered to.
     AnsweredCommand, "command":

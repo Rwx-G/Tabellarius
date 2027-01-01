@@ -20,6 +20,7 @@ mod audit;
 mod bounce_keys;
 mod certificates;
 mod clock;
+mod deliveries;
 mod dkim;
 mod domains;
 mod failure;
@@ -83,6 +84,12 @@ pub use certificates::{
     IssuanceState, NameLeftOut,
 };
 pub use clock::{ClockReset, ClockStatus};
+pub use deliveries::{
+    AnsweredTo, CauseView, DeliveryAnswerView, DeliveryAttemptView, DeliveryEventView,
+    DeliveryList, DeliveryMessageView, DeliveryPolicyView, DeliveryRecordView, DeliveryReportView,
+    DeliverySearch, DeliveryStepView, DeliveryView, PlaintextReason, ProtectionView,
+    SuppressedByView, TlsFailureView,
+};
 pub use dkim::{
     DkimConfirmation, DkimKeyChange, DkimKeyList, DkimKeyPage, DkimKeyView, DkimRecordView,
 };
@@ -241,6 +248,11 @@ pub const SENDING_SECRETS_SEGMENT: &str = "credentials";
 /// posted, which gives a [`SuppressionList`], and which a [`SuppressionRemoval`]
 /// deletes one recipient from.
 pub const SUPPRESSIONS_SEGMENT: &str = "suppressions";
+
+/// Where a [`DeliverySearch`] is posted, under [`API_PREFIX`], which gives a
+/// [`DeliveryList`]. A Delivery record is one segment below, its id, with its
+/// [`DeliveryRecordView`], one page of its steps at a time.
+pub const DELIVERY_RECORDS_PATH: &str = "/delivery-records";
 
 /// The segment below an account where a [`VerdictQuery`] is posted, which gives
 /// a [`VerdictList`]. What it looks for is in the body, not in a path that a
@@ -488,6 +500,11 @@ pub fn router(admin: Admin) -> Router {
         .route(
             &format!("{identity}/{SUPPRESSIONS_SEGMENT}"),
             post(suppressions::search).delete(suppressions::remove),
+        )
+        .route(DELIVERY_RECORDS_PATH, post(deliveries::search))
+        .route(
+            &format!("{DELIVERY_RECORDS_PATH}/{{id}}"),
+            get(deliveries::show),
         )
         .route(
             &format!("{account}/{SPAM_VERDICTS_SEGMENT}"),

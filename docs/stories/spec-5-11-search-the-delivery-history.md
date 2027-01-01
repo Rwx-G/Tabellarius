@@ -2,7 +2,7 @@
 title: 'Story 5.11: Search the Delivery history and read a decoded Delivery record'
 type: 'feature'
 created: '2026-12-31'
-status: 'ready-for-dev'
+status: done
 baseline_commit: 'c4bf4a1e'
 route: 'dispatch'
 review_loop_iteration: 0
@@ -83,14 +83,14 @@ context:
 ## Tasks & Acceptance
 
 **Execution:**
-- [ ] `crates/types` -- first, in a commit of its own that 5.12 uses: catalog, message codes, build step (`serde_json` of the workspace as build dependency); limits
-- [ ] `frontend/ui` -- the test on the shared file
-- [ ] `crates/queue` -- search, whole record, the rows of the decode table
-- [ ] `crates/audit` -- actions and target
-- [ ] `crates/admin`, `crates/tabellarius` -- routes, commands
-- [ ] tests -- each row of the matrix; each row of the decode table by an answer made from it; the query plan of every combination of filters; pages against a simple model, with inserts and prunes meanwhile; a page and the longest record fit the reply
-- [ ] `docs/operations/delivery-history.md` -- how to search and read; its table of answers is written from the constant, and a test compares them
-- [ ] `docs/security/threat-model.md`, `CHANGELOG.md`, spine AD-18 and AD-25
+- [x] `crates/types` -- first, in a commit of its own that 5.12 uses: catalog, message codes, build step (`serde_json` of the workspace as build dependency); limits
+- [x] `frontend/ui` -- the test on the shared file
+- [x] `crates/queue` -- search, whole record, the rows of the decode table
+- [x] `crates/audit` -- actions and target
+- [x] `crates/admin`, `crates/tabellarius` -- routes, commands
+- [x] tests -- each row of the matrix; each row of the decode table by an answer made from it; the query plan of every combination of filters; pages against a simple model, with inserts and prunes meanwhile; a page and the longest record fit the reply
+- [x] `docs/operations/delivery-history.md` -- how to search and read; its table of answers is written from the constant, and a test compares them
+- [x] `docs/security/threat-model.md`, `CHANGELOG.md`, spine AD-18 and AD-25
 
 **Acceptance Criteria:**
 - Given 1,000,000 records, when any filter is used, then a page comes within 1 second
@@ -99,9 +99,44 @@ context:
 
 ## Implementation Notes
 
+- **Where.** `crates/types/src/catalog.rs` (`CatalogMessage`), `crates/queue/src/history.rs` (`search_history`, `read_delivery`), `crates/queue/src/known_answers.rs` (the table, `Reply::cause`, `BounceReport::cause`), `crates/admin/src/deliveries.rs`, `crates/tabellarius/src/delivery_reports.rs`.
+- **Order of a record.** By event, not by the clock: the attempts of a try come before the first event that names it, so a clock that was set back mixes nothing. Attempts that no event names yet are last.
+- **Missing details** are said of a result that came from a server when no row of its try is there. They are written after the result, so they may be on their way. A try that ended before any server, for want of an MX record for one, has none to miss, and neither has one that reached no server: that cause does not tell whether one was asked.
+- **Three rates.** What a receiver says of the rate of one mailbox, of one sender to it (Microsoft 5.2.121) and of this server are three causes. The first alone is the cause `Rate` of 5.10, so nothing changes in what suppresses. A test holds each cause to the class its answer has.
+- **Left raw on purpose**, each documented by its receiver: codes whose page gives no single meaning or no words to tell them apart (Gmail 4.7.24 and 5.7.24, 4.7.26 for a failure of the DNS), and Microsoft 5.5.0, whose cause would say that there is no such mailbox while 5.10 does not count it as a dead address.
+- **Microsoft 5.4.1** ("Recipient address rejected: Access denied") puts nobody on a list, by a decision of 2027-01-01: it is given for other reasons too. Its sentence says that the address is probably none and that nobody was put on the list.
+- **A report has the cause of the code that counted** in `Judgment::of_report`, so the sentence and the Suppression list never disagree: a `5.1.1` a relay made up from another answer is no "no such mailbox".
+- **Suppressed.** The event shows the entry as it was then, with a message of the catalog for each `SuppressionCause`. The list as it is now is beside it.
+- **An answer is shown once.** An event has the answer of the last server of its try. The command leaves it out of the event when the last thing shown of that attempt has the same. An expiry has the answer of the last try too, and why it failed in `last_cause`.
+- **Measured** on 2027-01-01, release build, 1,000,000 records, every combination of filters: the slowest page took 11 ms. The test is in the tier `latency`.
+
 ## Spec Change Log
 
+| Date | Change | Why |
+|------|--------|-----|
+| 2027-01-01 | `show` gives a record in pages, and the command reads them all. The audit log has an entry for each | a week of attempts at several servers with the longest answers is more than `ADMIN_REPLY_MAX_BYTES` |
+| 2027-01-01 | The catalog takes sentences without a plural alone: the build refuses one | no message of the server needs one, and the rules of plurals would be code that nothing uses |
+| 2027-01-01 | `show` is recorded before the record is read, so an id that is not there has an entry too | nothing is read that the log does not have |
+| 2027-01-01 | A report that names no host has its own text and no cause | 5.10 takes its words for enough not to suppress, which costs nothing when wrong. A cause would have to say whose it is |
+
 ## Review Triage Log
+
+Independent review, 2027-01-01.
+
+| # | Finding | Verdict | What is done |
+|---|---|---|---|
+| 1 | The guide of the bounces has the output of a failed test between its tables | patch | Removed. The tests of both guides refuse a line of a table that is no row |
+| 2 | `show` says that the server was killed when it was not | patch, high | The words are that the details are not on record: not written yet, or lost when the server stopped. A try that reached no server misses nothing |
+| 3 | An expiry hides why the last try failed and never misses details, and its answer is there twice | patch | `last_cause` is beside the cause. It counts as the result of its try when no event before it does. An answer is shown once for each try |
+| 4 | A search for something rare gives one record a command, and "others follow" may be false | patch | The command goes on until it has as many as a page, or all. It says that there may be more |
+| 5 | Microsoft 5.2.121 is the limit of one sender, not of all | patch | A cause and a sentence of its own, `SenderRate` |
+| 6 | Gmail documents `421 5.7.32`, which is never explained | patch | The enhanced code alone explains an answer. What suppresses still asks that both codes agree, and so does the cause of a report |
+| 7 | The command that takes a recipient off fails for one that begins with `-` | patch | `--` comes before the arguments |
+| 8 | A first request with a place at or after now is not in the audit log | patch | Such a place is the beginning |
+| 9 | The guide is wrong about the time records are kept and about the case of letters | patch | Both as they are, in the guide of the bounces too |
+| 10 | The test of the filter that leads repeats the code | patch | It reads the plan of each combination |
+| 11 | No test looks for the recipients in the logs of the end-to-end run | patch | Each test of the tier `mail` that reads the history looks in the log and in the whole audit log |
+| 12 | The first run of the tier `mail` failed: `show` came between the result and the rows of its attempt, on a healthy server | patch | Point 2, seen for real. The rows are written when the attempt is over for every recipient of the message at that domain, so the gap can be many minutes with a slow server; the guide says so. The test waits until the record has the attempt. No other test reads the details of an attempt from a server that runs |
 
 ## Design Notes
 

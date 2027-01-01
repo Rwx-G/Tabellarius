@@ -199,8 +199,30 @@ fn mail_leaves_over_tls_and_without_and_each_recipient_has_its_answer() {
     let (status, metrics) = server.request("GET", "/metrics").expect("answered");
     assert_eq!(status, 200);
     assert!(metrics.contains("outbound_recipients"), "{metrics}");
+    let refused = &recipients[2];
+    let found = site.administer(&["delivery", "search", "--recipient", refused]);
+    assert_eq!(found.lines().count(), 1, "{found}");
+    assert!(found.contains("  bounced-sync  "), "{found}");
+    let id = found.split("  ").next().expect("an id");
+    // The servers of an attempt are written once it is over for every recipient,
+    // which is after the result of each.
+    let show = || site.administer(&["delivery", "show", id]);
+    wait_until("the record has the attempt", || {
+        show().contains("  attempt 1: ")
+    });
+    let shown = show();
+    assert!(!shown.contains("not on record"), "{shown}");
+    for says in [
+        "    connection: TLSv1.",
+        "    policy: none\n",
+        " to RCPT TO: 550 ",
+        "  bounced-sync after attempt 1\n",
+    ] {
+        assert!(shown.contains(says), "{says}: {shown}");
+    }
     // Which has no address either: `stop` looks.
     let log = server.stop() + &metrics;
+    super::bounced::assert_nobody_is_named(&site, &log, &recipients);
     for domain in [OVER_TLS, PLAIN, "sender", "refused@", "198.51.100"] {
         assert!(!log.contains(domain), "{domain}: {log}");
     }
@@ -546,12 +568,25 @@ fn an_address_another_server_calls_dead_is_refused_until_it_is_taken_off() {
             assert!(reply.starts_with(code), "{command}: {reply}");
         }
     });
+    let found = || site.administer(&["delivery", "search", "--status", "suppressed"]);
+    wait_until("the refusal is recorded", || found().contains(&name));
+    let found = found();
+    let id = found.split("  ").next().expect("an id");
+    let shown = site.administer(&["delivery", "show", id]);
+    for says in [
+        "message    none was taken for this recipient\n",
+        &format!("sending-identity suppression remove -- shop '{name}'\n"),
+        "  suppressed\n    by the Suppression list: invalid-address, ",
+    ] {
+        assert!(shown.contains(says), "{says}: {shown}");
+    }
     suppression("remove", &[&dead]);
     submit();
     wait_until("a new bounce adds it again", || {
         suppression("list", &[]).contains(&dead)
     });
-    server.stop();
+    let log = server.stop();
+    super::bounced::assert_nobody_is_named(&site, &log, &[dead]);
     let found = records(&site, 3);
     let statuses = found.iter().map(|(record, _)| record.status);
     let (failed, refused) = (DeliveryStatus::BouncedSync, DeliveryStatus::Suppressed);

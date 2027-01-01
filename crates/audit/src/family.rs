@@ -234,6 +234,11 @@ impl RecordEntry {
             Target::Clock => ("clock", "store".to_owned()),
             Target::BounceKeys => ("keys", "bounce".to_owned()),
             Target::SendingIdentity { id, name } => ("sending_identity", format!("{id} {name}")),
+            Target::DeliveryHistory(identity) => {
+                let of = identity.map_or_else(|| "all".to_owned(), |id| id.to_string());
+                ("delivery_history", of)
+            }
+            Target::DeliveryRecord(id) => ("delivery_record", id.to_string()),
         };
         let name = action.name().to_owned();
         let (old_value, new_value, weakens_security) = match action {
@@ -270,7 +275,9 @@ impl RecordEntry {
             | Action::ShadowLabelingOpen
             | Action::SendingIdentitySuspend
             | Action::SendingIdentityResume
-            | Action::SendingSuppressionListRead => (None, None, false),
+            | Action::SendingSuppressionListRead
+            | Action::DeliveryHistorySearch
+            | Action::DeliveryRecordRead => (None, None, false),
             Action::ShadowSampleRead { messages } => {
                 (None, Some(format!("up to {messages} messages")), false)
             }

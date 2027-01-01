@@ -437,6 +437,11 @@ pub enum Action {
         /// The Delivery record of the failure that put it there.
         delivery: DeliveryId,
     },
+    /// The Delivery history was searched. The entry does not say for what, but for
+    /// the identity its [`Target::DeliveryHistory`] has.
+    DeliveryHistorySearch,
+    /// A Delivery record was opened.
+    DeliveryRecordRead,
     /// Another key signs the bounce tokens.
     BounceKeyRotate {
         /// The version of the one that signed before.
@@ -502,6 +507,8 @@ impl Action {
             Action::DkimKeyImport { .. } => "domain.dkim.import",
             Action::SendingSuppressionListRead => "sending_identity.suppression.read",
             Action::SendingSuppressionRemove { .. } => "sending_identity.suppression.remove",
+            Action::DeliveryHistorySearch => "delivery_history.search",
+            Action::DeliveryRecordRead => "delivery_record.read",
             Action::BounceKeyRotate { .. } => "bounce_key.rotate",
         }
     }
@@ -535,6 +542,11 @@ pub enum Target {
         /// Its name, which another may have later.
         name: SendingIdentityName,
     },
+    /// The Delivery history: that of one Sending identity, which may be gone, or
+    /// all of it.
+    DeliveryHistory(Option<SendingIdentityId>),
+    /// A Delivery record.
+    DeliveryRecord(DeliveryId),
 }
 
 /// The op recording that `action` was done to `target`, for a batch of
