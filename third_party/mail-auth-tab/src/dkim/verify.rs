@@ -373,9 +373,9 @@ impl<'x> AuthenticatedMessage<'x> {
     }
 }
 
-/// Whether the field written `written` has `name`: the blanks before its colon
-/// are no part of it.
-fn is_name_of(written: &[u8], name: &[u8]) -> bool {
+/// Whether the field written `written` has `name`, as a verifier looks for those a
+/// signature names: the blanks before its colon are no part of it.
+pub fn is_name_of(written: &[u8], name: &[u8]) -> bool {
     let end = written.iter().rposition(|ch| !is_header_whitespace(*ch));
     let written = written.get(..end.map_or(0, |end| end + 1));
     written.is_some_and(|written| name.eq_ignore_ascii_case(written))
