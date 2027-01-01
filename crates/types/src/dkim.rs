@@ -100,7 +100,9 @@ impl Selector {
     /// domain, which [`Selector::record_name`] looks at.
     pub fn parse(text: &str) -> Result<Self, InvalidSelector> {
         if text.len() > DomainName::MAX_LEN
-            || text.split('.').any(|label| check_label(label, is_of_a_host).is_err())
+            || text
+                .split('.')
+                .any(|label| check_label(label, is_of_a_host).is_err())
         {
             return Err(InvalidSelector);
         }

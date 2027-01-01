@@ -40,6 +40,9 @@
 #           names its own client while it is a Trusted relay. Three clients
 #           at addresses of the form of the Internet are taken, told to come
 #           back and refused, by their name and by the list knot stands for.
+#           Mail of the server leaves for two peers, one with TLS and one
+#           without: each recipient has the answer it was given, and a kill
+#           during the deliveries loses nothing.
 #   imap    imaptest, the tester of Dovecot, runs each of its scripts against
 #           the server, then many clients at once: in one Mailbox, as they
 #           are, with QRESYNC, and with stops to compare what they know, then

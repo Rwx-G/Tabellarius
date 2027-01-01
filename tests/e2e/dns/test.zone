@@ -12,6 +12,9 @@
 ; `refuses` and `sets-aside` say what to do with mail that is not theirs.
 ; `mailer` is the client of `run.sh mail` whose name leads back, and `codes` the
 ; domain it sends for.
+; `over-tls` and `plain` are the domains the two peer MTAs take mail for from the
+; server of `run.sh mail`, at addresses of a range of the documentation: no mail
+; leaves for a private one.
 ; `dane` is an alias of a host with TLSA records, which are behind an alias
 ; too. Those of `dane-bogus` are in the zone that does not validate, those of
 ; `dane-lost` below a delegation nobody answers for.
@@ -53,6 +56,10 @@ _dmarc.refuses    TXT   "v=DMARC1; p=reject"
 _dmarc.sets-aside TXT   "v=DMARC1; p=quarantine"
 mailer    AAAA 2002:c000:200:1::81
 codes     TXT  "v=spf1 a:mailer.test -all"
+over-tls  MX   10 mx.over-tls
+mx.over-tls A  198.51.100.125
+plain     MX   10 mx.plain
+mx.plain  A    198.51.100.126
 dane      CNAME dane-host
 dane-host A    192.0.2.60
 _25._tcp.dane-host  CNAME _dane
