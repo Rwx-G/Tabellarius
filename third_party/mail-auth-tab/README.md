@@ -52,6 +52,7 @@ Deletions alone: the lines kept are those of upstream.
 - DMARC: a name of the tree walk that has no answer does not end it. The result is a `temperror`, as upstream has it and RFC 9989 asks, and `DmarcOutput::policy_of_others` says what the records of the other names ask for unless the author domain itself passed. Upstream says nothing of them, so that a subdomain whose nameserver is dead gets past the `sp=reject` of its organization. `record_names` gives the names of the walk.
 - `Limits::signed_header_bytes`: past that many bytes of the header, a signature or an ARC chain is not checked, which is a `temperror`.
 - `MessageStream::max_dkim_signatures` and `MessageStream::whole_body`. The second has a signature with `l=` checked against the whole body: one that leaves a part out fails. The body is hashed once for each kind of hash, and not once for each length a stranger wrote.
+- `DomainKey::verify_bytes`: whether the record of a key verifies a signature of any text.
 - `src/utf8.rs` without `unsafe`, and the size of an RSA key read without the `unstable` feature of `aws-lc-rs`.
 - The name of the crate in the examples of its documentation, and the resolver of its tests.
 - `resources/spf/basic.yml` has addresses for the names of the test that counts lookups, which found nothing before. `resources/spf/void.yml` is ours, as are `tests/`: the vectors of RFC 9989 of spike S6, the resolver and the streams.

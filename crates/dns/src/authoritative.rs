@@ -1,5 +1,5 @@
 //! What each authoritative nameserver of a zone says of the TXT records of a
-//! name (AD-16, AD-29).
+//! name (AD-16, AD-29), and whether they are the record of a DKIM key.
 //!
 //! The nameservers of the host may keep an answer for as long as its TTL
 //! says, and a zone reaches its own nameservers one after the other. Whoever
@@ -16,6 +16,11 @@ use std::sync::Arc;
 use hickory_resolver::lookup::Lookup;
 use hickory_resolver::net::{DnsError, NetError};
 use hickory_resolver::proto::rr::{Name, RData, RecordType};
+use mail_auth_tab::crypto::{Algorithm, CryptoError};
+use mail_auth_tab::dkim::{DkimError, DomainKey};
+use mail_auth_tab::dns::TxtRecordParser;
+use tabellarius_crypto::DkimProbe;
+use tabellarius_types::dkim::DkimKeyType;
 use tabellarius_types::limits::{
     DNS_ALIASES_MAX, DNS_AUTHORITATIVE_DEADLINE, DNS_AUTHORITATIVE_SERVERS_MAX,
     DNS_TXT_CHARACTERS_MAX, DNS_TXT_RECORDS_MAX,
@@ -29,37 +34,93 @@ use crate::service::{Dns, OwnCaches, complete};
 /// The addresses of one nameserver that are asked.
 const ADDRESSES_MAX: usize = 4;
 
-/// What the nameservers of a zone say of the TXT records of a name.
+/// What the nameservers of a zone say of the TXT records of a name. `T` is
+/// what is made of the records of one of them.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PublishedText {
+pub struct PublishedText<T = Vec<String>> {
     /// The name the records are at: the one asked, or where its aliases lead
     /// once every nameserver has them.
     pub name: String,
     /// What each nameserver says, in the order of their names. One whose
     /// addresses do not agree is there once for each thing they say.
-    pub servers: Vec<ServerText>,
+    pub servers: Vec<ServerText<T>>,
 }
 
 /// What one nameserver says.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ServerText {
+pub struct ServerText<T = Vec<String>> {
     /// Its name.
     pub server: String,
     /// It.
-    pub says: ServerSays,
+    pub says: ServerSays<T>,
 }
 
 /// What a nameserver says of the TXT records of a name.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum ServerSays {
-    /// These, or none: each cut to [`DNS_TXT_CHARACTERS_MAX`], and to
-    /// [`DNS_TXT_RECORDS_MAX`] of them, the one looked for among them when the
-    /// server has it.
-    Values(Vec<String>),
+pub enum ServerSays<T = Vec<String>> {
+    /// What it has. When texts are asked for, they are cut to
+    /// [`DNS_TXT_CHARACTERS_MAX`] each, and to [`DNS_TXT_RECORDS_MAX`] of them,
+    /// the one looked for among them when the server has it.
+    Values(T),
     /// That the name is an alias of another.
     Alias(String),
     /// Nothing, and why.
     Silent(String),
+}
+
+/// What a nameserver has where the record of a DKIM key is to be.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DkimRecordFound {
+    /// One record, under which the key verifies.
+    Right,
+    /// No TXT record.
+    Missing,
+    /// So many TXT records: a receiver takes whichever it likes (RFC 6376,
+    /// section 3.6.2.2).
+    Several(usize),
+    /// One record, under which the key does not verify.
+    Wrong {
+        /// What is wrong with it.
+        problem: &'static str,
+        /// Its text, cut to [`DNS_TXT_CHARACTERS_MAX`].
+        text: String,
+    },
+}
+
+impl DkimRecordFound {
+    /// What `texts`, the whole TXT records of a name, are to the key that made
+    /// `probe`: a receiver would find the same, whatever a DNS provider made of
+    /// the spaces and the order.
+    fn of(texts: &[Vec<u8>], probe: &DkimProbe) -> Self {
+        let text = match texts {
+            [] => return Self::Missing,
+            [text] => text,
+            several => return Self::Several(several.len()),
+        };
+        let algorithm = match probe.key_type() {
+            DkimKeyType::Ed25519 => Algorithm::Ed25519Sha256,
+            DkimKeyType::Rsa => Algorithm::RsaSha256,
+        };
+        let verified = DomainKey::parse(text)
+            .and_then(|key| key.verify_bytes(probe.signed(), probe.signature(), algorithm));
+        let problem = match verified {
+            Ok(()) => return Self::Right,
+            Err(mail_auth_tab::Error::Crypto(CryptoError::FailedVerification)) => {
+                "it has another key, or a part of this one"
+            }
+            Err(mail_auth_tab::Error::Crypto(CryptoError::IncompatibleAlgorithms)) => {
+                "it is for a key of another type"
+            }
+            Err(mail_auth_tab::Error::Dkim(DkimError::PublicKeyRevoked)) => {
+                "it has no key, which revokes the selector"
+            }
+            Err(_) => "it is no record of a DKIM key",
+        };
+        Self::Wrong {
+            problem,
+            text: told(text),
+        }
+    }
 }
 
 impl Dns {
@@ -72,13 +133,38 @@ impl Dns {
         name: &str,
         value: &str,
     ) -> Result<PublishedText, String> {
-        let asked = self.follow(name, value);
-        tokio::time::timeout(DNS_AUTHORITATIVE_DEADLINE, asked)
+        let value = value.as_bytes().to_vec();
+        self.published(name, Arc::new(move |texts| values(texts, &value)))
+            .await
+    }
+
+    /// Asks each authoritative nameserver of the zone of `name`, a complete
+    /// name in ASCII form, whether it has the record of the DKIM key that made
+    /// `probe` there, as [`Dns::published_text`] asks for texts.
+    pub async fn published_dkim_record(
+        self: &Arc<Self>,
+        name: &str,
+        probe: DkimProbe,
+    ) -> Result<PublishedText<DkimRecordFound>, String> {
+        let read = move |texts: Vec<Vec<u8>>| DkimRecordFound::of(&texts, &probe);
+        self.published(name, Arc::new(read)).await
+    }
+
+    async fn published<T: Clone + Ord + Send + 'static>(
+        self: &Arc<Self>,
+        name: &str,
+        read: Read<T>,
+    ) -> Result<PublishedText<T>, String> {
+        tokio::time::timeout(DNS_AUTHORITATIVE_DEADLINE, self.follow(name, read))
             .await
             .unwrap_or_else(|_| Err("the nameservers take too long".to_owned()))
     }
 
-    async fn follow(self: &Arc<Self>, name: &str, value: &str) -> Result<PublishedText, String> {
+    async fn follow<T: Clone + Ord + Send + 'static>(
+        self: &Arc<Self>,
+        name: &str,
+        read: Read<T>,
+    ) -> Result<PublishedText<T>, String> {
         let mut name = complete(name)?;
         let caches = self.with_own_caches();
         for _ in 0..=DNS_ALIASES_MAX {
@@ -86,7 +172,7 @@ impl Dns {
             let question = Question {
                 name: name.clone(),
                 zone,
-                value: value.to_owned(),
+                read: Arc::clone(&read),
             };
             let question = Arc::new(question);
             let mut asked = JoinSet::new();
@@ -107,7 +193,7 @@ impl Dns {
                 name = complete(target)?;
                 continue;
             }
-            let of_server = |(server, says): (String, BTreeSet<ServerSays>)| {
+            let of_server = |(server, says): (String, BTreeSet<ServerSays<T>>)| {
                 says.into_iter().map(move |says| ServerText {
                     server: server.clone(),
                     says,
@@ -122,13 +208,28 @@ impl Dns {
     }
 }
 
+/// What is made of the TXT records a nameserver has, each whole.
+type Read<T> = Arc<dyn Fn(Vec<Vec<u8>>) -> T + Send + Sync>;
+
+/// `texts` as they are told, `value` among them when it is there, however many
+/// there are.
+fn values(mut texts: Vec<Vec<u8>>, value: &[u8]) -> Vec<String> {
+    texts.sort_by_key(|text| text != value);
+    let mut values: Vec<String> = texts
+        .iter()
+        .take(DNS_TXT_RECORDS_MAX)
+        .map(|text| told(text))
+        .collect();
+    values.sort();
+    values
+}
+
 /// What a nameserver is asked.
-struct Question {
+struct Question<T> {
     name: Name,
     /// The zone that holds the name.
     zone: Name,
-    /// The text looked for.
-    value: String,
+    read: Read<T>,
 }
 
 /// A nameserver with its addresses, or why it has none.
@@ -225,10 +326,10 @@ async fn records(
 /// What a nameserver answers `question` at each of its `addresses`. One address
 /// that gives no answer does not count while another gives one: a host may
 /// have no way to the addresses of one family.
-async fn ask(
+async fn ask<T: Ord + Send + 'static>(
     addresses: Result<Vec<IpAddr>, String>,
-    question: Arc<Question>,
-) -> BTreeSet<ServerSays> {
+    question: Arc<Question<T>>,
+) -> BTreeSet<ServerSays<T>> {
     let addresses = match addresses {
         Ok(addresses) => addresses,
         Err(reason) => return BTreeSet::from([ServerSays::Silent(reason)]),
@@ -255,8 +356,8 @@ async fn ask(
     said
 }
 
-async fn ask_address(address: IpAddr, question: &Question) -> Result<ServerSays, String> {
-    let Question { name, zone, value } = question;
+async fn ask_address<T>(address: IpAddr, question: &Question<T>) -> Result<ServerSays<T>, String> {
+    let Question { name, zone, read } = question;
     let server = authoritative(address).map_err(|error| error.to_string())?;
     // The alias first: the resolver would look for its target at this server,
     // which may know nothing of it.
@@ -273,16 +374,7 @@ async fn ask_address(address: IpAddr, question: &Question) -> Result<ServerSays,
         RData::TXT(text) => Some(text.txt_data.concat()),
         _ => None,
     });
-    let mut texts: Vec<Vec<u8>> = texts.collect();
-    // The one looked for stays, however many there are.
-    texts.sort_by_key(|text| text != value.as_bytes());
-    let mut values: Vec<String> = texts
-        .iter()
-        .take(DNS_TXT_RECORDS_MAX)
-        .map(|text| told(text))
-        .collect();
-    values.sort();
-    Ok(ServerSays::Values(values))
+    Ok(ServerSays::Values(read(texts.collect())))
 }
 
 /// What is said of a server that has nothing of the zone.

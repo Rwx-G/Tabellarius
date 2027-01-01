@@ -108,6 +108,21 @@ impl DomainKey {
         (self.f & R_MULTIPLE_RECORDS) != 0
     }
 
+    /// Verifies `signature`, made with `algorithm`, over `input`: a text that
+    /// is no message, to find out whether the record holds the key that signs.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`VerifyingKey::verify_bytes`].
+    pub fn verify_bytes(
+        &self,
+        input: &[u8],
+        signature: &[u8],
+        algorithm: Algorithm,
+    ) -> crate::Result<()> {
+        self.p.verify_bytes(input, signature, algorithm)
+    }
+
     pub(crate) fn verify<'a>(
         &self,
         headers: &mut dyn Iterator<Item = (&'a [u8], &'a [u8])>,

@@ -90,6 +90,8 @@
 //! [`Dns::published_text`] asks each authoritative nameserver of a zone by
 //! itself, through resolvers without a cache that last one question. It tells
 //! what a server has, and nothing about whether that is true.
+//! [`Dns::published_dkim_record`] asks them whether they have the record of a
+//! DKIM key, which a signature made with it shows, and not the text.
 //!
 //! # The reputation services
 //!
@@ -131,12 +133,14 @@ mod short;
 
 pub use addresses::LookupError;
 pub use answer::{Absence, Answer, Found};
-pub use authoritative::{PublishedText, ServerSays, ServerText};
+pub use authoritative::{DkimRecordFound, PublishedText, ServerSays, ServerText};
 pub use blocklist::{Blocklist, BlocklistAnswer, TestResult, Unusable, self_test};
 pub use dane::{Dane, TlsaRecords, Undecided};
 pub use hickory_resolver::proto::rr::{RData, RecordType, rdata};
 pub use reputation::{Question, reversed};
 pub use resolver::{TrustAnchor, TrustAnchorError};
 pub use service::{Dns, OwnCaches, Settings, Status, Validation};
+/// What the record of a DKIM key is recognized by ([`Dns::published_dkim_record`]).
+pub use tabellarius_crypto::DkimProbe;
 /// What a file is asked about by ([`Question::File`]).
 pub use tabellarius_crypto::{FileDigest, FileHasher};
