@@ -45,7 +45,9 @@
 #           Mail of the server leaves for two peers, one with TLS and one
 #           without: each recipient has the answer it was given, and a kill
 #           during the deliveries loses nothing. What an application
-#           submits on port 587 reaches an account and one of the peers.
+#           submits on port 587 reaches an account and one of the peers. Mail
+#           of a Hosted domain whose keys are published has a signature of
+#           each, which dkimpy passes.
 #   imap    imaptest, the tester of Dovecot, runs each of its scripts against
 #           the server, then many clients at once: in one Mailbox, as they
 #           are, with QRESYNC, and with stops to compare what they know, then

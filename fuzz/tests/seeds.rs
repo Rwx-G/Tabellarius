@@ -52,6 +52,7 @@ use tabellarius_directory::{DirectoryFamily, RESERVED_LOCAL_PARTS, Step};
 use tabellarius_fetch::{InvalidPolicy, Policy, PolicyId};
 use tabellarius_fuzz::recipients::{Answer, expected, resolved};
 use tabellarius_fuzz::sent;
+use tabellarius_fuzz::signed;
 use tabellarius_fuzz::strict_reader::{Event, assert_read_strictly};
 use tabellarius_fuzz::vfs::{DatabaseFiles, NOTES_ROWS, checkpointed, notes_database, sealed_page};
 use tabellarius_fuzz::{
@@ -1744,6 +1745,57 @@ fn dkim_key_seeds() -> BTreeMap<String, Vec<u8>> {
     wanted
 }
 
+/// What a header and a body may look like that a signature covers.
+fn dkim_signed_seeds() -> BTreeMap<String, Vec<u8>> {
+    let seeds = [
+        (
+            "plain",
+            "From: ann@example.org\r\nSubject: a\r\n\r\nHello\r\n",
+        ),
+        ("no-body", "From: ann@example.org\r\n"),
+        ("no-line-end", "From: ann@example.org"),
+        ("empty-body", "From: ann@example.org\r\n\r\n"),
+        (
+            "blank-lines-at-the-end",
+            "From: ann@example.org\r\n\r\na \t b \r\n\r\n \r\n",
+        ),
+        (
+            "no-last-line-end",
+            "From: ann@example.org\r\n\r\na\r\n..\r\nb",
+        ),
+        (
+            "folded",
+            "From: Ann\r\n\t <ann@example.org>\r\nSubject:\r\n a \t b \r\n\t\r\nTo:\r\n\r\na\r\n",
+        ),
+        (
+            "repeated",
+            "From: a\r\nTo: b\r\nFROM: c\r\nList-Id: d\r\nlist-id: e\r\nX: f\r\n\r\ng\r\n",
+        ),
+        (
+            "blanks-before-the-colon",
+            "From \t: ann@example.org\r\nSubject : a\r\nFr om: b\r\n\r\nc\r\n",
+        ),
+        (
+            "eight-bit",
+            "From: \u{e9}@example.org\r\nSubject: \u{1f4ee}\u{a0}\u{c}a\u{b}\0\r\n\r\n\u{c}\u{e9}\u{b} \r\n",
+        ),
+        (
+            "signed-by-another-badly",
+            "DKIM-Signature: v=2; d=example.net\r\nFrom: a\r\n\r\nb\r\n",
+        ),
+        (
+            "signed-by-another",
+            "DKIM-Signature: v=1; a=rsa-sha256; d=example.net; s=a; h=from; bh=; b=\r\nFrom: a\r\n\r\nb\r\n",
+        ),
+    ];
+    let wanted = named(seeds.map(|(name, message)| (name, message.into())));
+    for (name, message) in &wanted {
+        assert_eq!(signed::as_lines(message), *message, "{name}");
+        assert!(signed::is_header_of_fields(message), "{name}");
+    }
+    wanted
+}
+
 /// The mail fixtures of `mime`, and its hostile messages just past the
 /// limits, where a small change goes either way.
 fn mime_seeds() -> BTreeMap<String, Vec<u8>> {
@@ -2101,6 +2153,7 @@ fn seeds_and_fixtures_mean_what_the_targets_expect() {
     derived_seeds("delivery_report", &report_seeds());
     derived_seeds("bounce_token", &bounce_token_seeds());
     derived_seeds("dkim_key", &dkim_key_seeds());
+    derived_seeds("dkim_signed", &dkim_signed_seeds());
     derived_seeds("file_kind", &file_kind_seeds());
     derived_seeds("archive", &archive_seeds());
     derived_seeds("html", &html_seeds());

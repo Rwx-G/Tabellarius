@@ -1,8 +1,9 @@
 # Peer MTA of the e2e harness: Postfix in the foreground, accepting relay
 # from the harness network, and mail for two domains, which it throws away: it
-# refuses one recipient of them and puts another one off. Its log goes to
-# standard output, and to a file a test may read: it holds the dialogues with
-# the server under test. Three things are not as they come:
+# refuses one recipient of them and puts another one off. The mail of a third one
+# goes to verify.py, which writes what dkimpy makes of its signatures. Its log
+# goes to standard output, and to a file a test may read: it holds the dialogues
+# with the server under test. Three things are not as they come:
 # - it uses TLS where it is offered, and tells who gave it a message to who
 #   offers to hear it, each time over a new connection;
 # - what cannot be relayed now is tried again each second;
@@ -14,7 +15,8 @@ RUN set -eu; \
     echo "postfix postfix/main_mailer_type select Internet Site" | debconf-set-selections; \
     echo "postfix postfix/mailname string peer.test" | debconf-set-selections; \
     apt-get update; \
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends postfix; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        postfix python3-dkim python3-dnspython python3-nacl; \
     rm -rf /var/lib/apt/lists/*; \
     postconf -e \
         myhostname=peer.test \
@@ -36,10 +38,13 @@ RUN set -eu; \
         smtpd_forbid_bare_newline=normalize \
         smtpd_forbid_bare_newline_exclusions= \
         cleanup_replace_stray_cr_lf=no; \
+    postconf -e "transport_maps=inline:{ {verified@over-tls.test=dkim:} }"; \
+    postconf -M "dkim/unix=dkim unix - n n - - pipe user=nobody argv=/usr/local/bin/verify.py /var/log/peer/dkim.log"; \
     postconf -F '*/*/chroot = n'
+COPY --chmod=755 verify.py /usr/local/bin/
 
 EXPOSE 25
 # `may` offers TLS with the certificate the package made, `none` does not.
 ENV PEER_LOG=/var/log/peer/mail.log PEER_TLS=may
 HEALTHCHECK --interval=1s --timeout=2s --retries=60 CMD postfix status
-CMD ["sh", "-c", "postconf -e maillog_file=$PEER_LOG smtpd_tls_security_level=$PEER_TLS && touch $PEER_LOG && { tail -n +1 -F $PEER_LOG & } && exec postfix start-fg"]
+CMD ["sh", "-c", "postconf -e maillog_file=$PEER_LOG smtpd_tls_security_level=$PEER_TLS && touch $PEER_LOG /var/log/peer/dkim.log && chmod 666 /var/log/peer/dkim.log && { tail -n +1 -F $PEER_LOG & } && exec postfix start-fg"]

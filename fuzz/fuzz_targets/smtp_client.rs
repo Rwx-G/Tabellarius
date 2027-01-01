@@ -17,8 +17,8 @@ use libfuzzer_sys::fuzz_target;
 use tabellarius_fuzz::{StreamInput, master_keys, runtime, scratch_dir};
 use tabellarius_queue::{Answer, Notify, OriginalRecipient, Protection, Reply, TlsRequirement};
 use tabellarius_smtp::outbound::{
-    ClientSession, Deadline, Failure, NotOpened, Opening, Outgoing, Receiver, Transaction, Verdict,
-    decide,
+    ClientSession, Deadline, Failure, NotOpened, Opening, Outgoing, Receiver, Transaction,
+    Unsigned, Verdict, decide,
 };
 use tabellarius_store::{Registry, Store};
 use tabellarius_tls::{ClientTls, PolicyText};
@@ -82,7 +82,7 @@ fn client() -> &'static Client {
         ];
         Client {
             runtime,
-            message: Outgoing {
+            message: Outgoing::unsigned(Unsigned {
                 return_path: Some("sender@example.org".into()),
                 recipients: addresses.map(receiver).into(),
                 head: Vec::new(),
@@ -91,7 +91,7 @@ fn client() -> &'static Client {
                 has_utf8_header: false,
                 returned: None,
                 id: Some("a+b"),
-            },
+            }),
             tls: ClientTls::new(Arc::new(PolicyText::default), Arc::new(SystemClock)),
             _store: store,
         }

@@ -7,7 +7,8 @@
 ; `nomail` takes no mail.
 ; `mx` and `bare` are names of the server under test that gets certificates
 ; from `pebble` or `brief`, and `club` a Hosted domain of it; `bare` has no `content`
-; below it. `late` is another Hosted domain of it, on two nameservers.
+; below it. `late` is another Hosted domain of it, on two nameservers, and the
+; domain of the author of the mail that leaves signed.
 ; `letters` is the Hosted domain whose mail the peer MTA relays to `post`.
 ; `refuses` and `sets-aside` say what to do with mail that is not theirs.
 ; `mailer` is the client of `run.sh mail` whose name leads back, and `codes` the
