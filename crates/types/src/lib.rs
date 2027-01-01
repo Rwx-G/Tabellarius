@@ -9,6 +9,7 @@ pub mod address_key;
 pub mod alert;
 pub mod bounce;
 pub mod clock;
+pub mod dkim;
 pub mod egress;
 pub mod family;
 pub mod host;
