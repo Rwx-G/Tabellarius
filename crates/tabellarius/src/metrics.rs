@@ -13,7 +13,10 @@ use prometheus_client::registry::Registry;
 use tabellarius_auth::{LimitedBy, Protocol};
 use tabellarius_delivery::Reception;
 use tabellarius_imap::Event as ImapEvent;
-use tabellarius_queue::{Answer as DeliveryAnswer, AttemptResult, Downgrade, OwnCause, Protection};
+use tabellarius_queue::{
+    Answer as DeliveryAnswer, AppliedPolicy, AttemptDetail, AttemptResult, Downgrade, OwnCause,
+    PolicyMode, Protection,
+};
 use tabellarius_sandbox::Answer;
 use tabellarius_smtp::outbound::{Event as OutboundEvent, Signatures};
 use tabellarius_smtp::{Event, Guesses, SubmissionEvent};
@@ -152,7 +155,11 @@ const fn own_cause_name(cause: OwnCause) -> &'static str {
         OwnCause::Utf8Missing => "utf8_missing",
         OwnCause::Internal => "internal",
         OwnCause::LineEnds => "line_ends",
+        OwnCause::MtaStsUnmet => "mta_sts_unmet",
+        OwnCause::MtaStsUnknown => "mta_sts_unknown",
         OwnCause::DkimKeysUnusable => "dkim_keys_unusable",
+        OwnCause::DaneUnmet => "dane_unmet",
+        OwnCause::DaneUnknown => "dane_unknown",
     }
 }
 
@@ -174,6 +181,27 @@ const fn protection_name(protection: &Protection) -> &'static str {
         Protection::Plaintext(Downgrade::NoExtensions) => "plaintext_no_extensions",
         Protection::Tls { .. } => "tls",
         Protection::Failed { .. } => "tls_failed",
+    }
+}
+
+/// The name of `policy`, which held for a mail server, in the metrics.
+const fn policy_name(policy: &AppliedPolicy) -> &'static str {
+    match policy {
+        AppliedPolicy::None => "none",
+        AppliedPolicy::MtaSts { mode, .. } => match mode {
+            PolicyMode::Testing => "mta_sts_testing",
+            PolicyMode::Enforce => "mta_sts_enforce",
+        },
+        AppliedPolicy::Dane { .. } => "dane",
+    }
+}
+
+/// The name of what of TLS failed at a mail server, in the metrics: that of the
+/// reports of RFC 8460 where there is one.
+fn tls_result_name(detail: &AttemptDetail) -> &'static str {
+    match &detail.failure {
+        None => "no-failure",
+        Some(failure) => failure.kind.report_name().unwrap_or("local"),
     }
 }
 
@@ -330,6 +358,10 @@ pub(crate) struct Metrics {
     outbound_attempts: Family<[(&'static str, &'static str); 1], Counter>,
     /// The messages that left, by how many DKIM signatures they had.
     outbound_signatures: Family<[(&'static str, &'static str); 1], Counter>,
+    /// The servers, by the policy that held for them and what failed of TLS.
+    outbound_tls_results: Family<[(&'static str, &'static str); 2], Counter>,
+    /// The policies that are applied and not kept.
+    outbound_policies_not_kept: Counter,
     /// The attempts that panicked.
     outbound_panics: Counter,
     /// The connections to mail servers that are open.
@@ -518,6 +550,18 @@ impl Metrics {
             "Messages made ready for an attempt to deliver, by how many DKIM signatures they have, without those passed on for others",
             outbound_signatures.clone(),
         );
+        let outbound_tls_results = Family::default();
+        registry.register(
+            "outbound_tls_results",
+            "Mail servers the attempts went to or were kept from, by the policy of the domain and what of TLS failed",
+            outbound_tls_results.clone(),
+        );
+        let outbound_policies_not_kept = Counter::default();
+        registry.register(
+            "outbound_policies_not_kept",
+            "MTA-STS policies that were applied and may be forgotten at the next start",
+            outbound_policies_not_kept.clone(),
+        );
         let outbound_panics = Counter::default();
         registry.register(
             "outbound_panics",
@@ -574,6 +618,8 @@ impl Metrics {
             outbound_failures,
             outbound_attempts,
             outbound_signatures,
+            outbound_tls_results,
+            outbound_policies_not_kept,
             outbound_panics,
             outbound_connections,
             outbound_waiting,
@@ -728,6 +774,16 @@ impl Metrics {
                 let outcome = ("outcome", signatures_name(signatures));
                 self.outbound_signatures.get_or_create(&[outcome]).inc();
             }
+            OutboundEvent::Judged(detail) => {
+                let policy = ("policy", policy_name(&detail.policy));
+                let result = ("result", tls_result_name(detail));
+                self.outbound_tls_results
+                    .get_or_create(&[policy, result])
+                    .inc();
+            }
+            OutboundEvent::PolicyNotKept => {
+                self.outbound_policies_not_kept.inc();
+            }
             OutboundEvent::Panicked => {
                 self.outbound_panics.inc();
             }
@@ -804,6 +860,7 @@ impl Metrics {
 
 #[cfg(test)]
 mod tests {
+    use tabellarius_queue::{TlsFailure, TlsFailureKind};
     use tabellarius_sandbox::Unknown;
 
     use super::*;
@@ -954,6 +1011,52 @@ mod tests {
             metrics.count_outbound(OutboundEvent::Signed(signatures));
         };
         assert_counted_under_their_names("outbound_signatures", "outcome", Signatures::ALL, count);
+    }
+
+    #[test]
+    fn each_server_is_counted_by_its_policy_and_what_of_tls_failed() {
+        let metrics = Metrics::new();
+        let of_mode = |&mode: &PolicyMode| AppliedPolicy::MtaSts {
+            domain: "example.net".to_owned(),
+            id: "1".to_owned(),
+            mode,
+        };
+        let policies: Vec<_> = PolicyMode::ALL
+            .iter()
+            .map(of_mode)
+            .chain([
+                AppliedPolicy::None,
+                AppliedPolicy::dane("mx.example.net", std::iter::empty()),
+            ])
+            .collect();
+        let failures: Vec<_> = TlsFailureKind::ALL
+            .iter()
+            .map(|&kind| Some(TlsFailure::new(kind, "of mx.example.net")))
+            .chain([None])
+            .collect();
+        for policy in &policies {
+            for failure in &failures {
+                let detail = AttemptDetail {
+                    mx: "mx.example.net".to_owned(),
+                    address: None,
+                    source: None,
+                    protection: Protection::Undecided,
+                    policy: policy.clone(),
+                    failure: failure.clone(),
+                    policy_failure: None,
+                    answer: None,
+                };
+                metrics.count_outbound(OutboundEvent::Judged(&detail));
+            }
+        }
+        metrics.count_outbound(OutboundEvent::PolicyNotKept);
+        let text = metrics.exposed();
+        let of = |name: &str| text.lines().filter(|line| line.starts_with(name)).count();
+        // No two of them share a name.
+        let results = of("tabellarius_outbound_tls_results_total{");
+        assert_eq!(results, policies.len() * failures.len(), "{text}");
+        assert_eq!(of("tabellarius_outbound_policies_not_kept_total 1"), 1);
+        assert!(!text.contains("example.net"));
     }
 
     #[test]

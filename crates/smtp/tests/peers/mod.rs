@@ -8,8 +8,13 @@ use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+use tabellarius_crypto::{SigningKey, SigningKeyType};
 use tabellarius_dns::rdata::MX;
-use tabellarius_dns::{Absence, Answer as Dns, Found, HostAddresses, RData};
+use tabellarius_dns::{Absence, Answer as Dns, Dane, Found, HostAddresses, RData, Undecided};
+use tabellarius_fetch::{
+    Failure, FailureKind, Found as Applied, KeepError, KeptPolicy, Policy, PolicyId,
+};
 use tabellarius_identity::DkimKeys;
 use tabellarius_queue::{
     Attempt, DeliveryRecord, DeliveryStatus, Envelope, Findings, Outbound, OutboundMessage,
@@ -20,11 +25,15 @@ use tabellarius_smtp::outbound::{Delivery, Event, Network, Signer, Site, Sources
 use tabellarius_store::{
     DatabaseName, IntentRegistry, JOURNAL_COMMIT_INTERVAL, KeyringFamily, Registry, SequenceFamily,
 };
-use tabellarius_tls::{Accepted, Certificates, ClientTls, PolicyText, ServerTls, Serves};
+use tabellarius_tls::{
+    Accepted, Certificate, Certificates, ClientTls, PolicyText, ServerTls, Serves, TrustAnchors,
+    TrustAnchorsError,
+};
 use tabellarius_types::actor::{Actor, Principal};
 use tabellarius_types::alert::NoAlerts;
 use tabellarius_types::host::DomainName;
 use tabellarius_types::id::{AllocatedId, DeliveryId, SendingIdentityId};
+use tabellarius_types::mta_sts::MtaStsMode;
 use tabellarius_types::peer::OriginalClient;
 use tabellarius_types::{Clock, ManualClock, SystemClock};
 use tokio::io::{
@@ -33,11 +42,14 @@ use tokio::io::{
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::certificate::issue;
+use crate::certificate::{Held, issue_with, pem};
 use crate::scratch::Scratch;
 
 /// The name of this server.
 pub const MAIL_HOST: &str = "mail.example.org";
+const YEAR_2000_UNIX_MS: i64 = 946_684_800_000;
+/// The name a server of somebody else has its certificate by.
+const PEER_HOST: &str = "unrelated.example.net";
 /// What the rule of a peer is asked for the greeting, and for the end of a
 /// message.
 pub const CONNECT: &str = "CONNECT";
@@ -136,17 +148,82 @@ impl Peer {
     }
 }
 
+/// The DER form of the certificate `pem`.
+pub fn der(pem: &str) -> Vec<u8> {
+    let lines = pem.lines().filter(|line| !line.starts_with('-'));
+    let digits = lines.flat_map(str::bytes).filter(|&byte| byte != b'=');
+    let (mut bytes, mut bits, mut count) = (Vec::new(), 0_u32, 0);
+    for digit in digits {
+        let value = match digit {
+            b'A'..=b'Z' => digit - b'A',
+            b'a'..=b'z' => digit - b'a' + 26,
+            b'0'..=b'9' => digit - b'0' + 52,
+            b'+' => 62,
+            _ => 63,
+        };
+        bits = bits << 6 | u32::from(value);
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            bytes.push(u8::try_from(bits >> count & 0xff).expect("a byte"));
+        }
+    }
+    bytes
+}
+
 /// A server of TLS with a certificate nobody vouches for.
 pub fn works() -> Tls {
+    shows("unrelated.example.net", |_| ()).0
+}
+
+/// A server of TLS with a certificate for `host` and the one of the authority
+/// that vouches for it, whose DER form comes with it.
+pub fn shows_chain(host: &str) -> (Tls, Vec<u8>) {
+    let (certificate, authority) = issue_below(&name(host));
+    (serves(certificate), authority)
+}
+
+/// A certificate for `name` with that of the authority that vouches for it,
+/// whose DER form comes with it.
+fn issue_below(name: &DomainName) -> (Certificate, Vec<u8>) {
+    let authority_key = KeyPair::generate().expect("generated");
+    let mut authority = CertificateParams::new(vec![]).expect("no name");
+    authority.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let of_authority = authority.self_signed(&authority_key).expect("signed");
+    let key = Arc::new(SigningKey::generate(SigningKeyType::EcdsaP256).expect("generated"));
+    let params = CertificateParams::new(vec![name.as_str().to_owned()]).expect("a name");
+    let issuer = Issuer::from_params(&authority, &authority_key);
+    let signed = params.signed_by(&Held(key.clone()), &issuer);
+    let chain = pem(signed.expect("signed").der()) + &pem(of_authority.der());
+    let certificate = Certificate::from_chain(chain.as_bytes(), key, std::slice::from_ref(name));
+    (certificate.expect("accepted"), of_authority.der().to_vec())
+}
+
+/// A server of TLS with a certificate for `host`, which vouches for itself, and
+/// its PEM form. `change` makes it another one.
+pub fn shows(host: &str, change: impl FnOnce(&mut CertificateParams)) -> (Tls, String) {
+    let (certificate, pem) = issue_with(&name(host), change);
+    (serves(certificate), pem)
+}
+
+fn serves(certificate: Certificate) -> Tls {
     let certificates = Arc::new(Certificates::default());
-    let host = name("unrelated.example.net");
-    certificates.replace([(host.clone(), issue(&host).0)]);
-    let policy = Arc::new(PolicyText::default);
-    Tls::Works(Arc::new(ServerTls::new(
-        policy,
-        Arc::new(SystemClock),
-        certificates,
-    )))
+    // Whatever name it is asked for.
+    certificates.replace([(name(PEER_HOST), certificate)]);
+    // It shows one whose time is over by now, too.
+    let clock = Arc::new(ManualClock::new(YEAR_2000_UNIX_MS));
+    let tls = ServerTls::new(Arc::new(PolicyText::default), clock, certificates);
+    Tls::Works(Arc::new(tls))
+}
+
+/// What a policy lookup of a test finds.
+#[derive(Clone)]
+enum Asked {
+    Found(Applied),
+    /// The policy that is kept cannot be read.
+    Unreadable,
+    /// It does not come, until the test says another thing.
+    Nothing,
 }
 
 /// What was said over one connection.
@@ -169,6 +246,38 @@ impl Conversation {
     }
 }
 
+/// What is found for a domain that has no policy.
+pub fn none_found() -> Applied {
+    Applied {
+        policy: None,
+        failure: None,
+        not_kept: None,
+        unread: None,
+    }
+}
+
+/// The policy of a domain that was not had.
+pub fn not_had(kind: FailureKind) -> Applied {
+    Applied {
+        failure: Some(Failure {
+            kind,
+            reason: "a reason".to_owned(),
+        }),
+        ..none_found()
+    }
+}
+
+/// A policy of `mode` for `hosts`.
+pub fn policy(mode: MtaStsMode, hosts: &[&str]) -> KeptPolicy {
+    let hosts: String = hosts.iter().map(|host| format!("mx: {host}\n")).collect();
+    let text = format!("version: STSv1\nmode: {mode}\n{hosts}max_age: 604800\n");
+    KeptPolicy {
+        id: PolicyId::parse("1").expect("an id"),
+        policy: Policy::parse(text.as_bytes()).expect("a policy"),
+        fetched_at_unix_ms: SystemClock.now_unix_ms(),
+    }
+}
+
 /// How the network answers a connection.
 #[derive(Clone)]
 enum Host {
@@ -183,6 +292,14 @@ enum Host {
 struct World {
     mail: BTreeMap<String, Dns>,
     addresses: BTreeMap<String, HostAddresses>,
+    /// The end of the aliases of a domain.
+    ends: BTreeMap<String, String>,
+    dane: BTreeMap<String, Result<Dane, Undecided>>,
+    policies: BTreeMap<String, Asked>,
+    /// The domains whose policy was asked for, and the hosts whose TLSA records
+    /// were.
+    asked: Vec<String>,
+    authorities: Option<TrustAnchors>,
     /// How many more times the DNS answers for the servers of a domain.
     lookups: BTreeMap<String, usize>,
     hosts: BTreeMap<IpAddr, Host>,
@@ -214,6 +331,33 @@ impl Net {
             RData::MX(MX::new(preference, server.parse().expect("a name")))
         });
         self.mail(domain, Dns::Insecure(Found::Records(records.collect())));
+    }
+
+    /// The same, proven by DNSSEC.
+    pub fn secure_mx(&self, domain: &str, servers: &[(u16, &str)]) {
+        self.mx(domain, servers);
+        let mut world = self.world();
+        if let Some(Dns::Insecure(found)) = world.mail.get(domain).cloned() {
+            world.mail.insert(domain.to_owned(), Dns::Secure(found));
+        }
+    }
+
+    /// Makes `domain` an alias of `end`.
+    pub fn alias(&self, domain: &str, end: &str) {
+        let (domain, end) = (domain.to_owned(), end.to_owned());
+        self.world().ends.insert(domain, end);
+    }
+
+    /// Has the DNS say `dane` of the TLSA records of `host`.
+    pub fn dane(&self, host: &str, dane: Result<Dane, Undecided>) {
+        self.world().dane.insert(host.to_owned(), dane);
+    }
+
+    /// How many times the policy of the domain `name` was asked for, or the TLSA
+    /// records of that host.
+    pub fn asked(&self, name: &str) -> usize {
+        let world = self.world();
+        world.asked.iter().filter(|asked| *asked == name).count()
     }
 
     /// Has the DNS answer `answer` for the servers of `domain`.
@@ -259,6 +403,38 @@ impl Net {
                 true
             }
         }
+    }
+
+    /// Gives `domain` a policy of `mode` for `hosts`.
+    pub fn policy(&self, domain: &str, mode: MtaStsMode, hosts: &[&str]) {
+        let found = Applied {
+            policy: Some(policy(mode, hosts)),
+            ..none_found()
+        };
+        self.found(domain, found);
+    }
+
+    /// Has the policy of `domain` be `found`.
+    pub fn found(&self, domain: &str, found: Applied) {
+        let found = Asked::Found(found);
+        self.world().policies.insert(domain.to_owned(), found);
+    }
+
+    /// Has the policy kept for `domain` be one that cannot be read.
+    pub fn unreadable(&self, domain: &str) {
+        let domain = domain.to_owned();
+        self.world().policies.insert(domain, Asked::Unreadable);
+    }
+
+    /// Has the policy of `domain` not come until another is said.
+    pub fn silent_policy(&self, domain: &str) {
+        let domain = domain.to_owned();
+        self.world().policies.insert(domain, Asked::Nothing);
+    }
+
+    /// Has the system trust `authorities`, or have none that can be read.
+    pub fn trust(&self, authorities: Option<TrustAnchors>) {
+        self.world().authorities = authorities;
     }
 
     pub fn peer(&self, address: IpAddr, peer: Peer) {
@@ -344,17 +520,58 @@ impl Network for Net {
         }
     }
 
-    async fn servers_of(&self, domain: &DomainName) -> Dns {
+    async fn servers_of(&self, domain: &DomainName) -> (Dns, String) {
         while !self.may_answer(domain) {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        let known = self.world().mail.get(domain.as_str()).cloned();
-        known.unwrap_or(Dns::Insecure(Found::Absent(Absence::Name)))
+        let world = self.world();
+        let known = world.mail.get(domain.as_str()).cloned();
+        let end = world.ends.get(domain.as_str()).cloned();
+        (
+            known.unwrap_or(Dns::Insecure(Found::Absent(Absence::Name))),
+            end.unwrap_or_else(|| domain.to_string()),
+        )
+    }
+
+    async fn dane(&self, host: &DomainName) -> Result<Dane, Undecided> {
+        let mut world = self.world();
+        world.asked.push(host.to_string());
+        if let Some(known) = world.dane.get(host.as_str()) {
+            return known.clone();
+        }
+        // Whether a host is signed is told by its addresses.
+        match world.addresses.get(host.as_str()) {
+            Some(HostAddresses {
+                found,
+                missing: Some(reason),
+            }) if found.is_empty() => Err(Undecided::Unavailable {
+                reason: reason.clone(),
+            }),
+            _ => Ok(Dane::DoesNotApply),
+        }
     }
 
     async fn addresses_of(&self, host: &DomainName) -> HostAddresses {
         let known = self.world().addresses.get(host.as_str()).cloned();
         known.unwrap_or_default()
+    }
+
+    async fn policy_of(&self, domain: &DomainName) -> Result<Arc<Applied>, KeepError> {
+        self.world().asked.push(domain.to_string());
+        loop {
+            match self.world().policies.get(domain.as_str()) {
+                None => return Ok(Arc::new(none_found())),
+                Some(Asked::Found(found)) => return Ok(Arc::new(found.clone())),
+                Some(Asked::Unreadable) => return Err(KeepError::new("damaged")),
+                Some(Asked::Nothing) => {}
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    async fn authorities(&self) -> Result<TrustAnchors, TrustAnchorsError> {
+        let known = self.world().authorities.clone();
+        known.ok_or(TrustAnchorsError::NoBundle(Vec::new()))
     }
 
     fn is_own(&self, address: IpAddr) -> bool {
@@ -401,7 +618,7 @@ async fn converse(
         Tls::None => {}
         Tls::Works(server) => {
             let serves = Serves::Smtp {
-                mail_host: &name("unrelated.example.net"),
+                mail_host: &name(PEER_HOST),
             };
             if let Ok(Accepted::Stream(stream)) = server.accept(stream, serves).await {
                 net.note(number, |heard| heard.is_over_tls = true);
@@ -651,6 +868,11 @@ impl Stage {
 
     /// Starts the worker, whose attempts have `patience` at a stop.
     pub fn deliver(&mut self, patience: Duration) {
+        self.deliver_over(self.net.clone(), patience);
+    }
+
+    /// The same over `network`, in place of that of the test.
+    pub fn deliver_over(&mut self, network: impl Network, patience: Duration) {
         let (is_on, sources) = (Arc::clone(&self.is_on), Arc::clone(&self.sources));
         let (hosted, counts) = (Arc::clone(&self.hosted), self.counts.clone());
         let site = Site {
@@ -673,7 +895,7 @@ impl Stage {
             Arc::clone(&self.outbound),
             Arc::clone(&clock),
             ClientTls::new(Arc::new(PolicyText::default), clock),
-            self.net.clone(),
+            network,
             site,
         );
         self.stop = CancellationToken::new();
@@ -750,6 +972,21 @@ impl Stage {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
         panic!("{number} was not tried at {count} addresses");
+    }
+
+    /// Ends the life of `number`, which waits, and returns its record.
+    pub async fn outlive(&self, number: u64) -> DeliveryRecord {
+        self.elapse(LIFE);
+        let now = self.clock.now_unix_ms();
+        loop {
+            let record = self.record(number).await;
+            if record.status != DeliveryStatus::Deferred {
+                return record;
+            }
+            let expired = self.outbound.expire(&self.scratch.store, now).await;
+            expired.expect("committed");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
     }
 
     /// Moves the clock on, and has the worker look.

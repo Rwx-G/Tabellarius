@@ -5,7 +5,7 @@ use std::fmt;
 use std::time::Duration;
 
 use tabellarius_types::host::DomainName;
-use tabellarius_types::limits::MTA_STS_MAX_AGE_MAX;
+use tabellarius_types::limits::{MTA_STS_MAX_AGE_MAX, MTA_STS_MX_MAX};
 use tabellarius_types::mta_sts::{MtaStsMode, VERSION};
 
 /// What may stand around a value.
@@ -81,6 +81,9 @@ pub enum InvalidPolicy {
     /// It names no host, and is not of the mode `none`.
     #[error("the policy names no mx")]
     NoMx,
+    /// It names more hosts than are read.
+    #[error("the policy has more than {MTA_STS_MX_MAX} mx")]
+    TooManyMx,
 }
 
 /// The hosts one `mx` of a policy stands for.
@@ -172,6 +175,7 @@ impl Policy {
                 "version" => _ = version.get_or_insert(value),
                 "mode" => _ = mode.get_or_insert(value),
                 "max_age" => _ = max_age.get_or_insert(value),
+                "mx" if mx.len() == MTA_STS_MX_MAX => return Err(InvalidPolicy::TooManyMx),
                 "mx" => mx.push(MxPattern::parse(value).ok_or(InvalidPolicy::Mx)?),
                 _ => {}
             }
@@ -349,6 +353,18 @@ mod tests {
         let policy = Policy::parse(b"version: STSv1\nmode: none\nmax_age: 60").expect("a policy");
         assert!(policy.mx().is_empty());
         assert_eq!(policy.decision(&host("mx.example.org")), Decision::NoPolicy);
+    }
+
+    #[test]
+    fn a_policy_names_a_bounded_number_of_hosts() {
+        let of = |count| {
+            let mx = "mx: a.example.org\n".repeat(count);
+            let document = format!("version: STSv1\nmode: enforce\nmax_age: 60\n{mx}");
+            Policy::parse(document.as_bytes())
+        };
+        let most = of(MTA_STS_MX_MAX).expect("a policy");
+        assert_eq!(most.mx().len(), MTA_STS_MX_MAX);
+        assert_eq!(of(MTA_STS_MX_MAX + 1), Err(InvalidPolicy::TooManyMx));
     }
 
     #[test]

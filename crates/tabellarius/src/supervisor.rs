@@ -36,17 +36,18 @@ use tabellarius_directory::{Directory, UsageHook};
 use tabellarius_dns::{Dns, TrustAnchor};
 use tabellarius_dnscheck::outbound::{Ipv6Site, Ipv6Watch};
 use tabellarius_dnscheck::{Lookup, Verifier, published_dkim_through};
+use tabellarius_fetch::{Fetcher, Policies};
 use tabellarius_http::SecureWeb;
 use tabellarius_identity::{DkimKeys, Identities};
-use tabellarius_queue::{Outbound, SendingCounts};
+use tabellarius_queue::{MtaStsPolicies, Outbound, SendingCounts};
 use tabellarius_sandbox::{Program, Role, Sandbox};
 use tabellarius_smtp::SubmissionServer;
-use tabellarius_smtp::outbound::{self as outbound_mail, Delivery, Internet};
+use tabellarius_smtp::outbound::{self as outbound_mail, Delivery, Internet, KeptInQueue};
 use tabellarius_spam::learning::Learner;
 use tabellarius_spam::reputation::{self, Reputation};
 use tabellarius_spam::{ClientChecks, SenderChecks};
 use tabellarius_store::{IntentRegistry, Registry, Store, StoreError};
-use tabellarius_tls::{Certificates, ClientTls, ServerTls};
+use tabellarius_tls::{Certificates, ClientTls, ServerTls, SharedAnchors};
 use tabellarius_types::alert::AlertSink;
 use tabellarius_types::egress;
 use tabellarius_types::host::HostSet;
@@ -672,12 +673,13 @@ impl Server {
         let mut serving = JoinSet::new();
         serving.spawn(service.run(admin_socket, stop.child_token(), patience.clone()));
         listeners.start(web, smtp, submission, imap, &mut serving, &stop);
+        let policies = Arc::new(MtaStsPolicies::default());
         let sent = Delivery::new(
             Arc::clone(store),
             Arc::clone(&outbound),
             Arc::clone(&self.clock),
             ClientTls::new(self.tls.source(), Arc::clone(&self.clock)),
-            Internet::new(Arc::clone(&dns)),
+            self.internet(store, &dns, &policies),
             self.outbound_site(&settings, &directory, &ipv6, Arc::clone(&signer)),
         );
         // Not a `job`, which a stop cuts: what a server took is committed.
@@ -693,6 +695,7 @@ impl Server {
                     auth: Arc::clone(&auth),
                     outbound,
                     sending_counts: Arc::clone(&sending_counts),
+                    policies,
                     history_retention: self.outbound.history_retention(),
                     expired: {
                         let metrics = Arc::clone(&self.metrics);
@@ -821,6 +824,23 @@ impl Server {
             background,
             refused_listeners,
         })
+    }
+
+    /// The other servers, whose policies `policies` keeps in `store`.
+    fn internet(
+        &self,
+        store: &Arc<Store>,
+        dns: &Arc<Dns>,
+        policies: &Arc<MtaStsPolicies>,
+    ) -> Internet {
+        let clock = || Arc::clone(&self.clock);
+        let fetcher = Fetcher::new(Arc::clone(dns), ClientTls::new(self.tls.source(), clock()));
+        let kept = Arc::new(KeptInQueue::new(Arc::clone(store), Arc::clone(policies)));
+        Internet::new(
+            Arc::clone(dns),
+            Policies::new(Arc::clone(dns), fetcher, kept, clock()),
+            SharedAnchors::of_system(clock()),
+        )
     }
 
     /// What the delivery of mail to other servers asks of this one.

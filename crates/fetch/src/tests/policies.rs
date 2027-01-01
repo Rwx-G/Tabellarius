@@ -12,10 +12,11 @@ use tabellarius_types::clock::milliseconds;
 use tabellarius_types::host::DomainName;
 use tabellarius_types::limits::{
     MTA_STS_FAILURE_MAX_CHARS, MTA_STS_FAILURES_MAX, MTA_STS_KEPT_MIN, MTA_STS_REFRESH_INTERVAL,
-    MTA_STS_RETRY_INTERVAL,
+    MTA_STS_REFRESHES_AT_ONCE, MTA_STS_RETRY_INTERVAL,
 };
+use tabellarius_types::mta_sts::MtaStsMode;
 
-use super::{AT, Net, Says, name};
+use super::{AT, Net, Says, address, name};
 use crate::client::Fetcher;
 use crate::kept::Failure;
 use crate::{Decision, FailureKind, Found, KeepError, Keeping, KeptPolicies, KeptPolicy, Policies};
@@ -32,6 +33,8 @@ struct Memory {
     reads: AtomicUsize,
     is_unreadable: AtomicBool,
     is_full: AtomicBool,
+    /// Takes its time to write.
+    is_slow: AtomicBool,
 }
 
 impl KeptPolicies for Memory {
@@ -47,6 +50,9 @@ impl KeptPolicies for Memory {
 
     fn write<'a>(&'a self, _: &'a DomainName, policy: &'a KeptPolicy) -> Keeping<'a, ()> {
         Box::pin(async {
+            while self.is_slow.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
             if self.is_full.load(Ordering::Relaxed) {
                 return Err(KeepError::new("full"));
             }
@@ -134,6 +140,12 @@ impl Site {
         self.policies.of(&name(DOMAIN)).await.expect("readable")
     }
 
+    async fn fetcher(&mut self) -> &mut Fetcher {
+        self.policies.refreshed().await;
+        let shared = Arc::get_mut(&mut self.policies.shared);
+        &mut shared.expect("nothing is fetched").fetcher
+    }
+
     /// What is decided of a host the policy does not name, and the kind of
     /// the failure.
     async fn decided(&self) -> (Decision, Option<FailureKind>) {
@@ -190,6 +202,24 @@ async fn another_id_has_the_policy_fetched_and_replaced() {
         assert_eq!(kept.expect("kept").id.as_str(), id);
     }
     assert_eq!(site.fetches(), 4);
+}
+
+/// Its server sends the whole answer as it is in the file.
+#[tokio::test]
+async fn the_policies_of_the_end_to_end_harness_are_read() {
+    let of_harness = |mode: &str| {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/e2e/policies");
+        let file = format!("{root}/{mode}/.well-known/mta-sts.txt");
+        Says::bytes(std::fs::read(file).expect("read"))
+    };
+    for mode in [MtaStsMode::Enforce, MtaStsMode::Testing] {
+        let site = Site::new("none", WEEK).await;
+        site.net.say(PAGE, of_harness(&mode.to_string()));
+        let found = site.find().await;
+        assert!(found.failure.is_none(), "{:?}", found.failure);
+        let kept = found.policy.as_ref().expect("a policy");
+        assert_eq!(kept.policy.mode(), mode);
+    }
 }
 
 /// A way a refresh fails: its name, what is told of it, and what brings it.
@@ -292,7 +322,7 @@ async fn a_refused_certificate_is_told_from_another_failure() {
     assert_eq!(site.decided().await, REFUSED);
     // The client trusts the authority of another network from now on.
     let stranger = Net::new(&[HOST]).await;
-    site.policies.fetcher.anchors_file = Some(stranger.anchors.clone());
+    site.fetcher().await.anchors_file = Some(stranger.anchors.clone());
     site.publish("2");
     let told = Some(FailureKind::Certificate);
     assert_eq!(site.decided().await, (Decision::Refused, told));
@@ -439,16 +469,16 @@ async fn a_fault_of_this_server_is_not_one_of_the_domain() {
     for fault in [&no_anchors as &dyn Fn(&mut Fetcher), &no_policy] {
         let told = Some(FailureKind::Local);
         let mut site = Site::new("enforce", WEEK).await;
-        fault(&mut site.policies.fetcher);
+        fault(site.fetcher().await);
         assert_eq!(site.decided().await, (Decision::Unknown, told));
 
         let mut site = Site::new("enforce", WEEK).await;
         assert_eq!(site.decided().await, REFUSED);
-        fault(&mut site.policies.fetcher);
+        fault(site.fetcher().await);
         site.publish("2");
         assert_eq!(site.decided().await, (Decision::Refused, told));
         // Repaired, it is over at once.
-        site.policies.fetcher = site.net.fetcher();
+        *site.fetcher().await = site.net.fetcher();
         assert_eq!(site.decided().await, REFUSED);
     }
 }
@@ -474,10 +504,86 @@ async fn a_policy_that_cannot_be_read_is_an_error() {
     let site = Site::new("enforce", WEEK).await;
     assert_eq!(site.decided().await, REFUSED);
     site.memory.is_unreadable.store(true, Ordering::Relaxed);
-    let error = site.policies.of(&name(DOMAIN)).await.expect_err("unread");
+    // Neither who cannot be fetched from, nor who says nothing of a policy,
+    // says that there was none.
+    for fail in 0..failures(&site).len() {
+        let (case, _, fail) = failures(&site).swap_remove(fail);
+        fail();
+        let error = site.policies.of(&name(DOMAIN)).await.expect_err(case);
+        assert_eq!(error.to_string(), "unreadable");
+        site.net.lead(HOST, &[&[super::PUBLIC]]);
+        site.publish("1");
+        site.clock().elapse(MTA_STS_RETRY_INTERVAL);
+    }
+    site.memory.is_unreadable.store(false, Ordering::Relaxed);
+    site.net.say(PAGE, Says::page(&document("enforce", WEEK)));
+    assert_eq!(site.decided().await, REFUSED);
+}
+
+#[tokio::test]
+async fn a_policy_that_cannot_be_read_is_replaced_by_the_one_there_is() {
+    let site = Site::new("enforce", WEEK).await;
+    assert_eq!(site.decided().await, REFUSED);
+    site.memory.is_unreadable.store(true, Ordering::Relaxed);
+    site.net.say(PAGE, Says::page(&document("testing", WEEK)));
+    let found = site.find().await;
+    assert_eq!(found.decision(&name("mx.example.net")), Decision::Reported);
+    let error = found.unread.as_ref().expect("told");
     assert_eq!(error.to_string(), "unreadable");
     site.memory.is_unreadable.store(false, Ordering::Relaxed);
+    site.answer(absent());
+    let found = site.find().await;
+    assert_eq!(found.decision(&name("mx.example.net")), Decision::Reported);
+    assert!(found.unread.is_none());
+}
+
+#[tokio::test]
+async fn a_policy_in_force_is_applied_while_the_next_one_is_fetched() {
+    let site = Site::new("enforce", WEEK).await;
     assert_eq!(site.decided().await, REFUSED);
+    site.publish("2");
+    site.net.say(PAGE, Says::hang(""));
+    for _ in 0..3 {
+        // Its host has a minute.
+        let found = tokio::time::timeout(Duration::from_secs(10), site.find());
+        let found = found.await.expect("soon");
+        assert_eq!(found.decision(&name("mx.example.net")), Decision::Refused);
+        assert!(found.failure.is_none());
+    }
+    assert_eq!(site.fetches(), 2, "one of each policy");
+}
+
+#[tokio::test]
+async fn a_policy_fetched_behind_another_that_is_not_kept_is_told() {
+    let site = Site::new("enforce", WEEK).await;
+    assert_eq!(site.decided().await, REFUSED);
+    site.publish("2");
+    site.memory.is_full.store(true, Ordering::Relaxed);
+    site.memory.is_slow.store(true, Ordering::Relaxed);
+    assert!(site.find().await.not_kept.is_none());
+    site.memory.is_slow.store(false, Ordering::Relaxed);
+    site.policies.refreshed().await;
+    site.answer(absent());
+    let error = site.find().await.not_kept.clone().expect("told");
+    assert_eq!(error.to_string(), "full");
+    assert!(site.find().await.not_kept.is_none(), "once");
+}
+
+#[tokio::test]
+async fn domains_with_a_policy_leave_turns_to_those_without() {
+    let site = Site::new("enforce", WEEK).await;
+    assert_eq!(site.decided().await, REFUSED);
+    site.publish("2");
+    site.net.state().silent.push(address("9.9.9.10"));
+    // The one policy of this memory is that of each.
+    for number in 0..=MTA_STS_REFRESHES_AT_ONCE {
+        let domain = format!("d{number}.example.net");
+        site.net
+            .lead(&format!("mta-sts.{domain}"), &[&["9.9.9.10"]]);
+        let found = site.policies.of(&name(&domain)).await.expect("readable");
+        assert!(found.policy.is_some());
+    }
+    assert_eq!(site.fetches(), 1 + MTA_STS_REFRESHES_AT_ONCE);
 }
 
 #[tokio::test]

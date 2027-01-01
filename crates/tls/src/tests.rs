@@ -146,7 +146,7 @@ pub(crate) fn issue(key: &Arc<SigningKey>, names: &[&str]) -> String {
     Authority::new().issue(key, names)
 }
 
-fn pem(der: &[u8]) -> String {
+pub(crate) fn pem(der: &[u8]) -> String {
     const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut text = "-----BEGIN CERTIFICATE-----\n".to_owned();
     for line in der.chunks(48) {

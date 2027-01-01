@@ -1,5 +1,6 @@
 //! Where each try went: the journal (AD-17) of the addresses an attempt to
-//! deliver connected to, or could not. A Delivery record says what became of a
+//! deliver connected to, or could not, and of the servers a policy of the domain
+//! kept it from. A Delivery record says what became of a
 //! message, and this how: a kill may lose a row, and no row decides anything.
 //!
 //! A row lives as long as the Delivery record it is of. It is in no op, so
@@ -11,23 +12,28 @@ use std::net::IpAddr;
 use serde::{Deserialize, Serialize};
 use tabellarius_store::{
     CodecError, DatabaseKind, JournalRows, JournalTable, Store, StoreError, TableLifecycle,
+    decode_payload,
 };
 use tabellarius_types::id::DeliveryId;
 use tabellarius_types::lifecycle::{
     DeletionHook, Lifecycle, LifecycleClass, LifecycleEvent, PersonalData, Retention,
 };
-use tabellarius_types::limits::OUTBOUND_ATTEMPTS_PER_PRUNE;
+use tabellarius_types::limits::{
+    DANE_RECORD_TEXT_MAX_CHARS, DANE_RECORDS_RECORDED_MAX, MTA_STS_FAILURE_MAX_CHARS,
+    OUTBOUND_ATTEMPTS_PER_PRUNE,
+};
+use tabellarius_types::text::one_line;
 
 use crate::inbound::{QUEUE, QueueError};
-use crate::message::versioned;
+use crate::message::{EnvelopeError, versioned};
 use crate::ops::{QueueFamily, QueueOpError, stored};
-use crate::outbound_message::{Answer, DamagedRow, coded, of_version};
+use crate::outbound_message::{Answer, DamagedRow, coded};
 use crate::sql;
 
 const ATTEMPTS: &str = "outbound_attempts";
 
-/// `try` is that of the event with the result, and `number` tells the addresses
-/// of one try apart, from 1. The first byte of `detail` says how to read the
+/// `try` is that of the event with the result, and `number` tells the rows of
+/// one try apart, from 1. The first byte of `detail` says how to read the
 /// others.
 pub(crate) const ATTEMPTS_TABLE: JournalTable = JournalTable {
     name: ATTEMPTS,
@@ -54,7 +60,7 @@ pub(crate) const ATTEMPTS_LIFECYCLE: TableLifecycle = TableLifecycle {
     residue: None,
 };
 
-const DETAIL_VERSION: u8 = 1;
+const DETAIL_VERSION: u8 = 2;
 
 coded! {
     /// Why a connection went on without TLS.
@@ -66,10 +72,145 @@ coded! {
 }
 
 coded! {
-    /// The policy of the domain that held for a connection.
-    AppliedPolicy, "policy":
+    /// How much a policy of a domain is held to.
+    PolicyMode, "mode of a policy":
+    /// What fails it is recorded, and the mail goes all the same.
+    Testing = 1,
+    /// Mail that fails it waits.
+    Enforce = 2,
+}
+
+/// The policy of the domain that held for a server.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AppliedPolicy {
     /// None: TLS is used where it is offered.
-    None = 1,
+    None,
+    /// An MTA-STS policy (RFC 8461).
+    MtaSts {
+        /// The domain that published it.
+        domain: String,
+        /// Its id.
+        id: String,
+        /// Its mode.
+        mode: PolicyMode,
+    },
+    /// The TLSA records of the server (RFC 7672).
+    Dane {
+        /// Their base domain: the server, or the end of its aliases.
+        base: String,
+        /// The records as text, as many and as much of each as
+        /// [`AppliedPolicy::dane`] keeps. None where they could not be told.
+        records: Vec<String>,
+    },
+}
+
+impl AppliedPolicy {
+    /// That of the `records` at `base`: [`DANE_RECORDS_RECORDED_MAX`] of them at
+    /// most, each cut to [`DANE_RECORD_TEXT_MAX_CHARS`].
+    pub fn dane(base: &str, records: impl Iterator<Item = String>) -> Self {
+        let kept = records.take(DANE_RECORDS_RECORDED_MAX);
+        let cut = |record: String| record.chars().take(DANE_RECORD_TEXT_MAX_CHARS).collect();
+        Self::Dane {
+            base: base.to_owned(),
+            records: kept.map(cut).collect(),
+        }
+    }
+}
+
+/// Does not show the domain.
+impl fmt::Debug for AppliedPolicy {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => formatter.write_str("None"),
+            Self::MtaSts { mode, .. } => formatter
+                .debug_struct("MtaSts")
+                .field("mode", mode)
+                .finish_non_exhaustive(),
+            Self::Dane { records, .. } => formatter
+                .debug_struct("Dane")
+                .field("records", &records.len())
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+coded! {
+    /// What was not as a policy asks, or why a policy was not had, as the
+    /// reports of TLS-RPT sort it (RFC 8460, section 4.3).
+    TlsFailureKind, "TLS failure":
+    /// The server offers no `STARTTLS`, or takes none.
+    StartTlsNotSupported = 1,
+    /// The certificate is for another name.
+    CertificateHostMismatch = 2,
+    /// The time of the certificate is over.
+    CertificateExpired = 3,
+    /// No authority this server trusts vouches for the certificate.
+    CertificateNotTrusted = 4,
+    /// Any other failure: the policy does not name the server, or the handshake
+    /// came to nothing.
+    ValidationFailure = 5,
+    /// The policy was not had from its host.
+    StsPolicyFetch = 6,
+    /// What its host has is no policy.
+    StsPolicyInvalid = 7,
+    /// The certificate of its host is refused.
+    StsWebpkiInvalid = 8,
+    /// A fault of this server, of which no report tells the domain.
+    Local = 9,
+    /// The server has TLSA records, of which none can be used.
+    TlsaInvalid = 10,
+    /// Whether the server has TLSA records cannot be told.
+    DnssecInvalid = 11,
+}
+
+impl TlsFailureKind {
+    /// Its name in a report; none for a fault of this server.
+    pub const fn report_name(self) -> Option<&'static str> {
+        Some(match self {
+            Self::StartTlsNotSupported => "starttls-not-supported",
+            Self::CertificateHostMismatch => "certificate-host-mismatch",
+            Self::CertificateExpired => "certificate-expired",
+            Self::CertificateNotTrusted => "certificate-not-trusted",
+            Self::ValidationFailure => "validation-failure",
+            Self::StsPolicyFetch => "sts-policy-fetch-error",
+            Self::StsPolicyInvalid => "sts-policy-invalid",
+            Self::StsWebpkiInvalid => "sts-webpki-invalid",
+            Self::TlsaInvalid => "tlsa-invalid",
+            Self::DnssecInvalid => "dnssec-invalid",
+            Self::Local => return None,
+        })
+    }
+}
+
+/// A failure of TLS or of a policy.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TlsFailure {
+    /// Its type.
+    pub kind: TlsFailureKind,
+    /// Why, on one line of [`MTA_STS_FAILURE_MAX_CHARS`] at most.
+    pub reason: String,
+}
+
+impl TlsFailure {
+    /// One of the type `kind`. A stranger may have written a part of `reason`,
+    /// which is cut.
+    pub fn new(kind: TlsFailureKind, reason: &str) -> Self {
+        let reason = one_line(reason);
+        Self {
+            kind,
+            reason: reason.chars().take(MTA_STS_FAILURE_MAX_CHARS).collect(),
+        }
+    }
+}
+
+/// Does not show the reason, which may name a server.
+impl fmt::Debug for TlsFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TlsFailure")
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
 }
 
 /// How a connection was protected.
@@ -93,13 +234,15 @@ pub enum Protection {
     },
 }
 
-/// What is known of one address an attempt went to.
+/// What is known of one address an attempt went to, or of a server a policy kept
+/// it from.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttemptDetail {
     /// The name of the server, as the MX record has it.
     pub mx: String,
-    /// The address that was connected to.
-    pub address: IpAddr,
+    /// The address that was connected to. None for a server that was left
+    /// without a connection.
+    pub address: Option<IpAddr>,
     /// The address of this server the connection left from, where it was bound
     /// to one.
     pub source: Option<IpAddr>,
@@ -107,6 +250,12 @@ pub struct AttemptDetail {
     pub protection: Protection,
     /// The policy that held.
     pub policy: AppliedPolicy,
+    /// What was not as the policy asks, whether the mail went all the same or
+    /// not, or why the handshake failed.
+    pub failure: Option<TlsFailure>,
+    /// Why the policy the domain has now was not had: `policy` is then an
+    /// earlier one, or none.
+    pub policy_failure: Option<TlsFailure>,
     /// What came of it for the recipient. `None` when the attempt ended, for a
     /// reason of this server, before that was known.
     pub answer: Option<Answer>,
@@ -119,6 +268,8 @@ impl fmt::Debug for AttemptDetail {
             .debug_struct("AttemptDetail")
             .field("protection", &self.protection)
             .field("policy", &self.policy)
+            .field("failure", &self.failure)
+            .field("policy_failure", &self.policy_failure)
             .field("answer", &self.answer)
             .finish_non_exhaustive()
     }
@@ -128,9 +279,46 @@ impl AttemptDetail {
     fn to_row(&self) -> Result<Vec<u8>, CodecError> {
         versioned(DETAIL_VERSION, self)
     }
+
+    pub(crate) fn from_row(row: &[u8]) -> Result<Self, EnvelopeError> {
+        match row.split_first() {
+            None => Err(EnvelopeError::Empty),
+            Some((&1, value)) => Ok(decode_payload::<AttemptDetailV1>(value)?.into()),
+            Some((&DETAIL_VERSION, value)) => Ok(decode_payload(value)?),
+            Some((&other, _)) => Err(EnvelopeError::UnknownVersion(other)),
+        }
+    }
 }
 
-/// One address a try went to.
+/// The detail of version 1, from before any policy was applied. It never
+/// changes.
+#[derive(Deserialize)]
+struct AttemptDetailV1 {
+    mx: String,
+    address: IpAddr,
+    source: Option<IpAddr>,
+    protection: Protection,
+    /// The code of the one there was: none.
+    _policy: u8,
+    answer: Option<Answer>,
+}
+
+impl From<AttemptDetailV1> for AttemptDetail {
+    fn from(old: AttemptDetailV1) -> Self {
+        Self {
+            mx: old.mx,
+            address: Some(old.address),
+            source: old.source,
+            protection: old.protection,
+            policy: AppliedPolicy::None,
+            failure: None,
+            policy_failure: None,
+            answer: old.answer,
+        }
+    }
+}
+
+/// One address a try went to, or a server it was kept from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Attempt {
     /// The Delivery record.
@@ -178,7 +366,7 @@ pub async fn attempts(store: &Store, id: DeliveryId) -> Result<Vec<Attempt>, Que
             delivery: id,
             tried,
             at_unix_ms,
-            detail: of_version(&detail, DETAIL_VERSION).map_err(DamagedRow::from)?,
+            detail: AttemptDetail::from_row(&detail).map_err(DamagedRow::from)?,
         })
     });
     Ok(attempts.collect::<Result<_, DamagedRow>>()?)

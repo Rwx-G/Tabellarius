@@ -22,7 +22,7 @@ tabellarius-crypto.workspace = true
 tabellarius-dns.workspace = true
 tabellarius-types.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["fs", "io-util", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "sync", "time"] }
 tokio-rustls.workspace = true
 
 [dev-dependencies]

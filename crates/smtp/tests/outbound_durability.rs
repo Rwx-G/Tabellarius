@@ -14,6 +14,7 @@
 #![forbid(unsafe_code)]
 
 #[path = "support/certificate.rs"]
+#[expect(dead_code, reason = "the tests of the server use the rest")]
 mod certificate;
 #[path = "../../types/tests/support/cut_line.rs"]
 mod cut_line;
@@ -34,12 +35,13 @@ use std::time::Duration;
 
 use cut_line::drop_cut_line;
 use peers::{MAIL_HOST, message, name, nobody_signs, registry};
-use tabellarius_dns::{Absence, Answer, Found, HostAddresses};
+use tabellarius_dns::{Absence, Answer, Dane, Found, HostAddresses, Undecided};
+use tabellarius_fetch::{Found as Policy, KeepError};
 use tabellarius_queue::{DeliveryStatus, Outbound, TlsRequirement, submit};
 use tabellarius_smtp::outbound::{Delivery, Network, Site, Sources};
 use tabellarius_store::test_families::test_master_keys;
 use tabellarius_store::{DatabaseName, Store};
-use tabellarius_tls::{ClientTls, PolicyText};
+use tabellarius_tls::{ClientTls, PolicyText, TrustAnchors, TrustAnchorsError};
 use tabellarius_types::actor::{Actor, Principal};
 use tabellarius_types::host::DomainName;
 use tabellarius_types::{Clock, SystemClock};
@@ -139,8 +141,13 @@ impl Network for ToTheParent {
 
     async fn ready(&self) {}
 
-    async fn servers_of(&self, _: &DomainName) -> Answer {
-        Answer::Insecure(Found::Absent(Absence::Records))
+    async fn servers_of(&self, domain: &DomainName) -> (Answer, String) {
+        let found = Found::Absent(Absence::Records);
+        (Answer::Insecure(found), domain.to_string())
+    }
+
+    async fn dane(&self, _: &DomainName) -> Result<Dane, Undecided> {
+        Ok(Dane::DoesNotApply)
     }
 
     async fn addresses_of(&self, _: &DomainName) -> HostAddresses {
@@ -148,6 +155,19 @@ impl Network for ToTheParent {
             found: vec![Ipv4Addr::new(192, 0, 2, 1).into()],
             missing: None,
         }
+    }
+
+    async fn policy_of(&self, _: &DomainName) -> Result<Arc<Policy>, KeepError> {
+        Ok(Arc::new(Policy {
+            policy: None,
+            failure: None,
+            not_kept: None,
+            unread: None,
+        }))
+    }
+
+    async fn authorities(&self) -> Result<TrustAnchors, TrustAnchorsError> {
+        TrustAnchors::of_system().await
     }
 
     fn is_own(&self, _: IpAddr) -> bool {

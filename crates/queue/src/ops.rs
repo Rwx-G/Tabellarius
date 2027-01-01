@@ -17,13 +17,12 @@ use tabellarius_types::lifecycle::{
 };
 use tabellarius_types::peer::OriginalClient;
 
-use crate::attempts;
 use crate::message::{
     DropReason, Envelope, Findings, InboundId, Notify, OriginalRecipient, Outcome, Recipient,
     Returned, Target, UnknownOutcome,
 };
 use crate::outbound_ops::{self, ExpireOutbound, FinishAttempt, PruneOutbound, SubmitOutbound};
-use crate::{sending_counts, sql};
+use crate::{attempts, policies, sending_counts, sql};
 
 /// The table of the records, which their positions are allocated from.
 const RECORDS: &str = "inbound_records";
@@ -364,9 +363,13 @@ impl OpFamily for QueueFamily {
         ),
         attempts::ATTEMPTS_LIFECYCLE,
         sending_counts::COUNTS_LIFECYCLE,
+        policies::POLICIES_LIFECYCLE,
     ];
-    const JOURNAL: &'static [JournalTable] =
-        &[attempts::ATTEMPTS_TABLE, sending_counts::COUNTS_TABLE];
+    const JOURNAL: &'static [JournalTable] = &[
+        attempts::ATTEMPTS_TABLE,
+        sending_counts::COUNTS_TABLE,
+        policies::POLICIES_TABLE,
+    ];
     // Both name the one body of a message with local recipients: its file goes
     // with the last of them.
     const BLOB_REFERENCES: &'static [BlobReference] = &[

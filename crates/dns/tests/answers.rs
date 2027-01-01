@@ -22,7 +22,7 @@ use tabellarius_types::alert::AlertKey;
 use tabellarius_types::egress::reputation::{Class, Code, Codes};
 use tabellarius_types::limits::{
     BLOCKLIST_CODE_QUIET, DNS_BOGUS_REMEMBERED, DNS_CACHE_BYTES, DNS_CACHED_QUESTIONS_MAX,
-    DNS_CHECK_INTERVAL, DNS_CHECK_RETRY_INTERVAL,
+    DNS_CHECK_FIRST_RETRY, DNS_CHECK_INTERVAL, DNS_CHECK_RETRY_INTERVAL, DNS_SECOND_CHECK_PATIENCE,
 };
 
 fn address(last: u8) -> Found {
@@ -406,6 +406,25 @@ const NO_NAME: Found = Found::Absent(Absence::Name);
 const NO_RECORDS: Found = Found::Absent(Absence::Records);
 
 #[tokio::test]
+async fn the_mail_servers_of_a_domain_come_with_the_end_of_its_aliases() {
+    let server = Nameserver::start().await;
+    let (dns, _, _) = server.resolver();
+    dns.check().await;
+    for (domain, expected, end) in [
+        ("secure.test", Answer::Secure(NO_RECORDS), "secure.test"),
+        ("ALIAS.test.", Answer::Secure(NO_RECORDS), "secure.test"),
+        (
+            "away.test",
+            Answer::Insecure(NO_RECORDS),
+            "www.insecure.test",
+        ),
+    ] {
+        let found = dns.mail_servers(domain).await;
+        assert_eq!(found, (expected, end.to_owned()), "{domain}");
+    }
+}
+
+#[tokio::test]
 async fn an_absence_behind_an_alias_is_as_authenticated_as_its_weakest_step() {
     let server = Nameserver::start().await;
     let (dns, _, _) = server.resolver();
@@ -775,8 +794,19 @@ async fn a_failed_check_is_followed_by_another_sooner_than_one_that_passed() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         server.set(Mode::Answering);
-        let after_failure = next_check().await;
+        let after_first = next_check().await;
         let after_success = next_check().await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        server.set(Mode::Failing);
+        while dns.status().validation == Validation::Available {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        server.set(Mode::Answering);
+        let after_failure = next_check().await;
+        assert!(
+            around(DNS_CHECK_FIRST_RETRY).contains(&after_first),
+            "{after_first:?}"
+        );
         assert!(
             around(DNS_CHECK_RETRY_INTERVAL).contains(&after_failure),
             "{after_failure:?}"
@@ -850,4 +880,35 @@ async fn an_answer_the_resolver_refuses_is_remembered_as_long_as_it_may_be() {
         assert_eq!(addresses_of(&dns, name).await, expected);
         assert!(server.queries() > queries, "{name} is asked again");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_first_check_that_failed_is_not_the_last_word_at_a_start() {
+    let server = Nameserver::start().await;
+    let moment = Duration::from_millis(20);
+    for (outcomes, is_over) in [
+        (&[][..], false),
+        (&[Mode::Answering], true),
+        (&[Mode::Failing], false),
+        (&[Mode::Failing, Mode::Answering], true),
+        (&[Mode::Failing, Mode::Failing], true),
+    ] {
+        let (dns, _, _) = server.resolver();
+        for &mode in outcomes {
+            server.set(mode);
+            dns.check().await;
+        }
+        let waited = tokio::time::timeout(moment, dns.checks_at_start()).await;
+        assert_eq!(waited.is_ok(), is_over, "{} checks", outcomes.len());
+    }
+    // No second one comes.
+    let (dns, _, _) = server.resolver();
+    server.set(Mode::Failing);
+    dns.check().await;
+    let second = Duration::from_secs(1);
+    let mut waiting = std::pin::pin!(dns.checks_at_start());
+    let early = tokio::time::timeout(DNS_SECOND_CHECK_PATIENCE - second, &mut waiting).await;
+    assert!(early.is_err());
+    let late = tokio::time::timeout(2 * second, &mut waiting).await;
+    assert!(late.is_ok());
 }

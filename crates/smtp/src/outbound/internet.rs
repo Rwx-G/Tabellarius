@@ -4,7 +4,9 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
 
-use tabellarius_dns::{Answer, Dns, HostAddresses, RecordType};
+use tabellarius_dns::{Answer, Dane, Dns, HostAddresses, Undecided};
+use tabellarius_fetch::{Found, KeepError, Policies};
+use tabellarius_tls::{SharedAnchors, TrustAnchors, TrustAnchorsError};
 use tabellarius_types::host::DomainName;
 use tokio::net::{TcpSocket, TcpStream};
 
@@ -21,15 +23,21 @@ const NOBODY: [IpAddr; 2] = [
 ];
 
 /// The mail servers of the Internet, found through the resolver of the server.
-#[derive(Clone)]
 pub struct Internet {
     dns: Arc<Dns>,
+    policies: Policies,
+    authorities: SharedAnchors,
 }
 
 impl Internet {
-    /// Asks `dns`.
-    pub fn new(dns: Arc<Dns>) -> Self {
-        Self { dns }
+    /// Asks `dns`, and `policies` for what the domains ask of it. Certificates
+    /// are checked by `authorities`.
+    pub fn new(dns: Arc<Dns>, policies: Policies, authorities: SharedAnchors) -> Self {
+        Self {
+            dns,
+            policies,
+            authorities,
+        }
     }
 }
 
@@ -37,15 +45,27 @@ impl Network for Internet {
     type Stream = TcpStream;
 
     async fn ready(&self) {
-        self.dns.first_check().await;
+        self.dns.checks_at_start().await;
     }
 
-    async fn servers_of(&self, domain: &DomainName) -> Answer {
-        self.dns.lookup(domain.as_str(), RecordType::MX).await
+    async fn servers_of(&self, domain: &DomainName) -> (Answer, String) {
+        self.dns.mail_servers(domain.as_str()).await
     }
 
     async fn addresses_of(&self, host: &DomainName) -> HostAddresses {
         self.dns.host_addresses(host).await
+    }
+
+    async fn dane(&self, host: &DomainName) -> Result<Dane, Undecided> {
+        self.dns.dane(host.as_str(), SMTP_PORT).await
+    }
+
+    async fn policy_of(&self, domain: &DomainName) -> Result<Arc<Found>, KeepError> {
+        self.policies.of(domain).await
+    }
+
+    async fn authorities(&self) -> Result<TrustAnchors, TrustAnchorsError> {
+        self.authorities.get().await
     }
 
     fn is_own(&self, address: IpAddr) -> bool {
@@ -82,6 +102,8 @@ mod tests {
     use std::time::Duration;
 
     use tabellarius_dns::{Settings, TrustAnchor};
+    use tabellarius_fetch::{Fetcher, Keeping, KeptPolicies, KeptPolicy};
+    use tabellarius_tls::{ClientTls, PolicyText};
     use tabellarius_types::SystemClock;
     use tabellarius_types::alert::NoAlerts;
     use tokio::time::timeout;
@@ -89,7 +111,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn the_dns_is_not_ready_before_its_first_check_ended() {
+    async fn the_dns_is_not_ready_before_it_was_checked_and_again_after_a_failure() {
         let dns = Arc::new(Dns::new(Settings {
             resolv_conf: "/nonexistent/resolv.conf".into(),
             trust_anchor: TrustAnchor::root(),
@@ -97,12 +119,30 @@ mod tests {
             clock: Arc::new(SystemClock),
             cache_usage: Box::new(|_| ()),
         }));
-        let internet = Internet::new(Arc::clone(&dns));
-        let early = timeout(Duration::from_millis(20), internet.ready()).await;
-        assert!(early.is_err());
-        // Whatever it found.
-        dns.check().await;
-        internet.ready().await;
+        struct Nowhere;
+        impl KeptPolicies for Nowhere {
+            fn read<'a>(&'a self, _: &'a DomainName) -> Keeping<'a, Option<KeptPolicy>> {
+                Box::pin(async { Ok(None) })
+            }
+
+            fn write<'a>(&'a self, _: &'a DomainName, _: &'a KeptPolicy) -> Keeping<'a, ()> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        let clock = || Arc::new(SystemClock);
+        let tls = ClientTls::new(Arc::new(PolicyText::default), clock());
+        let fetcher = Fetcher::new(Arc::clone(&dns), tls);
+        let policies = Policies::new(Arc::clone(&dns), fetcher, Arc::new(Nowhere), clock());
+        let authorities = SharedAnchors::of_system(clock());
+        let internet = Internet::new(Arc::clone(&dns), policies, authorities);
+        for _ in 0..2 {
+            let early = timeout(Duration::from_millis(20), internet.ready()).await;
+            assert!(early.is_err());
+            // It finds no nameserver.
+            dns.check().await;
+        }
+        let ready = timeout(Duration::from_secs(5), internet.ready()).await;
+        assert!(ready.is_ok());
     }
 
     #[test]

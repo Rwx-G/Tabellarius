@@ -29,7 +29,10 @@ use tokio_rustls::TlsConnector;
 
 use crate::dane::Verifier;
 use crate::verifier::sha256;
-use crate::{ClientStream, ClientTls, ConnectError, MatchesNoRecord, PolicyText, UsableRecords};
+use crate::{
+    CertificateCheck, CertificateFault, ClientStream, ClientTls, ConnectError, MatchesNoRecord,
+    PolicyText, UsableRecords,
+};
 
 /// In December 2026.
 const AT: i64 = 1_796_515_200_000;
@@ -171,7 +174,7 @@ impl Server {
         names: &[&str],
     ) -> Result<ClientStream<DuplexStream>, ConnectError> {
         let records = UsableRecords::of(&found(records)).expect("one is usable");
-        self.shake(async |near| client.connect_with_dane(&records, names, near).await)
+        self.shake(async |near| connect(client, records, names, near).await)
             .await
     }
 
@@ -180,6 +183,16 @@ impl Server {
         &self,
         connect: impl AsyncFnOnce(DuplexStream) -> Result<ClientStream<DuplexStream>, E>,
     ) -> Result<ClientStream<DuplexStream>, E> {
+        self.shake_and_read(connect, |stream| stream).await
+    }
+
+    /// The connection `connect` makes to this server, whose stream is where
+    /// `stream_of` says.
+    pub(crate) async fn shake_and_read<C, E>(
+        &self,
+        connect: impl AsyncFnOnce(DuplexStream) -> Result<C, E>,
+        stream_of: impl FnOnce(&mut C) -> &mut ClientStream<DuplexStream>,
+    ) -> Result<C, E> {
         let (near, far) = duplex(64 * 1024);
         let accept = async {
             if let Ok(mut stream) = tokio_rustls::TlsAcceptor::from(Arc::clone(&self.config))
@@ -192,13 +205,31 @@ impl Server {
             }
         };
         let connect = async {
-            let mut stream = connect(near).await?;
-            let read = stream.read(&mut [0]).await;
+            let mut connected = connect(near).await?;
+            let read = stream_of(&mut connected).read(&mut [0]).await;
             assert_eq!(read.expect("read"), 1);
-            Ok(stream)
+            Ok(connected)
         };
         tokio::join!(accept, connect).1
     }
+}
+
+/// A connection to a server known by another name than the base domain of
+/// `records`.
+async fn connect(
+    client: &ClientTls,
+    records: UsableRecords,
+    names: &[&str],
+    near: DuplexStream,
+) -> Result<ClientStream<DuplexStream>, ConnectError> {
+    let check = CertificateCheck::Records {
+        records: Arc::new(records),
+        names: names.iter().map(|&name| name.to_owned()).collect(),
+    };
+    let host = "alias.example.net";
+    let connected = client.connect_to_mail_server(&check, host, near).await?;
+    assert!(connected.refused.is_none());
+    Ok(connected.stream)
 }
 
 pub(crate) fn client_with(policy: PolicyText) -> ClientTls {
@@ -420,7 +451,7 @@ fn copies_of_the_authority_do_not_buy_more_work() {
     let name = ServerName::try_from(BASE).expect("a name");
     let records = [authority.record(DANE_TA, 1, 1)];
     let verifier = Verifier {
-        records: UsableRecords::of(&found(&records)).expect("usable"),
+        records: Arc::new(UsableRecords::of(&found(&records)).expect("usable")),
         names: vec![name.clone()],
         algorithms,
     };
@@ -528,13 +559,13 @@ async fn the_base_domain_is_asked_for_and_no_session_is_resumed() {
         groups: "X25519MLKEM768".to_owned(),
         ..PolicyText::default()
     });
-    let usable = UsableRecords::of(&found(&records)).expect("usable");
+    let usable = Arc::new(UsableRecords::of(&found(&records)).expect("usable"));
     for version in VERSIONS {
         let server = Server::new(version, &[&made], &made.key);
         let connected = server.connect(&client, &records, &["example.org"]).await;
         connected.expect("accepted");
         // Sessions are kept with a configuration: the same one connects twice.
-        let config = client.configuration_with_dane(&usable, &[BASE]);
+        let config = client.configuration_with_dane(&usable, &[BASE.to_owned()]);
         let connector = TlsConnector::from(Arc::new(config.expect("made")));
         for _ in 0..2 {
             let name = ServerName::try_from(BASE).expect("a name");
@@ -560,12 +591,72 @@ async fn a_handshake_that_fails_otherwise_is_not_a_refused_certificate() {
     let client = client_with(PolicyText::default());
     let (near, mut far) = duplex(64 * 1024);
     far.write_all(b"500 what?\r\n").await.expect("room for it");
-    let failed = client.connect_with_dane(&records, &[BASE], near).await;
+    let failed = connect(&client, records.clone(), &[BASE], near).await;
     assert!(matches!(failed, Err(ConnectError::Handshake(_))));
 
     let (near, _far) = duplex(64);
-    let failed = client.connect_with_dane(&records, &["no name"], near).await;
+    let mut nameless = found(&[record(3, 1, 1, vec![7; 32])]);
+    nameless.base = "no name".to_owned();
+    let nameless = UsableRecords::of(&nameless).expect("usable");
+    let failed = connect(&client, nameless, &[BASE], near).await;
     assert!(matches!(failed, Err(ConnectError::NotAName)));
+}
+
+/// An alias may end at any name the DNS can hold.
+#[tokio::test]
+async fn a_name_no_certificate_can_carry_takes_nothing_from_the_others() {
+    let authority = Made::authority("authority", None);
+    let server = Made::server(Some(&authority));
+    let client = client_with(PolicyText::default());
+    let records = [authority.record(DANE_TA, 0, 1)];
+    let odd = "end/of.example.org";
+    for (names, is_taken) in [
+        (&[BASE, odd][..], true),
+        (&[odd, BASE], true),
+        (&[odd], false),
+    ] {
+        let shown = Server::new(&TLS13, &[&server, &authority], &server.key);
+        let connected = shown.connect(&client, &records, names).await;
+        match is_taken {
+            true => assert!(connected.is_ok(), "{names:?}"),
+            false => assert!(
+                matches!(connected, Err(ConnectError::Certificate(_))),
+                "{names:?}"
+            ),
+        }
+    }
+}
+
+#[test]
+fn a_certificate_no_record_vouches_for_is_told_as_one_nobody_does() {
+    let refused = ConnectError::Certificate(std::io::Error::other(MatchesNoRecord));
+    let fault = refused.certificate_fault();
+    assert_eq!(fault, Some(CertificateFault::Untrusted));
+}
+
+#[test]
+fn the_same_records_make_the_same_check_in_any_order() {
+    let (one, other) = (record(3, 1, 1, vec![7; 32]), record(2, 1, 1, vec![7; 32]));
+    let of = |records: &[TLSA]| UsableRecords::of(&found(records)).expect("usable");
+    let check = |records: &UsableRecords, name: &str| CertificateCheck::Records {
+        records: Arc::new(records.clone()),
+        names: Arc::new([name.to_owned()]),
+    };
+    let both = of(&[one.clone(), other.clone()]);
+    let turned = of(&[other.clone(), one.clone()]);
+    assert_eq!(check(&both, BASE), check(&turned, BASE));
+    assert_ne!(check(&both, BASE), check(&both, "example.net"));
+    assert_ne!(
+        check(&both, BASE),
+        check(&of(std::slice::from_ref(&one)), BASE)
+    );
+    let mut elsewhere = found(&[one.clone(), other.clone()]);
+    elsewhere.base = "another.example".to_owned();
+    let elsewhere = UsableRecords::of(&elsewhere).expect("usable");
+    assert_ne!(check(&both, BASE), check(&elsewhere, BASE));
+    assert_ne!(check(&both, BASE), CertificateCheck::Nothing);
+    assert!(both.need_a_name() && of(&[other]).need_a_name());
+    assert!(!of(&[one]).need_a_name());
 }
 
 /// Numbers that look random and are the same in each run.
@@ -667,7 +758,7 @@ fn no_certificate_is_accepted_without_a_match_a_plain_comparison_finds() {
         };
         let name = ServerName::try_from(BASE).expect("a name");
         let verifier = Verifier {
-            records,
+            records: Arc::new(records),
             names: vec![name.clone()],
             algorithms: default_provider().signature_verification_algorithms,
         };

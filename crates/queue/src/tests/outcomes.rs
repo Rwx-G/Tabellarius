@@ -571,6 +571,22 @@ async fn closed_records_slow_no_search() {
             others[7].1,
             "delivery_records_by_status (status=? AND status_at>?)",
         ),
+        (
+            sql::POLICIES_TO_PRUNE,
+            "mta_sts_policies_by_expiry (expires_at<?)",
+        ),
+        (
+            sql::POLICIES_TO_PRUNE,
+            "mta_sts_policies_by_expiry (expires_at>?)",
+        ),
+        (
+            sql::PRUNE_POLICIES,
+            "mta_sts_policies_by_expiry (expires_at<?)",
+        ),
+        (
+            sql::SHORTEN_POLICIES,
+            "mta_sts_policies_by_expiry (expires_at>?)",
+        ),
     ];
     for &(name, statement) in sql::ALL.iter().chain(&others) {
         let explain = format!("EXPLAIN QUERY PLAN {statement}");
@@ -592,7 +608,7 @@ async fn closed_records_slow_no_search() {
         for step in &plan {
             // The indexes of the bodies have what is open alone, and so does
             // the table of the recipients that wait.
-            let reads_all = ["inbound_", "outbound_", "delivery_", "sending_"]
+            let reads_all = ["inbound_", "outbound_", "delivery_", "sending_", "mta_sts_"]
                 .iter()
                 .any(|table| step.starts_with(&format!("SCAN {table}")))
                 && !step.contains("_by_body")

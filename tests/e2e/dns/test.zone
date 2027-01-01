@@ -16,9 +16,18 @@
 ; `over-tls` and `plain` are the domains the two peer MTAs take mail for from the
 ; server of `run.sh mail`, at addresses of a range of the documentation: no mail
 ; leaves for a private one.
+; The next ones have an MTA-STS policy, at two hosts of a network of its own.
+; Under `enforce`: `enforced` has a server as it asks, `unnamed` one it does not
+; name before that one, `mistaken` one whose certificate nobody vouches for, and
+; `untls` one without TLS. Under `testing`: `tested` has one without TLS.
 ; `dane` is an alias of a host with TLSA records, which are behind an alias
 ; too. Those of `dane-bogus` are in the zone that does not validate, those of
 ; `dane-lost` below a delegation nobody answers for.
+; The last ones are for mail under DANE. All of it goes to one server, whose TLSA
+; records `sut/certificates.sh` writes from its certificate, below this file:
+; `by-key` has that of its key, and `by-authority` that of its authority. `both`
+; has a policy besides that does not name its server. Nothing matches the records
+; of `mismatched`. Those of the servers of `blocked` and `unproven` cannot be told.
 $ORIGIN test.
 $TTL 300
 @         SOA  ns.test. hostmaster.test. 1 3600 600 86400 300
@@ -61,6 +70,24 @@ over-tls  MX   10 mx.over-tls
 mx.over-tls A  198.51.100.125
 plain     MX   10 mx.plain
 mx.plain  A    198.51.100.126
+mx.checked A   198.51.100.127
+enforced  MX   10 mx.checked
+_mta-sts.enforced TXT  "v=STSv1; id=1;"
+mta-sts.enforced  AAAA 3000:0:0:1::11
+unnamed   MX   5 mx.plain
+unnamed   MX   10 mx.checked
+_mta-sts.unnamed  TXT  "v=STSv1; id=1;"
+mta-sts.unnamed   AAAA 3000:0:0:1::11
+mistaken  MX   10 mx.over-tls
+_mta-sts.mistaken TXT  "v=STSv1; id=1;"
+mta-sts.mistaken  AAAA 3000:0:0:1::11
+untls     MX   10 mx.untls
+mx.untls  A    198.51.100.126
+_mta-sts.untls    TXT  "v=STSv1; id=1;"
+mta-sts.untls     AAAA 3000:0:0:1::11
+tested    MX   10 mx.plain
+_mta-sts.tested   TXT  "v=STSv1; id=1;"
+mta-sts.tested    AAAA 3000:0:0:1::12
 dane      CNAME dane-host
 dane-host A    192.0.2.60
 _25._tcp.dane-host  CNAME _dane
@@ -70,6 +97,18 @@ _25._tcp.dane-bogus CNAME _25._tcp.www.bogus
 dane-lost A    192.0.2.62
 _tcp.dane-lost NS nobody
 nobody    A    192.0.2.53
+by-key    MX   10 mx.by-key
+mx.by-key A    198.51.100.127
+by-authority MX 10 mx.by-authority
+mx.by-authority A 198.51.100.127
+both      MX   10 mx.by-key
+_mta-sts.both TXT  "v=STSv1; id=1;"
+mta-sts.both  AAAA 3000:0:0:1::11
+mismatched MX  10 mx.mismatched
+mx.mismatched A 198.51.100.127
+_25._tcp.mx.mismatched TLSA 3 1 1 0101010101010101010101010101010101010101010101010101010101010101
+blocked   MX   10 dane-lost
+unproven  MX   10 dane-bogus
 late      NS   ns1.late
 late      NS   ns2.late
 ns1.late  A    10.253.53.53

@@ -65,6 +65,8 @@
 //! - Where each try went, and how the connection was protected, is in a journal
 //!   beside it ([`record_attempts`], [`attempts()`]), which goes with it
 //!   ([`AttemptSweep`]).
+//! - The policies the domains of the recipients publish for how that is done are
+//!   in another one ([`MtaStsPolicies`]), until they expire.
 //!
 //! [`SendingCounts`] says whether a Sending identity may write to that many
 //! recipients now: whoever submits takes the places first. Nothing else here
@@ -101,14 +103,15 @@ mod ops;
 mod outbound;
 mod outbound_message;
 mod outbound_ops;
+mod policies;
 mod sending_counts;
 mod sql;
 #[cfg(test)]
 mod tests;
 
 pub use attempts::{
-    AppliedPolicy, Attempt, AttemptDetail, AttemptSweep, Downgrade, Protection, attempts,
-    record_attempts,
+    AppliedPolicy, Attempt, AttemptDetail, AttemptSweep, Downgrade, PolicyMode, Protection,
+    TlsFailure, TlsFailureKind, attempts, record_attempts,
 };
 pub use claims::{Claim, ClaimedRecipient, Outbound, WaitingRecipients};
 pub use failure_classes::{ClassRow, Codes, FAILURE_CLASSES, FailureClass, Judgment};
@@ -135,4 +138,5 @@ pub use outbound_message::{
     OutboundRecipient, OwnCause, Reply, Route, Source, TlsRequirement,
 };
 pub use outbound_ops::{ExpireOutbound, FinishAttempt, PruneOutbound, SubmitOutbound};
+pub use policies::{MtaStsPolicies, PolicyNotKept, StoredPolicy};
 pub use sending_counts::{NoPlaces, Places, SendingCounts, SendingPeriod};

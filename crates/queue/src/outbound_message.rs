@@ -223,7 +223,7 @@ const OUTBOUND_ENVELOPE_VERSION: u8 = 1;
 const PARAMETERS_VERSION: u8 = 1;
 const DETAIL_VERSION: u8 = 1;
 
-/// The value of the one version there is so far.
+/// The value of a row of which there is one version so far.
 pub(crate) fn of_version<T: for<'de> Deserialize<'de>>(
     row: &[u8],
     version: u8,
@@ -309,9 +309,20 @@ coded! {
     /// A line of the message ends with a CR or an LF alone, where some servers
     /// see the end of a line and others do not.
     LineEnds = 13,
+    /// The MTA-STS policy of the domain lets the mail go to none of the servers
+    /// that are left, or not the way they take it.
+    MtaStsUnmet = 14,
+    /// This server could not tell whether the domain has an MTA-STS policy, or
+    /// what it asks.
+    MtaStsUnknown = 15,
     /// None of the DKIM keys that sign for the author can be used. The message
     /// waits: unsigned, it could be refused for good.
     DkimKeysUnusable = 16,
+    /// The servers that are left have TLSA records, and take no mail over TLS
+    /// with a certificate that matches one.
+    DaneUnmet = 17,
+    /// Whether the servers that are left have TLSA records cannot be told.
+    DaneUnknown = 18,
 }
 
 impl OwnCause {
@@ -327,11 +338,11 @@ impl OwnCause {
             Self::ExtensionMissing => (6, 3),
             Self::DomainAbsent => (1, 2),
             Self::NoAddress => (4, 4),
-            Self::NoDnsAnswer => (4, 3),
+            Self::NoDnsAnswer | Self::DaneUnknown => (4, 3),
             Self::ConnectionLost => (4, 2),
-            Self::TlsFailed => (7, 5),
+            Self::TlsFailed | Self::MtaStsUnmet | Self::DaneUnmet => (7, 5),
             Self::Utf8Missing => (6, 7),
-            Self::Internal => (3, 0),
+            Self::Internal | Self::MtaStsUnknown => (3, 0),
             Self::LineEnds => (6, 0),
             Self::DkimKeysUnusable => (7, 5),
         };

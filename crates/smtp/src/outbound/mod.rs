@@ -2,8 +2,42 @@
 //!
 //! [`Delivery::run`] claims what is due, one message with its recipients in one
 //! domain at a time, and sends it: [`Route::find`] says which servers the domain
-//! has, [`decide`] what a connection to one has to be, and [`ClientSession`]
-//! speaks to it. Nothing is claimed while [`Site::is_on`] says no.
+//! has, [`decide`] whether the message may go to one and what the connection has
+//! to be, and [`ClientSession`] speaks to it. Nothing is claimed while
+//! [`Site::is_on`] says no.
+//!
+//! # The policy of a domain
+//!
+//! Each attempt asks [`Network::policy_of`] for the MTA-STS policy of the domain
+//! of the recipients (RFC 8461). Under `enforce` no message goes to a server the
+//! policy does not name, in plaintext, or past a certificate that no authority
+//! of the system vouches for; what finds no other server waits, and only the end
+//! of its time makes that final. `testing` changes nothing in the delivery, and
+//! has what would have failed recorded. Where it cannot be told whether there is
+//! a policy, the message waits too.
+//!
+//! What the DNS says without proof ends no message of a domain under `enforce`,
+//! nor of one whose policy cannot be told: whoever forges that it takes no mail,
+//! or has no server but this one, would have the mail bounce.
+//!
+//! A domain whose policy takes its time holds up few of the others: the attempts
+//! that wait for one are bounded ([`OUTBOUND_POLICY_WAITS_MAX`]).
+//!
+//! # The records of a server
+//!
+//! Before a server is connected to, [`Network::dane`] says whether it has TLSA
+//! records (RFC 7672), and they come before the policy. With usable ones the
+//! message goes only past a certificate one of them vouches for. A server whose
+//! records cannot be told is left: whoever blocks the answer would otherwise
+//! turn them off. With records none of which is usable the connection has to be
+//! TLS, and the policy says what of its certificate. The policy is asked for
+//! only when something depends on it: not for a server with usable records in a
+//! domain whose MX answer is `Secure`. In another one, a policy under `enforce`
+//! has to name the server first.
+//!
+//! Without DNSSEC validation no server has records: the crate `dns` raises the
+//! alert, and [`Network::ready`] has the first attempt wait for its first check,
+//! or the second one when that fails.
 //!
 //! # At least once
 //!
@@ -21,7 +55,8 @@
 //! connections, so one that is slow holds up its own mail alone. The mail of a
 //! server that has all its connections waits without a try being counted. A
 //! domain that could not be reached is left alone for [`OUTBOUND_DOMAIN_PAUSE`],
-//! and so is one that finds too many others waiting.
+//! and so is one the DNS does not answer about the servers of, and one that finds
+//! too many others waiting.
 //!
 //! # What is signed
 //!
@@ -39,6 +74,7 @@ mod attempt;
 mod command;
 mod connections;
 mod internet;
+mod kept;
 mod release;
 mod route;
 mod session;
@@ -49,14 +85,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tabellarius_queue::{AttemptResult, Claim, Outbound, Protection, WaitingRecipients};
+use tabellarius_queue::{
+    AttemptDetail, AttemptResult, Claim, Outbound, Protection, WaitingRecipients,
+};
 use tabellarius_store::Store;
 use tabellarius_tls::ClientTls;
 use tabellarius_types::Clock;
 use tabellarius_types::host::DomainName;
 use tabellarius_types::limits::{
     OUTBOUND_ATTEMPT_ROWS_BYTES, OUTBOUND_DOMAIN_PAUSE, OUTBOUND_DOMAINS_PAUSED_MAX,
-    OUTBOUND_LOOK_INTERVAL, OUTBOUND_TRANSACTIONS_MAX, OUTBOUND_TRANSACTIONS_PER_DOMAIN_MAX,
+    OUTBOUND_LOOK_INTERVAL, OUTBOUND_POLICY_WAITS_MAX, OUTBOUND_TRANSACTIONS_MAX,
+    OUTBOUND_TRANSACTIONS_PER_DOMAIN_MAX,
 };
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -69,11 +108,12 @@ use attempt::{Attempt, Ended};
 use connections::{Connection, Connections};
 
 pub use internet::Internet;
+pub use kept::KeptInQueue;
 pub use release::{Receiver, ReleaseError, Unsigned};
-pub use route::{Network, Route, Sources};
+pub use route::{Network, Nowhere, Route, Sources};
 pub use session::{ClientSession, Deadline, Failure, NotOpened, Opening, Transaction, Verdict};
 pub use signing::{Outgoing, ReadText, Signatures, Signer, signatures_of, vouches_for_author};
-pub use transport::{Transport, decide};
+pub use transport::{Asked, Basis, Choice, Demands, Known, Tlsa, Transport, Unmet, decide};
 
 /// What happened, for the metrics.
 #[derive(Clone, Copy, Debug)]
@@ -92,6 +132,12 @@ pub enum Event<'a> {
     /// A message whose author this server vouches for is about to leave with
     /// these.
     Signed(Signatures),
+    /// The same, or a server was left without a connection, and this is what the
+    /// Delivery history gets to know of it. Comes at the end of the attempt, and
+    /// not when its message went back to the queue.
+    Judged(&'a AttemptDetail),
+    /// The policy of a domain is applied, and may be forgotten at the next start.
+    PolicyNotKept,
     /// An attempt panicked.
     Panicked,
     /// How many connections are open.
@@ -128,6 +174,8 @@ struct Shared<N: Network> {
     /// The room for the rows of the attempts that wait for the journal, in
     /// bytes.
     rows: Arc<Semaphore>,
+    /// The places of the attempts that wait for a policy for long.
+    policy_waits: Semaphore,
 }
 
 /// What an attempt says once it is over.
@@ -204,6 +252,7 @@ impl<N: Network> Delivery<N> {
                 site,
                 connections,
                 rows: Arc::new(Semaphore::new(OUTBOUND_ATTEMPT_ROWS_BYTES)),
+                policy_waits: Semaphore::new(OUTBOUND_POLICY_WAITS_MAX),
             }),
             attempts: JoinSet::new(),
             goodbyes: JoinSet::new(),

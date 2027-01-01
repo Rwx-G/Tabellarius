@@ -8,3 +8,8 @@ www  A    192.0.2.20
 @    MX   10 mail.test.
 autoconfig CNAME mail.test.
 mta-sts    A     192.0.2.50
+; What whoever forges an unsigned answer could say: a server with TLSA records of
+; its own, which the policy of the domain does not name.
+forged     MX    10 mx.by-key.test.
+_mta-sts.forged TXT "v=STSv1; id=1;"
+mta-sts.forged  AAAA 3000:0:0:1::11

@@ -1,0 +1,9 @@
+HTTP/1.0 200 OK
+Content-Type: text/plain
+
+version: STSv1
+mode: enforce
+mx: mx.checked.test
+mx: mx.over-tls.test
+mx: mx.untls.test
+max_age: 86400

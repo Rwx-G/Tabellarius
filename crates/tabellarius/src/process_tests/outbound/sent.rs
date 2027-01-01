@@ -1,6 +1,7 @@
 //! Mail that leaves for another mail server in wide use, the Postfix of the
 //! end-to-end harness, at addresses of a range of the documentation: one that
-//! offers TLS, and one that does not. The tests of `smtp` are their own servers.
+//! offers TLS, one that does not, and one whose certificate is as an MTA-STS
+//! policy asks. The tests of `smtp` are their own servers.
 
 use std::collections::BTreeMap;
 use std::io::Cursor;
@@ -8,9 +9,9 @@ use std::num::NonZeroU64;
 
 use tabellarius_admin::{DkimKeyView, DkimRecordView};
 use tabellarius_queue::{
-    Answer, AppliedPolicy, DeliveryRecord, DeliveryStatus, Envelope, Findings, OutboundMessage,
-    OutboundRecipient, Protection, Recipient, Route, Source, TlsRequirement, attempts,
-    delivery_record, submit,
+    Answer, AppliedPolicy, AttemptDetail, DeliveryRecord, DeliveryStatus, Envelope, Findings,
+    OutboundMessage, OutboundRecipient, OwnCause, PolicyMode, Protection, Recipient, Route, Source,
+    TlsFailureKind, TlsRequirement, attempts, delivery_record, submit,
 };
 use tabellarius_store::DatabaseName;
 use tabellarius_types::clock::DAY_MS;
@@ -24,9 +25,10 @@ use super::super::submission::{self, Desk};
 use super::*;
 use crate::admin_client::DkimKeyReport;
 
-/// The logs of the two mail servers of the harness.
+/// The logs of the mail servers of the harness.
 const LOG: &str = "TABELLARIUS_E2E_PEER_LOG";
 const PLAIN_LOG: &str = "TABELLARIUS_E2E_PLAIN_LOG";
+const CHECKED_LOG: &str = "TABELLARIUS_E2E_CHECKED_LOG";
 /// What another verifier finds of the signatures of the mail for [`VERIFIED`].
 const DKIM_LOG: &str = "TABELLARIUS_E2E_DKIM_LOG";
 const VERIFIED: &str = "verified@over-tls.test";
@@ -136,9 +138,9 @@ fn read(log: &str) -> String {
     String::from_utf8_lossy(&log).into_owned()
 }
 
-/// The first `count` Delivery records of a server that ended, each with how the
-/// connections of its attempts were protected.
-fn records(site: &Site, count: u64) -> Vec<(DeliveryRecord, Vec<Protection>)> {
+/// The first `count` Delivery records of a server that ended, each with where
+/// its attempts went.
+fn records(site: &Site, count: u64) -> Vec<(DeliveryRecord, Vec<AttemptDetail>)> {
     let site = copy_of(site);
     let runtime = tokio::runtime::Runtime::new().expect("a runtime");
     runtime.block_on(async {
@@ -149,11 +151,8 @@ fn records(site: &Site, count: u64) -> Vec<(DeliveryRecord, Vec<Protection>)> {
             let id = DeliveryId::from_allocated(NonZeroU64::new(number).expect("from 1"));
             let record = delivery_record(&store, id).await.expect("read");
             let tried = attempts(&store, id).await.expect("read").into_iter();
-            let protections = tried.map(|attempt| {
-                assert_eq!(attempt.detail.policy, AppliedPolicy::None);
-                attempt.detail.protection
-            });
-            records.push((record.expect("there"), protections.collect()));
+            let details = tried.map(|attempt| attempt.detail);
+            records.push((record.expect("there"), details.collect()));
         }
         store.close().await.expect("closed");
         records
@@ -212,11 +211,13 @@ fn mail_leaves_over_tls_and_without_and_each_recipient_has_its_answer() {
         (DeliveryStatus::BouncedSync, 550, true),
         (DeliveryStatus::Deferred, 450, true),
     ];
-    for ((record, protections), (status, answered, is_over_tls)) in found.iter().zip(expected) {
+    for ((record, tried), (status, answered, is_over_tls)) in found.iter().zip(expected) {
         assert_eq!((record.status, code(record)), (status, answered));
-        let [protection] = &protections[..] else {
-            panic!("{protections:?}");
+        let [detail] = &tried[..] else {
+            panic!("{tried:?}");
         };
+        assert_eq!(detail.policy, AppliedPolicy::None);
+        let protection = &detail.protection;
         let is_as_offered = match protection {
             Protection::Tls { .. } => is_over_tls,
             Protection::Plaintext(_) => !is_over_tls,
@@ -368,6 +369,137 @@ fn what_an_application_submits_reaches_an_account_and_another_server() {
     // The server gave it its id, so this one is no other message.
     let ids: BTreeMap<_, _> = ids.map(|id| (id.to_owned(), 1)).collect();
     assert_eq!(taken(LOG, before), ids);
+}
+
+/// The domains of the zone that have an MTA-STS policy, with the mail servers
+/// that are told of beside it.
+#[test]
+#[ignore = "needs the mail servers of the harness: sh tests/e2e/run.sh mail"]
+fn mail_is_held_to_the_policies_of_the_domains() {
+    struct Case {
+        domain: &'static str,
+        mode: PolicyMode,
+        /// The log of the server that has the message. None when it waits.
+        taken_by: Option<&'static str>,
+        /// Of each server, in their order, what failed there.
+        failures: &'static [Option<TlsFailureKind>],
+    }
+    let cases = [
+        Case {
+            domain: "enforced.test",
+            mode: PolicyMode::Enforce,
+            taken_by: Some(CHECKED_LOG),
+            failures: &[None],
+        },
+        Case {
+            domain: "unnamed.test",
+            mode: PolicyMode::Enforce,
+            taken_by: Some(CHECKED_LOG),
+            failures: &[Some(TlsFailureKind::ValidationFailure), None],
+        },
+        Case {
+            domain: "mistaken.test",
+            mode: PolicyMode::Enforce,
+            taken_by: None,
+            failures: &[Some(TlsFailureKind::CertificateNotTrusted)],
+        },
+        Case {
+            domain: "untls.test",
+            mode: PolicyMode::Enforce,
+            taken_by: None,
+            failures: &[Some(TlsFailureKind::StartTlsNotSupported)],
+        },
+        Case {
+            domain: "tested.test",
+            mode: PolicyMode::Testing,
+            taken_by: Some(PLAIN_LOG),
+            failures: &[Some(TlsFailureKind::StartTlsNotSupported)],
+        },
+    ];
+    let site = Site::new();
+    let recipients: Vec<String> = cases
+        .iter()
+        .map(|case| format!("user01@{}", case.domain))
+        .collect();
+    queue(&site, &recipients, |number| text_of(number, 20));
+    let from = [LOG, PLAIN_LOG, CHECKED_LOG].map(|log| (log, read(log).len()));
+    let mut server = site.serve();
+    server.wait_ready();
+    let_it_leave(&site);
+    wait_until("every recipient has an answer", || {
+        server.log().matches("delivery tried").count() >= recipients.len()
+    });
+    for (log, from) in from {
+        let here = cases.iter().enumerate();
+        let here = here.filter(|(_, case)| case.taken_by == Some(log));
+        let expected: BTreeMap<String, usize> = here
+            .map(|(number, _)| (format!("<{number}@sent.example>"), 1))
+            .collect();
+        wait_until("the other server has it", || {
+            taken(log, from).len() >= expected.len()
+        });
+        assert_eq!(taken(log, from), expected, "{log}");
+    }
+    let log = server.stop();
+    for case in &cases {
+        assert!(!log.contains(case.domain), "{}: {log}", case.domain);
+    }
+
+    let found = records(&site, recipients.len() as u64);
+    for (case, (record, tried)) in cases.iter().zip(&found) {
+        let domain = case.domain;
+        match case.taken_by {
+            Some(_) => assert_eq!(record.status, DeliveryStatus::Delivered, "{domain}"),
+            None => {
+                assert_eq!(record.status, DeliveryStatus::Deferred, "{domain}");
+                let answers = record.events.iter().rev();
+                let mut answers = answers.filter_map(|event| event.detail.answer.as_ref());
+                let waits_for = Answer::Own(OwnCause::MtaStsUnmet);
+                assert_eq!(answers.next(), Some(&waits_for), "{domain}");
+            }
+        }
+        let failures: Vec<_> = tried
+            .iter()
+            .map(|detail| detail.failure.as_ref().map(|failure| failure.kind))
+            .collect();
+        assert_eq!(failures, case.failures, "{domain}");
+        for detail in tried {
+            let applied = AppliedPolicy::MtaSts {
+                domain: domain.to_owned(),
+                id: "1".to_owned(),
+                mode: case.mode,
+            };
+            assert_eq!(detail.policy, applied, "{domain}");
+            assert_eq!(detail.policy_failure, None, "{domain}");
+        }
+    }
+}
+
+/// The server trusts the keys of the root zone alone, and the harness has none of
+/// them.
+#[test]
+#[ignore = "needs the mail servers of the harness: sh tests/e2e/run.sh mail"]
+fn mail_leaves_without_dane_and_one_alert_says_so_when_nothing_can_be_validated() {
+    let site = Site::new();
+    // No certificate matches the TLSA records of its server.
+    let recipients = ["user01", "user02"].map(|user| format!("{user}@mismatched.test"));
+    queue(&site, &recipients, |number| text_of(number, 20));
+    let from = read(CHECKED_LOG).len();
+    let mut server = site.serve();
+    server.wait_ready();
+    let_it_leave(&site);
+    wait_until("the other server has them", || {
+        taken(CHECKED_LOG, from).len() >= recipients.len()
+    });
+    let alerts = site.administer(&["alerts", "list"]);
+    assert_eq!(alerts.matches("DANE is disabled").count(), 1, "{alerts}");
+    server.stop();
+    for (record, tried) in records(&site, recipients.len() as u64) {
+        assert_eq!(record.status, DeliveryStatus::Delivered);
+        for detail in tried {
+            assert_eq!((detail.policy, detail.failure), (AppliedPolicy::None, None));
+        }
+    }
 }
 
 #[test]

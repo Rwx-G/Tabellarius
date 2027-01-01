@@ -17,13 +17,13 @@ use libfuzzer_sys::fuzz_target;
 use tabellarius_delivery::OutgoingOrigin;
 use tabellarius_fuzz::{StreamInput, master_keys, runtime, scratch_dir};
 use tabellarius_identity::DkimKeys;
-use tabellarius_queue::{Answer, Notify, OriginalRecipient, Protection, Reply, TlsRequirement};
+use tabellarius_queue::{Answer, Notify, OriginalRecipient, Protection, Reply};
 use tabellarius_smtp::outbound::{
     ClientSession, Deadline, Failure, NotOpened, Opening, Outgoing, Receiver, Signer, Transaction,
-    Unsigned, Verdict, decide,
+    Transport, Unsigned, Verdict,
 };
 use tabellarius_store::{Registry, Store};
-use tabellarius_tls::{ClientTls, PolicyText};
+use tabellarius_tls::{CertificateCheck, ClientTls, PolicyText};
 use tabellarius_types::SystemClock;
 use tabellarius_types::alert::NoAlerts;
 use tabellarius_types::host::DomainName;
@@ -174,7 +174,10 @@ async fn talk(client: &Client, reads: &[&[u8]]) -> Heard {
         sent: Arc::clone(&sent),
     };
     let name = |text| DomainName::parse(text).expect("a name");
-    let transport = decide(TlsRequirement::Opportunistic);
+    let transport = Transport {
+        allows_plaintext: true,
+        certificate: CertificateCheck::Nothing,
+    };
     let opening = Opening {
         mail_host: &name("mail.example.org"),
         server: &name("mx.example.net"),

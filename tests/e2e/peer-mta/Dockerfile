@@ -1,9 +1,9 @@
 # Peer MTA of the e2e harness: Postfix in the foreground, accepting relay
-# from the harness network, and mail for two domains, which it throws away: it
-# refuses one recipient of them and puts another one off. The mail of a third one
-# goes to verify.py, which writes what dkimpy makes of its signatures. Its log
-# goes to standard output, and to a file a test may read: it holds the dialogues
-# with the server under test. Three things are not as they come:
+# from the harness network, and mail for a few domains, which it throws away: it
+# refuses one recipient of them and puts another one off. The mail of one goes
+# to verify.py, which writes what dkimpy makes of its signatures. Its log goes
+# to standard output, and to a file a test may read: it holds the dialogues with
+# the server under test. Three things are not as they come:
 # - it uses TLS where it is offered, and tells who gave it a message to who
 #   offers to hear it, each time over a new connection;
 # - what cannot be relayed now is tried again each second;
@@ -32,7 +32,7 @@ RUN set -eu; \
         minimal_backoff_time=1s \
         maximal_backoff_time=1s \
         transport_retry_time=1s \
-        "virtual_mailbox_domains=over-tls.test plain.test" \
+        "virtual_mailbox_domains=over-tls.test plain.test enforced.test unnamed.test mistaken.test untls.test tested.test by-key.test by-authority.test both.test mismatched.test blocked.test unproven.test forged.insecure.test" \
         virtual_transport=discard: \
         "smtpd_recipient_restrictions=check_recipient_access inline:{ {refused@over-tls.test=550 5.1.1 nobody here}, {deferred@over-tls.test=450 4.2.1 not now} }" \
         smtpd_forbid_bare_newline=normalize \
@@ -44,7 +44,10 @@ RUN set -eu; \
 COPY --chmod=755 verify.py /usr/local/bin/
 
 EXPOSE 25
-# `may` offers TLS with the certificate the package made, `none` does not.
-ENV PEER_LOG=/var/log/peer/mail.log PEER_TLS=may
+# `may` offers TLS, with the certificate the package made unless another one is
+# given; `none` does not.
+ENV PEER_LOG=/var/log/peer/mail.log PEER_TLS=may \
+    PEER_CERT=/etc/ssl/certs/ssl-cert-snakeoil.pem \
+    PEER_KEY=/etc/ssl/private/ssl-cert-snakeoil.key
 HEALTHCHECK --interval=1s --timeout=2s --retries=60 CMD postfix status
-CMD ["sh", "-c", "postconf -e maillog_file=$PEER_LOG smtpd_tls_security_level=$PEER_TLS && touch $PEER_LOG /var/log/peer/dkim.log && chmod 666 /var/log/peer/dkim.log && { tail -n +1 -F $PEER_LOG & } && exec postfix start-fg"]
+CMD ["sh", "-c", "postconf -e maillog_file=$PEER_LOG smtpd_tls_security_level=$PEER_TLS smtpd_tls_cert_file=$PEER_CERT smtpd_tls_key_file=$PEER_KEY && touch $PEER_LOG /var/log/peer/dkim.log && chmod 666 /var/log/peer/dkim.log && { tail -n +1 -F $PEER_LOG & } && exec postfix start-fg"]
