@@ -8,6 +8,7 @@ pub mod address;
 pub mod address_key;
 pub mod alert;
 pub mod bounce;
+pub mod catalog;
 pub mod clock;
 pub mod dkim;
 pub mod egress;

@@ -1,4 +1,5 @@
-//! Makes the table of [`lookalike`](src/lookalike.rs) from the data file of UTS #39.
+//! Makes the table of [`lookalike`](src/lookalike.rs) from the data file of UTS #39,
+//! and the sentences of [`catalog`](src/catalog.rs) from the catalog.
 
 #![forbid(unsafe_code)]
 
@@ -8,6 +9,7 @@ use std::path::PathBuf;
 use std::{env, fs};
 
 const DATA: &str = "data/confusables.txt";
+const CATALOG: &str = "catalog/en.json";
 
 /// The character `code` is in hexadecimal.
 fn character(code: &str) -> char {
@@ -21,8 +23,40 @@ fn array(name: &str, of: &str, items: &[String]) -> String {
     format!("static {name}: [{of}; {count}] = [{}];\n", items.join(","))
 }
 
+/// The parts of a sentence, as Rust has them: its text, and the names in braces.
+fn parts(key: &str, sentence: &str) -> String {
+    let mut parts = Vec::new();
+    let mut rest = sentence;
+    while let Some((text, after)) = rest.split_once('{') {
+        let (name, after) = after.split_once('}').expect("a place ends");
+        let is_name = |it: char| it.is_ascii_alphanumeric() || it == '_';
+        assert!(!name.is_empty() && name.chars().all(is_name), "{key}");
+        parts.push(format!("Part::Text({text:?})"));
+        parts.push(format!("Part::Place({name:?})"));
+        rest = after;
+    }
+    parts.push(format!("Part::Text({rest:?})"));
+    parts.retain(|part| part != "Part::Text(\"\")");
+    parts.join(",")
+}
+
+/// The sentences of the catalog in the order of their keys.
+fn sentences() -> String {
+    let text = fs::read_to_string(CATALOG).expect("the catalog");
+    let entries: BTreeMap<String, serde_json::Value> =
+        serde_json::from_str(&text).expect("an object");
+    let entries = entries.iter().map(|(key, entry)| {
+        let sentence = entry.as_str();
+        let sentence = sentence.unwrap_or_else(|| panic!("`{key}`: only a text is read"));
+        format!("({key:?}, &[{}])", parts(key, sentence))
+    });
+    let entries: Vec<_> = entries.collect();
+    array("SENTENCES", "(&str, &[Part])", &entries)
+}
+
 fn main() {
     println!("cargo::rerun-if-changed={DATA}");
+    println!("cargo::rerun-if-changed={CATALOG}");
     println!("cargo::rerun-if-changed=build.rs");
     let text = fs::read_to_string(DATA).expect("the data file");
     let version = text
@@ -76,4 +110,5 @@ fn main() {
     writeln!(table, "static PROTOTYPES: &str = {pool:?};").expect("written");
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("set by cargo"));
     fs::write(out.join("confusables.rs"), table).expect("written");
+    fs::write(out.join("catalog.rs"), sentences()).expect("written");
 }
