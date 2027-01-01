@@ -213,8 +213,10 @@ PR_FUZZ_SECONDS=30
 # slow input eat a PR smoke or the nightly job; the slowest targets
 # (vfs_pages and vfs_wal open a database per input) take milliseconds an
 # input under ASan, so this only catches a hang, and it stays below the PR
-# smoke's length so a hang there is reported rather than cut short.
-FUZZ_INPUT_TIMEOUT=10
+# smoke's length so a hang there is reported rather than cut short. It is the
+# time of the clock: a hosted runner that stalled took 11 seconds for a page
+# of crossed_pages, which judges by itself the processor time of its inputs.
+FUZZ_INPUT_TIMEOUT=25
 
 # Exits unless $2, the value of the setting $1, is a whole number of
 # seconds above zero.
