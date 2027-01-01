@@ -15,8 +15,10 @@ use tabellarius_types::limits::{
 
 use crate::{
     Answer, AnsweredCommand, BounceReport, ClassRow, Codes, EnhancedCode, FAILURE_CLASSES,
-    FailureClass, Judgment, KNOWN_ANSWERS, KnownAnswer, KnownCause, OwnCause, Reply,
+    FailureClass, Judgment, KNOWN_ANSWERS, KnownCause, OwnCause, Reply,
 };
+
+use super::known_answers::{codes_of, quoted, shown_codes};
 
 /// The codes of the registry, by their subject and detail.
 fn registered() -> Vec<(u16, u16)> {
@@ -252,69 +254,6 @@ fn an_expiry_is_a_policy_failure_when_its_last_answer_was_and_never_suppresses()
     assert_eq!(Judgment::of_expiry(None).class, FailureClass::Other);
 }
 
-/// The code of a known answer, with a basic one.
-fn codes_of(known: &KnownAnswer) -> String {
-    format!("{}50 {}", known.code.class, known.code)
-}
-
-#[test]
-fn every_known_answer_is_told_by_its_receiver_its_code_and_all_its_words() {
-    for known in KNOWN_ANSWERS {
-        assert!(!known.receivers.is_empty() && !known.words.is_empty());
-        assert!(
-            known.source.starts_with("https://"),
-            "{} is no page",
-            known.source
-        );
-        // A word in capitals, or with a dot in it, would never be found.
-        for word in known.words {
-            assert!(word.chars().all(|it| it.is_ascii_lowercase()), "{word}");
-        }
-        let text = known.words.join(" so ").to_uppercase();
-        let cause = |host: &str, code, text: &str| {
-            KnownAnswer::find(Some(host), code, text).map(|known| known.cause)
-        };
-        for name in known.receivers {
-            for host in [
-                (*name).to_owned(),
-                format!("mx1.{name}"),
-                format!("a.MX1.{}.", name.to_uppercase()),
-            ] {
-                assert_eq!(cause(&host, known.code, &text), Some(known.cause), "{host}");
-            }
-            for host in [
-                format!("not{name}"),
-                format!("{name}.example.net"),
-                name.split_once('.').expect("two labels").1.to_owned(),
-                String::new(),
-            ] {
-                assert_eq!(cause(&host, known.code, &text), None, "{host}");
-            }
-            for left_out in known.words {
-                let others = text.replace(&left_out.to_uppercase(), "x");
-                assert_eq!(cause(name, known.code, &others), None, "no {left_out}");
-            }
-            let other = EnhancedCode {
-                detail: known.code.detail + 100,
-                ..known.code
-            };
-            assert_eq!(cause(name, other, &text), None);
-        }
-        // A report that names no server.
-        let unnamed = KnownAnswer::find(None, known.code, &text);
-        assert_eq!(unnamed.map(|known| known.cause), Some(known.cause));
-        assert_eq!(KnownAnswer::find(None, known.code, ""), None);
-
-        let KnownCause::Rate = known.cause;
-        for &command in AnsweredCommand::ALL {
-            let host = known.receivers[0];
-            let told = answer(command, &codes_of(known), host, &text);
-            let judged = Judgment::of_refusal(&told, true);
-            assert_eq!(judged.class, FailureClass::Other, "{command:?}");
-        }
-    }
-}
-
 /// The texts of Google's page.
 #[test]
 fn gmail_tells_a_rate_from_an_account_that_is_inactive() {
@@ -336,6 +275,11 @@ fn gmail_tells_a_rate_from_an_account_that_is_inactive() {
     }
 }
 
+/// `code` with a basic one.
+fn with_basic(code: EnhancedCode) -> String {
+    format!("{}50 {code}", code.class)
+}
+
 /// Whoever answers names itself and writes as it likes.
 #[test]
 fn no_host_and_no_text_makes_an_answer_suppress_or_alert() {
@@ -349,8 +293,11 @@ fn no_host_and_no_text_makes_an_answer_suppress_or_alert() {
     for known in KNOWN_ANSWERS {
         hosts.extend(known.receivers);
         texts.push(known.words.join(" "));
-        texts.extend(known.words.iter().map(|word| (*word).to_owned()));
     }
+    hosts.sort_unstable();
+    hosts.dedup();
+    texts.sort_unstable();
+    texts.dedup();
     let mut codes: Vec<_> = registered()
         .into_iter()
         .flat_map(|(subject, detail)| {
@@ -358,6 +305,10 @@ fn no_host_and_no_text_makes_an_answer_suppress_or_alert() {
         })
         .collect();
     codes.extend(["421", "450", "550", "554", "556"].map(str::to_owned));
+    let known = KNOWN_ANSWERS.iter().flat_map(codes_of);
+    codes.extend(known.map(with_basic));
+    codes.sort_unstable();
+    codes.dedup();
     for codes in &codes {
         for &command in AnsweredCommand::ALL {
             let class = refusal(command, codes);
@@ -506,20 +457,27 @@ fn a_report_about_another_address_does_not_suppress() {
 #[test]
 fn a_known_answer_counts_in_a_report_of_the_server_it_names() {
     for known in KNOWN_ANSWERS {
-        let fields = |remote: &str| {
-            let (code, words) = (codes_of(known), known.words.join(" "));
-            format!(
-                "Final-Recipient: rfc822; user@example.net\r\nAction: failed\r\n{remote}\
-                 Status: {}\r\nDiagnostic-Code: smtp; {code} {words}\r\n",
-                known.code
-            )
-        };
-        let class = |remote: &str| of_report("user@example.net", &fields(remote)).class;
-        let plain = refusal(AnsweredCommand::RcptTo, &codes_of(known));
-        let theirs = format!("Remote-MTA: dns; mx.{}\r\n", known.receivers[0]);
-        assert_eq!(class(&theirs), FailureClass::Other);
-        assert_eq!(class("Remote-MTA: dns; mx.example.net\r\n"), plain);
-        assert_eq!(class(""), FailureClass::Other, "nobody is named");
+        let is_rate = known.cause == KnownCause::Rate;
+        for code in codes_of(known) {
+            let fields = |remote: &str| {
+                let (codes, words) = (with_basic(code), known.words.join(" "));
+                format!(
+                    "Final-Recipient: rfc822; user@example.net\r\nAction: failed\r\n{remote}\
+                     Status: {code}\r\nDiagnostic-Code: smtp; {codes} {words}\r\n"
+                )
+            };
+            let class = |remote: &str| of_report("user@example.net", &fields(remote)).class;
+            let plain = refusal(AnsweredCommand::RcptTo, &with_basic(code));
+            let theirs = format!("Remote-MTA: dns; mx.{}\r\n", known.receivers[0]);
+            let known_of = |names: bool| match is_rate && names {
+                true => FailureClass::Other,
+                false => plain,
+            };
+            assert_eq!(class(&theirs), known_of(true));
+            assert_eq!(class("Remote-MTA: dns; mx.example.net\r\n"), plain);
+            let nobody_is_named = class("");
+            assert_eq!(nobody_is_named, known_of(!known.words.is_empty()));
+        }
     }
 }
 
@@ -532,9 +490,22 @@ fn an_address_that_is_none_alone_suppresses() {
     }
 }
 
+/// The lines of a guide that are in a table and are no row of it: from its first
+/// row to the next blank line.
+pub(super) fn strays(guide: &str) -> Vec<&str> {
+    let mut is_in_table = false;
+    let lines = guide.lines().filter(|line| {
+        let is_row = line.starts_with('|') && line.ends_with('|');
+        is_in_table = is_row || (is_in_table && !line.is_empty());
+        is_in_table && !is_row
+    });
+    lines.collect()
+}
+
 const GUIDE: &str = include_str!("../../../../docs/operations/bounces.md");
 
-/// The guide of the Operator has both tables as they are, and no other row.
+/// The guide of the Operator has the classes as they are, the known answers that
+/// change one, and no other row.
 #[test]
 fn the_guide_has_the_tables() {
     let mut rows = Vec::new();
@@ -557,15 +528,13 @@ fn the_guide_has_the_tables() {
         ));
     }
     for known in KNOWN_ANSWERS {
-        let quoted = |texts: &[&str]| {
-            let texts: Vec<_> = texts.iter().map(|text| format!("`{text}`")).collect();
-            texts.join(" ")
-        };
-        let KnownCause::Rate = known.cause;
+        if known.cause != KnownCause::Rate {
+            continue;
+        }
         rows.push(format!(
-            "| {} | `{}` | {} | too much mail at once | <{}>, {} |",
+            "| {} | {} | {} | too much mail at once | <{}>, {} |",
             quoted(known.receivers),
-            known.code,
+            shown_codes(known),
             quoted(known.words),
             known.source,
             known.read_on
@@ -576,6 +545,7 @@ fn the_guide_has_the_tables() {
         .filter(|line| line.starts_with("| ") && line.contains("<https://"))
         .collect();
     assert_eq!(shown, rows, "the rows are:\n{}", rows.join("\n"));
+    assert_eq!(strays(GUIDE), Vec::<&str>::new());
 }
 
 /// The times and the numbers the guide gives are those of the server.

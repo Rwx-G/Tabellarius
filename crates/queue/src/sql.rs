@@ -153,6 +153,31 @@ statements! {
                 LEFT JOIN outbound_messages ON position = message
          WHERE delivery_records.id = ?1 ORDER BY number";
 
+    /// The Delivery records submitted from a moment on and before a place, the
+    /// latest first.
+    HISTORY = "SELECT id, origin, submitter, recipient, submitted_at, status, status_at
+         FROM delivery_records
+         WHERE submitted_at >= ?1 AND (submitted_at, id) < (?2, ?3)
+         ORDER BY submitted_at DESC, id DESC";
+    /// Those to a recipient.
+    HISTORY_OF_RECIPIENT = "SELECT id, origin, submitter, recipient, submitted_at, status, status_at
+         FROM delivery_records
+         WHERE recipient_key = ?4 AND submitted_at >= ?1 AND (submitted_at, id) < (?2, ?3)
+         ORDER BY submitted_at DESC, id DESC";
+    /// Those a submitter sent.
+    HISTORY_OF_SUBMITTER = "SELECT id, origin, submitter, recipient, submitted_at, status, status_at
+         FROM delivery_records
+         WHERE origin = ?4 AND submitter = ?5 AND submitted_at >= ?1 AND (submitted_at, id) < (?2, ?3)
+         ORDER BY submitted_at DESC, id DESC";
+    /// A Delivery record with its message, if it has one.
+    DELIVERY_HEAD = "SELECT delivery_records.id, delivery_records.origin,
+                delivery_records.submitter, recipient, delivery_records.submitted_at, status,
+                status_at, sender, received_id, size
+         FROM delivery_records LEFT JOIN outbound_messages ON position = message
+         WHERE delivery_records.id = ?1";
+    EVENTS_OF = "SELECT number, kind, at, detail FROM delivery_events WHERE delivery = ?1
+         ORDER BY number";
+
     /// What a bounce needs of a Delivery record.
     SENT_DELIVERY = "SELECT origin, submitter, recipient, status FROM delivery_records
          WHERE id = ?1";
@@ -164,6 +189,11 @@ statements! {
     /// The addresses the tries of a Delivery record went to.
     ATTEMPTS_OF = "SELECT try, at, detail FROM outbound_attempts WHERE delivery = ?1
          ORDER BY try, number";
+    /// The same without what is known of each.
+    ATTEMPT_NUMBERS_OF = "SELECT try, number FROM outbound_attempts WHERE delivery = ?1
+         ORDER BY try, number";
+    ATTEMPT = "SELECT at, detail FROM outbound_attempts
+         WHERE delivery = ?1 AND try = ?2 AND number = ?3";
     /// The Delivery records after another that have such rows, and whether each
     /// is still there.
     ATTEMPTED_AFTER = "SELECT delivery,

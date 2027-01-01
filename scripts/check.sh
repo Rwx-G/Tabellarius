@@ -44,8 +44,10 @@
 #                                 the rate of NFR-4 (the nightly workflow)
 #   sh scripts/check.sh latency   what a search takes in an account of
 #                                 50,000 messages, against the limits of
-#                                 NFR-6, and a client that comes back to a
-#                                 Mailbox of as many (the nightly workflow)
+#                                 NFR-6, a client that comes back to a
+#                                 Mailbox of as many, and a page of a Delivery
+#                                 history of a million records (the nightly
+#                                 workflow)
 #   sh scripts/check.sh burst     the memory of the release binary under a
 #                                 burst of mail on port 25, against the
 #                                 ceiling of NFR-2, also when no nameserver
@@ -172,6 +174,7 @@ TEST_SERVER_BUILD='env TABELLARIUS_RESOLV_CONF=/nonexistent/resolv.conf cargo bu
 UNIT_ENVIRONMENT=$(sed -n 's/^Environment=//p' "$ROOT/dist/tabellarius.service")
 LATENCY_TEST=a_search_of_a_large_account_is_quick_enough
 RESYNC_LATENCY_TEST=a_client_is_soon_back_in_step_with_a_large_mailbox
+HISTORY_LATENCY_TEST=a_page_comes_within_a_second_over_a_million_records
 # The cores of the reference host.
 LATENCY_CPUS=2
 # The room for the messages before they are moved to the disk.
@@ -276,11 +279,11 @@ done
 '
 
 # Also prefixed to every container script: puts a copy of frontend/ in the new
-# directory $1, with the documents its tests read, and installs its packages
-# there: none is ever in the work tree.
+# directory $1, with the documents and the catalog its tests read, and installs
+# its packages there: none is ever in the work tree.
 COPY_FRONTEND='copy_frontend() {
   mkdir "$1"
-  tar -cf - --exclude=node_modules --exclude=dist frontend docs/prd/ux-designs | tar -xf - -C "$1"
+  tar -cf - --exclude=node_modules --exclude=dist frontend docs/prd/ux-designs crates/types/catalog | tar -xf - -C "$1"
   CI=true pnpm --dir "$1/frontend" install --frozen-lockfile
 }
 '
@@ -617,14 +620,17 @@ case $TIER in
     done
     ;;
   latency)
-    in_ci_image "cargo build -p tabellarius-search -p tabellarius-imap --release --tests --locked"
+    in_ci_image "cargo build -p tabellarius-search -p tabellarius-imap -p tabellarius-queue --release --tests --locked"
     in_ci_image "
       run_tests_named $LATENCY_TEST -- \
         cargo test -p tabellarius-search --release --test latency --locked -- \
           --ignored --nocapture --exact $LATENCY_TEST
       run_tests_named $RESYNC_LATENCY_TEST -- \
         cargo test -p tabellarius-imap --release --test latency --locked -- \
-          --ignored --nocapture --exact $RESYNC_LATENCY_TEST" \
+          --ignored --nocapture --exact $RESYNC_LATENCY_TEST
+      run_tests_named $HISTORY_LATENCY_TEST -- \
+        cargo test -p tabellarius-queue --release --lib --locked -- \
+          --ignored --nocapture --exact tests::history::$HISTORY_LATENCY_TEST" \
       --cpus "$LATENCY_CPUS" --shm-size "$LATENCY_DATA"
     ;;
   burst)

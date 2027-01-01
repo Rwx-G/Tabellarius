@@ -8,9 +8,11 @@ use clap::builder::{NonEmptyStringValueParser, PossibleValuesParser};
 use clap::{ArgGroup, Args, Parser, Subcommand};
 use tabellarius_dnscheck::outbound::CheckName;
 use tabellarius_dnscheck::preflight::NamedBlocklist;
+use tabellarius_queue::DeliveryStatus;
 use tabellarius_sandbox::Role;
 use tabellarius_spam::{RefusalReason, TextHash};
 use tabellarius_types::egress::reputation::{Provider, Service};
+use tabellarius_types::id::{DeliveryId, SendingIdentityId};
 use tabellarius_types::mta_sts::MtaStsMode;
 use tabellarius_types::sending::SendingIdentityType;
 use tabellarius_types::utc::Utc;
@@ -219,6 +221,15 @@ pub(crate) enum AdminCommand {
     SendingIdentity {
         #[command(subcommand)]
         command: SendingIdentityCommand,
+    },
+    /// Find what became of the messages applications sent, and read a Delivery
+    /// record.
+    ///
+    /// It shows who was written to, so each search and each record goes to the audit
+    /// log first, which never has an address.
+    Delivery {
+        #[command(subcommand)]
+        command: DeliveryCommand,
     },
     /// Show why the spam filter did what it did, change the texts it knows again, or
     /// have it forget.
@@ -1053,6 +1064,45 @@ pub(crate) struct RejectionOptions {
     pub(crate) after: Option<String>,
 }
 
+#[derive(Debug, Subcommand)]
+pub(crate) enum DeliveryCommand {
+    /// List the Delivery records, the latest submission first and one page at a
+    /// time: those that agree to every option.
+    Search(DeliveryOptions),
+    /// Show a Delivery record: each attempt, what the other server answered and, when
+    /// it is known, what that means.
+    Show {
+        /// The id of the record, as the list has it.
+        id: DeliveryId,
+    },
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct DeliveryOptions {
+    /// The name of the Sending identity that sent them.
+    #[arg(long, value_name = "NAME", value_parser = NonEmptyStringValueParser::new())]
+    pub(crate) identity: Option<String>,
+    /// The id of the Sending identity that sent them, which may be deleted.
+    #[arg(long, value_name = "ID", conflicts_with = "identity")]
+    pub(crate) identity_id: Option<SendingIdentityId>,
+    /// The whole address of the recipient, whatever its case.
+    #[arg(long, value_name = "ADDRESS", value_parser = NonEmptyStringValueParser::new())]
+    pub(crate) recipient: Option<String>,
+    /// Submitted from this day or time on, in UTC, such as `2026-12-06` or
+    /// `2026-12-06 14:30:00`.
+    #[arg(long, value_name = "TIME", value_parser = moment)]
+    pub(crate) since: Option<Utc>,
+    /// Submitted before this day or time, in UTC.
+    #[arg(long, value_name = "TIME", value_parser = moment)]
+    pub(crate) until: Option<Utc>,
+    /// Where they stand now.
+    #[arg(long, value_parser = PossibleValuesParser::new(DeliveryStatus::of_records().map(DeliveryStatus::name)))]
+    pub(crate) status: Option<String>,
+    /// The page after the one that ended with this.
+    #[arg(long, value_name = "PLACE", value_parser = NonEmptyStringValueParser::new())]
+    pub(crate) after: Option<String>,
+}
+
 fn moment(text: &str) -> Result<Utc, &'static str> {
     Utc::parse(text).ok_or("a time is a day such as 2026-12-06, or one with a time of the day such as 2026-12-06 14:30:00")
 }
@@ -1147,6 +1197,7 @@ fn verify_statuses() -> String {
 #[cfg(test)]
 mod tests {
     use clap::CommandFactory;
+    use tabellarius_types::id::AllocatedId;
     use tabellarius_types::limits::{SPAM_METRIC_WEEKS, SPAM_TEXT_RETENTION};
 
     use super::*;
@@ -1174,6 +1225,7 @@ mod tests {
             (&["bounce-key", "rotate"], "goes to the audit log"),
             (&["account", "app-password"], "never has its label"),
             (&["alias"], "the Alias and the accounts by pseudonyms"),
+            (&["delivery"], "goes to the audit log first"),
             (&["spam", "explain"], "goes to the audit log first"),
             (&["spam", "rejections"], "goes to the audit log first"),
             (&["spam", "rejections"], "agree to every option"),
@@ -1181,6 +1233,56 @@ mod tests {
         ] {
             let help = help(&[&["admin"], command].concat());
             assert!(help.contains(says), "{help}");
+        }
+    }
+
+    #[test]
+    fn a_search_of_the_history_takes_every_filter_and_one_identity() {
+        let search =
+            |options: &[&str]| parse(&[&["admin", "delivery", "search"], options].concat());
+        let id = SendingIdentityId::from_allocated(std::num::NonZeroU64::MIN).to_string();
+        let options = [
+            "--identity-id",
+            &id,
+            "--recipient",
+            "user01@example.net",
+            "--since",
+            "2026-12-06",
+            "--until",
+            "2026-12-06 14:30:00",
+            "--status",
+            "bounced-async",
+            "--after=-1.2",
+        ];
+        let Ok(Command::Admin(AdminOptions {
+            command:
+                AdminCommand::Delivery {
+                    command: DeliveryCommand::Search(options),
+                },
+            ..
+        })) = search(&options)
+        else {
+            panic!("not a search");
+        };
+        let identity = options.identity_id.map(|id| id.to_string());
+        assert_eq!(identity.as_ref(), Some(&id));
+        assert_eq!(options.recipient.as_deref(), Some("user01@example.net"));
+        assert_eq!(options.since.map(|since| since.0), Some(1_796_515_200_000));
+        assert_eq!(options.until.map(|until| until.0), Some(1_796_567_400_000));
+        assert_eq!(options.status.as_deref(), Some("bounced-async"));
+        assert_eq!(options.after.as_deref(), Some("-1.2"));
+        assert!(search(&[]).is_ok());
+        for status in DeliveryStatus::ALL {
+            let is_one = *status != DeliveryStatus::Submitted;
+            assert_eq!(search(&["--status", status.name()]).is_ok(), is_one);
+        }
+        for refused in [
+            &["--identity", "shop", "--identity-id", &id][..],
+            &["--identity-id", "0"],
+            &["--since", "yesterday"],
+            &["--recipient", ""],
+        ] {
+            assert!(search(refused).is_err(), "{refused:?}");
         }
     }
 

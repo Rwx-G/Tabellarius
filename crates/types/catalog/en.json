@@ -7,6 +7,7 @@
   "delivery.cause.dmarc-missing": "{host} wants a DMARC record with a policy for the domain of the sender, and found none.",
   "delivery.cause.domain-reputation": "{host} refuses the message for the low reputation of the domain of the sender.",
   "delivery.cause.from-not-aligned": "The domain of the author is neither the one SPF passed for nor the one that signed with DKIM, and {host} wants one of them to be.",
+  "delivery.cause.mailbox-doubtful": "{host} refuses the recipient. The address probably does not exist there, but {host} gives this answer for other reasons too, so it put nobody on the Suppression list.",
   "delivery.cause.mailbox-full": "The mailbox of the recipient is full.",
   "delivery.cause.mailbox-inactive": "The mailbox of the recipient is not in use any more.",
   "delivery.cause.mailbox-unknown": "{host} has no such mailbox.",
@@ -14,6 +15,7 @@
   "delivery.cause.recipient-restricted": "The recipient takes mail only from senders its organization allows.",
   "delivery.cause.reverse-dns": "The address this server sends from has no PTR record, or its name does not lead back to it.",
   "delivery.cause.sender-blocked": "{host} blocks the sender or its domain because of spam.",
+  "delivery.cause.sender-rate": "The sender writes more often to this recipient than {host} allows one sender in an hour. Nothing is wrong with the address.",
   "delivery.cause.sending-rate": "{host} limits the rate of this mail: it got too much of it in a short time.",
   "delivery.cause.spf-failed": "SPF does not pass: the domain of the sender does not name the address this server sends from.",
   "delivery.cause.suspicious-activity": "{host} holds back mail from this server for a while: what it sends looks suspicious there.",
@@ -39,5 +41,6 @@
   "delivery.own.not-reached": "No server of the domain took a connection.",
   "delivery.own.only-ourselves": "The DNS says that the domain takes its mail at this server, which does not host it.",
   "delivery.own.tls-failed": "The message was to leave over TLS alone, and TLS failed.",
-  "delivery.own.utf8-missing": "An address or a header has characters past ASCII, and no server of the domain takes them."
+  "delivery.own.utf8-missing": "An address or a header has characters past ASCII, and no server of the domain takes them.",
+  "delivery.suppressed.invalid-address": "The recipient was on the Suppression list of the identity, because its server had said that the address does not exist or takes no mail. Nothing was sent to it."
 }

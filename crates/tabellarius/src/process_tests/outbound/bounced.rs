@@ -184,6 +184,128 @@ fn a_bounce_reaches_its_record_and_a_forged_one_does_not() {
     assert_eq!(statuses, expected);
 }
 
+/// What the audit log has of the readings of the history, with their targets.
+fn readings(site: &Site) -> String {
+    let recorded = "SELECT group_concat(concat_ws(' ', action, target, reason, old_value,
+                        new_value), ';')
+                    FROM audit_entries WHERE action LIKE 'delivery%'";
+    stored(site, recorded)
+}
+
+/// Neither `log` nor the audit log of `site` has one of `recipients`.
+pub(super) fn assert_nobody_is_named(site: &Site, log: &str, recipients: &[String]) {
+    let entries = "SELECT group_concat(concat_ws(' ', action, target, reason, old_value,
+                       new_value), ';')
+                   FROM audit_entries";
+    let entries = stored(site, entries);
+    assert!(entries.contains("delivery_record.read"), "{entries}");
+    for (what, text) in [("the log", log), ("the audit log", &entries)] {
+        let text = text.to_lowercase();
+        for recipient in recipients {
+            assert!(!text.contains(&recipient.to_lowercase()), "{what}: {text}");
+        }
+    }
+}
+
+#[test]
+fn a_delivery_is_found_by_its_recipient_and_opened_by_its_id() {
+    let site = Site::new();
+    let smtp = free_address();
+    let desk = Desk::open(&site, &listener("smtp", smtp));
+    let mut server = site.serve();
+    server.wait_ready();
+    site.administer(&["domain", "add", DOMAIN]);
+    let secret = submission::add_the_shop(&site);
+    server.stop();
+    site.take_back();
+    let recipients = [1, 2].map(|number| format!("User0{number}@elsewhere.example"));
+    queue(&site, &recipients, |number| text_of(number, 1));
+    site.take_back();
+    deliver_all(&site);
+    let [first] = tokens(&site, [1]);
+
+    let server = breakable_server(&site, None);
+    let to = format!("{first}@{DOMAIN}");
+    let heard = bring(smtp, &to, &report(&recipients[0]));
+    assert_eq!(heard, ["250", "250"]);
+    let searched = std::cell::Cell::new(0);
+    let search = |options: &[&str]| {
+        searched.set(searched.get() + 1);
+        let found = site.administer(&[&["delivery", "search"], options].concat());
+        found.lines().map(str::to_owned).collect::<Vec<_>>()
+    };
+    let both = search(&["--identity", "shop"]);
+    assert_eq!(both.len(), 2, "{both:?}");
+    let one = search(&["--recipient", "user01@ELSEWHERE.example"]);
+    assert_eq!(one, both[1..]);
+    assert_eq!(search(&["--status", "bounced-async"]), one);
+    assert!(one[0].contains("  bounced-async  shop  User01@"), "{one:?}");
+    let none = search(&["--since", "2026-01-01", "--until", "2026-01-02"]);
+    assert_eq!(none, ["no Delivery record found"]);
+    let refused = site.administer_refused(&["delivery", "search", "--identity", "nobody"]);
+    assert!(
+        refused.contains("no Sending identity `nobody`"),
+        "{refused}"
+    );
+    let refused = site.administer_refused(&["delivery", "search", "--recipient", "elsewhere"]);
+    assert!(refused.contains("no whole address"), "{refused}");
+
+    let id = one[0].split("  ").next().expect("an id");
+    let shown = site.administer(&["delivery", "show", id]);
+    for says in [
+        "recipient  User01@elsewhere.example\n",
+        // It reached no server, so nothing is missing.
+        "  delivered after attempt 1\n    cause: ",
+        "  bounced-async\n    report of relay.example.net",
+        "sending-identity suppression remove -- shop 'User01@elsewhere.example'\n",
+    ] {
+        assert!(shown.contains(says), "{says}: {shown}");
+    }
+    let unknown = delivery(99).to_string();
+    let refused = site.administer_refused(&["delivery", "show", &unknown]);
+    assert!(refused.contains("no such Delivery record"), "{refused}");
+
+    let_it_leave(&site);
+    current_thread().block_on(async {
+        let mut client = desk.sign_in(&secret).await.expect("signed in");
+        for (command, code) in [
+            (format!("MAIL FROM:<{}>\r\n", submission::SENDER), "250 "),
+            (format!("RCPT TO:<{}>\r\n", recipients[0]), "550 5.7.1 "),
+            ("RSET\r\n".to_owned(), "250 "),
+        ] {
+            let reply = client.say(&command).await.expect("an answer");
+            assert!(reply.starts_with(code), "{command}: {reply}");
+        }
+    });
+    wait_until("the refusal is recorded", || {
+        search(&["--status", "suppressed"]) != none
+    });
+    let refused = search(&["--recipient", &recipients[0]]);
+    assert_eq!((refused.len(), &refused[1]), (2, &one[0]), "{refused:?}");
+    let refused_id = refused[0].split("  ").next().expect("an id");
+    let shown = site.administer(&["delivery", "show", refused_id]);
+    for says in [
+        "message    none was taken for this recipient\n",
+        "sending-identity suppression remove -- shop 'User01@elsewhere.example'\n",
+        "  suppressed\n    by the Suppression list: invalid-address, ",
+        &format!("because of delivery {id}, until "),
+    ] {
+        assert!(shown.contains(says), "{says}: {shown}");
+    }
+
+    let log = server.stop();
+    assert!(!log.to_lowercase().contains("elsewhere"), "{log}");
+    assert_nobody_is_named(&site, &log, &recipients);
+    let readings = readings(&site);
+    for expected in [id, &unknown, refused_id] {
+        let expected = format!("delivery_record.read {expected}");
+        assert_eq!(readings.matches(&expected).count(), 1, "{readings}");
+    }
+    // Not those that were refused.
+    let searches = readings.matches("delivery_history.search").count();
+    assert_eq!(searches, searched.get(), "{readings}");
+}
+
 /// The domain whose mail exchanger is the host of these tests.
 const LETTERS: &str = "letters.test";
 
@@ -232,7 +354,7 @@ fn a_message_another_server_took_and_gave_up_bounces_to_its_record() {
     wait_until("the other one is taken", || {
         !taken(LOG, before).is_empty() && server.log().matches("delivery tried").count() >= 2
     });
-    server.stop();
+    let mut log = server.stop();
 
     let found = records(&site, 2);
     let (bounced, _) = &found[0];
@@ -252,7 +374,10 @@ fn a_message_another_server_took_and_gave_up_bounces_to_its_record() {
     server.wait_ready();
     let smtp = SocketAddr::from((Ipv4Addr::LOCALHOST, 25));
     bring_forged(smtp, LETTERS, &recipients[1], [&second, &unknown]);
-    server.stop();
+    let shown = site.administer(&["delivery", "show", &delivery(1).to_string()]);
+    assert!(shown.contains("    report of peer.test"), "{shown}");
+    log.push_str(&server.stop());
+    assert_nobody_is_named(&site, &log, &recipients);
     let again: Vec<_> = records(&site, 2).into_iter().map(|(one, _)| one).collect();
     let found: Vec<_> = found.into_iter().map(|(one, _)| one).collect();
     assert_eq!(again, found);

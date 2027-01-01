@@ -926,6 +926,35 @@ async fn an_entry_never_holds_an_account_id() {
     store.close().await.expect("closed");
 }
 
+#[tokio::test]
+async fn an_entry_of_the_delivery_history_names_an_identity_or_a_record_by_its_id() {
+    let (_site, store) = Site::new("delivery-history").await;
+    let one = std::num::NonZeroU64::MIN;
+    let identity = tabellarius_types::id::SendingIdentityId::from_allocated(one);
+    let record = DeliveryId::from_allocated(one);
+    for (action, target) in [
+        (Action::DeliveryHistorySearch, Target::DeliveryHistory(None)),
+        (
+            Action::DeliveryHistorySearch,
+            Target::DeliveryHistory(Some(identity)),
+        ),
+        (Action::DeliveryRecordRead, Target::DeliveryRecord(record)),
+    ] {
+        let mut batch = Batch::new(Actor::new(Principal::System), Origin::Administrator, 1);
+        batch.push::<AuditFamily>(entry(action, target));
+        let committed = store.submit(DatabaseName::Global, batch).await;
+        committed.expect("committed");
+    }
+    let (search, read) = ("delivery_history.search", "delivery_record.read");
+    let actions = [search, search, read].map(|name| Some(name.to_owned()));
+    assert_eq!(column(&store, "action").await, actions);
+    let targets = ["all".to_owned(), identity.to_string(), record.to_string()];
+    assert_eq!(column(&store, "target").await, targets.map(Some));
+    for other in ["old_value", "new_value"] {
+        assert_eq!(column(&store, other).await, [None, None, None]);
+    }
+}
+
 /// The name is no person's; how many senders and sources there are is told,
 /// and none of them.
 #[tokio::test]

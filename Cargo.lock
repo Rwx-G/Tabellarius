@@ -2330,6 +2330,7 @@ dependencies = [
  "tabellarius-dnscheck",
  "tabellarius-http",
  "tabellarius-identity",
+ "tabellarius-queue",
  "tabellarius-spam",
  "tabellarius-store",
  "tabellarius-types",
@@ -2716,6 +2717,7 @@ dependencies = [
  "icu_properties",
  "idna",
  "serde",
+ "serde_json",
  "thiserror",
 ]
 

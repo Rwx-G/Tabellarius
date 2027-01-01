@@ -10,7 +10,7 @@ A failure has one of three classes:
 
 - **Invalid address.** The recipient goes on the Suppression list of the identity.
 - **Policy.** The receiver wants no mail of this sender or of this server. The address is good, so it goes on no list, and an alert tells the Administrator.
-- **Other.** The message failed, and nothing else follows. Everything the table below does not name is of this class: a full mailbox (`5.2.2`), a domain that does not exist (`5.1.2`), which may be back tomorrow, or a `550` without an enhanced code, which servers give for a missing mailbox and for a policy alike. Some large receivers name no enhanced code, so mail to their dead addresses goes on failing.
+- **Other.** The message failed, and nothing else follows. Everything the table below does not name is of this class: a full mailbox (`5.2.2`), a domain that does not exist (`5.1.2`), which may be back tomorrow, or a `550` without an enhanced code, which servers give for a missing mailbox and for a policy alike. Some large receivers name no enhanced code, so mail to their dead addresses goes on failing. Exchange Online answers `550 5.4.1` for most addresses that do not exist, and for other reasons too: it puts nobody on a list, and the Delivery history says so ([delivery-history.md](delivery-history.md)).
 
 | Codes | What they say | Class | Source |
 |---|---|---|---|
@@ -39,7 +39,10 @@ A few receivers give one code to several things. An answer of this table, from a
 
 | Receiver | Code | Words | What it is | Source, and when it was read |
 |---|---|---|---|---|
-| `google.com` `googlemail.com` | `5.2.1` | `receiving` `rate` | too much mail at once | <https://knowledge.workspace.google.com/admin/support/troubleshooting/gmail-smtp-errors-and-codes>, 2027-01-01 |
+| `google.com` `googlemail.com` | `4.2.1` `5.2.1` | `receiving` `rate` | too much mail at once | <https://knowledge.workspace.google.com/admin/support/troubleshooting/gmail-smtp-errors-and-codes>, 2027-01-01 |
+| `google.com` `googlemail.com` | `4.2.1` | `receiving` `quickly` | too much mail at once | <https://knowledge.workspace.google.com/admin/support/troubleshooting/gmail-smtp-errors-and-codes>, 2027-01-01 |
+| `outlook.com` `mx.microsoft` | `5.2.122` |  | too much mail at once | <https://learn.microsoft.com/en-us/troubleshoot/exchange/email-delivery/ndr/non-delivery-reports-in-exchange-online>, 2027-01-01 |
+| `outlook.com` `mx.microsoft` | `4.3.2` | `recipient` `thread` `limit` | too much mail at once | <https://learn.microsoft.com/en-us/troubleshoot/exchange/email-delivery/ndr/non-delivery-reports-in-exchange-online>, 2027-01-01 |
 
 ## What becomes of mail to an address on the list
 
@@ -73,7 +76,7 @@ tabellarius admin sending-identity suppression remove shop user@example.net --re
 
 `list` shows each recipient with the answer that put it there, since when, until when, and the id of its Delivery record. `remove` takes one off: the next message to it leaves, and a new bounce puts it back. The audit log has both, without an address: a removal is named by the identity and that id.
 
-An address counts whatever its case, and with its tag: `a+shop@example.net` and `a@example.net` are two.
+The case of the letters `a` to `z` does not count in an address, its tag does: `a+shop@example.net` and `a@example.net` are two.
 
 An entry counts for 180 days from when it was made, and `outbound.suppression_retention` sets 1 to 730 days:
 

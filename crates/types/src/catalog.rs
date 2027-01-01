@@ -90,6 +90,8 @@ messages! {
     DomainReputation { host } = "delivery.cause.domain-reputation",
     /// What passed is not of the author.
     FromNotAligned { host } = "delivery.cause.from-not-aligned",
+    /// There may be no such mailbox.
+    MailboxDoubtful { host } = "delivery.cause.mailbox-doubtful",
     /// The mailbox is full.
     MailboxFull = "delivery.cause.mailbox-full",
     /// Nobody uses the mailbox.
@@ -104,6 +106,8 @@ messages! {
     ReverseDns = "delivery.cause.reverse-dns",
     /// The receiver refuses the sender.
     SenderBlocked { host } = "delivery.cause.sender-blocked",
+    /// This sender writes too often to this recipient.
+    SenderRate { host } = "delivery.cause.sender-rate",
     /// This server, or this sender, sends too fast.
     SendingRate { host } = "delivery.cause.sending-rate",
     /// SPF does not pass.
@@ -158,6 +162,9 @@ messages! {
     TlsFailed = "delivery.own.tls-failed",
     /// Nobody takes `SMTPUTF8`.
     Utf8Missing = "delivery.own.utf8-missing",
+
+    /// The recipient was suppressed, as an address that is none.
+    SuppressedInvalidAddress = "delivery.suppressed.invalid-address",
 }
 
 /// The English sentence of the message `code`, where `told` gives its parameters

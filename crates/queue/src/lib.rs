@@ -59,7 +59,8 @@
 //! - The commit that ends the last recipient closes the message, which loses
 //!   its envelope and its body there. The file of the body stays for as long as
 //!   the message or the inbound record names it.
-//! - What remains is the Delivery history: [`delivery_record`] reads what
+//! - What remains is the Delivery history: [`search_history`] finds records,
+//!   [`read_delivery`] reads one as people see it and [`delivery_record`] what
 //!   happened to one recipient, and [`prune_history`] deletes what is older than
 //!   the Operator wants it.
 //! - Where each try went, and how the connection was protected, is in a journal
@@ -92,6 +93,10 @@
 //! - What the policy of a receiver refused is for the Administrator:
 //!   [`policy_failures`] reads it from the history.
 //!
+//! [`Reply::cause`] and [`BounceReport::cause`] say in words what such an answer
+//! means, for [`read_delivery`]; `docs/operations/delivery-history.md` has all of
+//! that table.
+//!
 //! # What a record costs
 //!
 //! Only acceptance, submission, the records of what was refused there and the
@@ -111,6 +116,7 @@ mod attempts;
 mod bounces;
 mod claims;
 mod failure_classes;
+mod history;
 mod inbound;
 mod known_answers;
 mod message;
@@ -133,12 +139,16 @@ pub use attempts::{
 pub use bounces::{BounceRefused, BounceReport, RecordBounce, SentDelivery, sent_delivery};
 pub use claims::{Claim, ClaimedRecipient, Outbound, WaitingRecipients};
 pub use failure_classes::{ClassRow, Codes, FAILURE_CLASSES, FailureClass, Judgment};
+pub use history::{
+    DeliveryHistory, DeliveryStep, DeliverySummary, HistoryPage, HistoryPosition, HistoryQuery,
+    InvalidPlace, SentMessage, StepPosition, read_delivery, search_history,
+};
 pub use inbound::{
     InboundMessage, InboundRecord, OpenRecord, QueueError, RecordState, RecordedTarget, Waiting,
     accept, count_open, delete_released_body, open_records, outcome_op, prune, read_body, record,
     set_outcomes, waiting,
 };
-pub use known_answers::{KNOWN_ANSWERS, KnownAnswer, KnownCause};
+pub use known_answers::{KNOWN_ANSWERS, KnownAnswer, KnownCause, KnownCodes};
 pub use message::{
     DropReason, Envelope, EnvelopeError, Findings, InboundId, InvalidMessage, Notify,
     OriginalRecipient, OutboundId, Outcome, Recipient, Returned, Target, UnknownOutcome,

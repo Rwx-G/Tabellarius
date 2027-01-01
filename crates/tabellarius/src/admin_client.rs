@@ -22,8 +22,9 @@ use tabellarius_admin::{
     BOUNCE_KEYS_ROTATE_PATH, BounceKeyList, BounceKeyRotation, CATCH_ALL_SEGMENT,
     CERTIFICATES_PATH, CHANGES_SEGMENT, CLOCK_PATH, CatchAllChoice, CatchAllChosen,
     CertificateGroup, CertificatePage, CheckOutcome, CheckSubject, ClockReset, ClockStatus,
-    DKIM_CONFIRM_SEGMENT, DKIM_DISCARD_SEGMENT, DKIM_PATH, DKIM_ROTATE_SEGMENT, DKIM_SEGMENT,
-    DOMAINS_PATH, DkimConfirmation, DkimKeyChange, DkimKeyList, DkimKeyPage, DkimKeyView,
+    DELIVERY_RECORDS_PATH, DKIM_CONFIRM_SEGMENT, DKIM_DISCARD_SEGMENT, DKIM_PATH,
+    DKIM_ROTATE_SEGMENT, DKIM_SEGMENT, DOMAINS_PATH, DeliveryList, DeliveryRecordView,
+    DeliverySearch, DkimConfirmation, DkimKeyChange, DkimKeyList, DkimKeyPage, DkimKeyView,
     DnsRecordToPublish, DnssecState, DomainAddition, DomainPage, DomainVerification, DomainView,
     HOST_NAMES_SEGMENT, IssuanceState, IssuedLink, KeyOutcome, LABELING_LINK_PATH,
     LabelingLinkMade, LabelingLinkRequest, Leading, LearningForgotten, LearningRemoval, Listed,
@@ -48,7 +49,12 @@ use tabellarius_admin::{
 };
 use tabellarius_spam::TextHash;
 use tabellarius_types::address::Address;
-use tabellarius_types::limits::{ADMIN_REPLY_MAX_BYTES, ADMIN_REQUEST_TIMEOUT};
+use tabellarius_types::id::DeliveryId;
+use tabellarius_types::limits::{
+    ADMIN_REPLY_MAX_BYTES, ADMIN_REQUEST_TIMEOUT, DELIVERIES_PER_PAGE,
+};
+use tabellarius_types::sending::SendingIdentityName;
+use tabellarius_types::text::is_one_line;
 use tabellarius_types::utc::Utc;
 use tokio::net::UnixStream;
 use zeroize::Zeroizing;
@@ -496,6 +502,37 @@ impl AdminClient {
             reason: reason.map(str::to_owned),
         };
         self.send(Method::DELETE, &suppressions_path(name), &removal)
+    }
+
+    /// The id of the Sending identity `name`; none when there is no such one.
+    pub(crate) fn sending_identity_id(&self, name: &str) -> Result<Option<String>, ClientError> {
+        let Ok(name) = SendingIdentityName::parse_typed(name) else {
+            return Ok(None);
+        };
+        let all = self.sending_identities()?.into_iter();
+        let mut named = all.filter(|identity| identity.name == name.as_str());
+        Ok(named.next().map(|identity| identity.id))
+    }
+
+    /// The Delivery records `search` finds: as many as a page has or a few more, or
+    /// all that are left.
+    pub(crate) fn deliveries(&self, search: DeliverySearch) -> Result<DeliveryList, ClientError> {
+        collected(search, |search| {
+            self.send(Method::POST, DELIVERY_RECORDS_PATH, search)
+        })
+    }
+
+    /// The Delivery record `id` with all its steps.
+    pub(crate) fn delivery(&self, id: DeliveryId) -> Result<DeliveryRecordView, ClientError> {
+        let path = format!("{DELIVERY_RECORDS_PATH}/{id}");
+        let mut record: DeliveryRecordView = self.call(Method::GET, &path, Bytes::new())?;
+        while let Some(next) = record.next.take() {
+            let path = format!("{path}?{AFTER_PARAMETER}={next}");
+            let page: DeliveryRecordView = self.call(Method::GET, &path, Bytes::new())?;
+            record.steps.extend(page.steps);
+            record.next = page.next;
+        }
+        Ok(record)
     }
 
     /// Sets `password` for the account that `link` is of.
@@ -2020,14 +2057,34 @@ impl fmt::Display for VerificationReport<'_> {
     }
 }
 
-/// Text from outside on one line of a terminal, its control characters
-/// escaped.
+/// The pages `next_page` gives for `search`, until they have as many records as one
+/// can have or nothing follows: what is rare is spread over many.
+fn collected<E>(
+    mut search: DeliverySearch,
+    mut next_page: impl FnMut(&DeliverySearch) -> Result<DeliveryList, E>,
+) -> Result<DeliveryList, E> {
+    let mut deliveries = Vec::new();
+    loop {
+        let page = next_page(&search)?;
+        deliveries.extend(page.deliveries);
+        if page.next.is_none() || deliveries.len() >= DELIVERIES_PER_PAGE {
+            return Ok(DeliveryList {
+                deliveries,
+                next: page.next,
+            });
+        }
+        search.after = page.next;
+    }
+}
+
+/// Text from outside on one line of a terminal: what controls it, ends a line or
+/// turns its direction is escaped.
 pub(crate) struct OneLine<'a>(pub(crate) &'a str);
 
 impl fmt::Display for OneLine<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         for character in self.0.chars() {
-            if character.is_control() {
+            if !is_one_line(character.encode_utf8(&mut [0; 4])) {
                 write!(formatter, "{}", character.escape_default())?;
             } else {
                 write!(formatter, "{character}")?;
@@ -2179,6 +2236,8 @@ mod tests {
 
     use tabellarius_types::sending::SendingLimits;
 
+    use tabellarius_admin::DeliveryView;
+
     use super::*;
 
     #[test]
@@ -2190,6 +2249,47 @@ mod tests {
         let written = json(&body).expect("written");
         assert_eq!(written.capacity(), written.len());
         assert_eq!(*written, serde_json::to_vec(&body).expect("written"));
+    }
+
+    #[test]
+    fn a_rare_record_is_looked_for_until_a_page_is_full_or_nothing_follows() {
+        let delivery = DeliveryView {
+            id: "12".to_owned(),
+            identity: "3".to_owned(),
+            identity_name: None,
+            recipient: "user01@example.net".to_owned(),
+            submitted_at_unix_ms: 0,
+            status: "expired".to_owned(),
+            status_at_unix_ms: 0,
+        };
+        let found = |pages: &[usize]| {
+            let mut asked = Vec::new();
+            let page = collected(DeliverySearch::default(), |search| {
+                let number = asked.len();
+                asked.push(search.after.clone());
+                Ok::<_, std::convert::Infallible>(DeliveryList {
+                    deliveries: vec![delivery.clone(); pages[number]],
+                    next: (number + 1 < pages.len()).then(|| number.to_string()),
+                })
+            });
+            let Ok(page) = page;
+            let expected = (0..asked.len()).map(|it| it.checked_sub(1).map(|it| it.to_string()));
+            assert!(asked.iter().cloned().eq(expected), "{asked:?}");
+            (page.deliveries.len(), page.next, asked.len())
+        };
+        assert_eq!(found(&[0]), (0, None, 1));
+        assert_eq!(found(&[1, 0, 1, 1]), (3, None, 4));
+        let full = DELIVERIES_PER_PAGE;
+        assert_eq!(found(&[full, 1]), (full, Some("0".to_owned()), 1));
+        assert_eq!(found(&[1, full, 1]), (full + 1, Some("1".to_owned()), 2));
+    }
+
+    #[test]
+    fn what_controls_a_terminal_or_turns_a_line_is_escaped() {
+        let text = "a\u{1b}[2J\n\u{202e}\u{2066}\u{200f}\u{2028}\u{9b}caf\u{e9}";
+        let shown = OneLine(text).to_string();
+        let escaped = r"a\u{1b}[2J\n\u{202e}\u{2066}\u{200f}\u{2028}\u{9b}";
+        assert_eq!(shown, format!("{escaped}caf\u{e9}"));
     }
 
     #[test]

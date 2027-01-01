@@ -6,6 +6,8 @@ mod attempts;
 mod bodies;
 mod bounces;
 mod failure_classes;
+mod history;
+mod known_answers;
 mod outbound;
 mod outcomes;
 mod policies;

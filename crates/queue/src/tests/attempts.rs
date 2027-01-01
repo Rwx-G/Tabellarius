@@ -18,7 +18,12 @@ use crate::{
 
 const DAY: i64 = 24 * 3_600_000;
 
-fn attempt(delivery: DeliveryId, tried: u32, host: u8, answer: Option<Answer>) -> Attempt {
+pub(super) fn attempt(
+    delivery: DeliveryId,
+    tried: u32,
+    host: u8,
+    answer: Option<Answer>,
+) -> Attempt {
     Attempt {
         delivery,
         tried,

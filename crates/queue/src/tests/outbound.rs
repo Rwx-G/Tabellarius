@@ -80,7 +80,7 @@ pub(super) fn outbound() -> (Outbound, Arc<ManualClock>) {
     (Outbound::new(Arc::clone(&clock) as _), clock)
 }
 
-async fn claim_at(outbound: &Outbound, store: &Store, now: i64) -> Option<Claim> {
+pub(super) async fn claim_at(outbound: &Outbound, store: &Store, now: i64) -> Option<Claim> {
     let claimed = outbound.claim(store, now, &BTreeSet::new()).await;
     claimed.expect("read")
 }
@@ -104,7 +104,7 @@ pub(super) async fn record_time(store: &Store) {
 /// How far a clock that is wrong is from the time.
 const JUMP: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
-fn reply(code: u16) -> Answer {
+pub(super) fn reply(code: u16) -> Answer {
     Answer::from(Reply {
         host: "mx.example.net".into(),
         command: AnsweredCommand::RcptTo,

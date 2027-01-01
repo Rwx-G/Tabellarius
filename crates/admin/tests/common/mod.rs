@@ -21,6 +21,7 @@ use tabellarius_dnscheck::{Answer, Answering, Lookup, RecordType, Verifier};
 use tabellarius_identity::{
     BounceKeys, DkimKeys, Identities, IdentityFamily, RemoveSuppressionList, uses_of_domain,
 };
+use tabellarius_queue::QueueFamily;
 use tabellarius_spam::learning::{Learner, Reading};
 use tabellarius_spam::metric::SPAM_METRIC;
 use tabellarius_spam::reputation::{
@@ -34,7 +35,7 @@ use tabellarius_store::{
 use tabellarius_types::alert::NoAlerts;
 use tabellarius_types::egress::reputation::{Asked, InstallType, Service, Switch};
 use tabellarius_types::host::{DomainName, HostSet};
-use tabellarius_types::limits::SUPPRESSION_LIST_RETENTION;
+use tabellarius_types::limits::{ADMIN_REPLY_MAX_BYTES, SUPPRESSION_LIST_RETENTION};
 use tabellarius_types::{Clock, ManualClock};
 use tokio::sync::watch;
 use tower::ServiceExt;
@@ -72,6 +73,7 @@ pub async fn open_store(Scratch(scratch): &Scratch, clock: Arc<ManualClock>) -> 
         .family::<AuthFamily>()
         .family::<IdentityFamily>()
         .family::<SpamFamily>()
+        .family::<QueueFamily>()
         .family::<Alpha>()
         .family::<Beta>()
         .consumer(SPAM_METRIC)
@@ -276,7 +278,9 @@ pub async fn call(router: Router, request: Request<Body>) -> (StatusCode, String
         .map(|value| value.to_str().expect("text").to_owned())
         .unwrap_or_default();
     let status = response.status();
-    let body = to_bytes(response.into_body(), 1 << 16).await.expect("body");
+    let body = to_bytes(response.into_body(), ADMIN_REPLY_MAX_BYTES)
+        .await
+        .expect("body");
     (status, content_type, body.to_vec())
 }
 

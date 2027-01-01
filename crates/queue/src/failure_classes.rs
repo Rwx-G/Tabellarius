@@ -194,7 +194,7 @@ impl EnhancedCode {
     }
 
     /// Whether it is as final as the basic code `code` is.
-    fn agrees_with(self, code: u16) -> bool {
+    pub(crate) fn agrees_with(self, code: u16) -> bool {
         u16::from(self.class) == code / 100
     }
 }
