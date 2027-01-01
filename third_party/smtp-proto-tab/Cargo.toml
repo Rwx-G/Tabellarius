@@ -12,3 +12,4 @@ publish = false
 
 [dependencies]
 memchr.workspace = true
+zeroize.workspace = true

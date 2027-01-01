@@ -33,14 +33,14 @@ use crate::registry::{assemble, intents};
 
 const AT: i64 = 1_796_515_200_000;
 const GLOBAL: DatabaseName = DatabaseName::Global;
-const MAIL_HOST: &str = "mail.example.com";
-const USER: &str = "user01@example.org";
-const SHOP: &str = "shop";
+pub(crate) const MAIL_HOST: &str = "mail.example.com";
+pub(crate) const USER: &str = "user01@example.org";
+pub(crate) const SHOP: &str = "shop";
 const HERE: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1));
 const ELSEWHERE: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 1));
 
 /// A data directory, removed on drop.
-struct Site(PathBuf);
+pub(crate) struct Site(pub(crate) PathBuf);
 
 impl Drop for Site {
     fn drop(&mut self) {
@@ -48,16 +48,16 @@ impl Drop for Site {
     }
 }
 
-struct Server {
-    store: Arc<Store>,
-    directory: Arc<Directory>,
-    identities: Arc<Identities>,
-    auth: Arc<Auth>,
+pub(crate) struct Server {
+    pub(crate) store: Arc<Store>,
+    pub(crate) directory: Arc<Directory>,
+    pub(crate) identities: Arc<Identities>,
+    pub(crate) auth: Arc<Auth>,
     proof: TlsProof,
 }
 
 impl Site {
-    fn new(name: &str) -> Self {
+    pub(crate) fn new(name: &str) -> Self {
         let root =
             std::env::temp_dir().join(format!("tabellarius-sending-{}-{name}", std::process::id()));
         std::fs::create_dir_all(root.join("data")).expect("created");
@@ -95,7 +95,7 @@ impl Site {
     }
 
     /// A new server with the domain of [`USER`].
-    async fn first_start(&self) -> Server {
+    pub(crate) async fn first_start(&self) -> Server {
         let server = self.start().await;
         server
             .directory
@@ -154,7 +154,7 @@ fn peer() -> Actor {
 }
 
 impl Server {
-    async fn create_shop(&self) {
+    pub(crate) async fn create_shop(&self) {
         let sender = AllowedSender::parse_typed("shop@example.org").expect("a sender");
         let new = NewIdentity {
             name: shop(),
@@ -168,7 +168,7 @@ impl Server {
     }
 
     /// A new credential of the shop, with its secret.
-    async fn credential(&self) -> (SendingCredentialId, String) {
+    pub(crate) async fn credential(&self) -> (SendingCredentialId, String) {
         let label = "a server".to_owned();
         let created =
             self.identities
@@ -205,14 +205,14 @@ impl Server {
         done.await.expect("deleted");
     }
 
-    async fn revoke(&self, id: SendingCredentialId) {
+    pub(crate) async fn revoke(&self, id: SendingCredentialId) {
         let done = self
             .identities
             .revoke_credential(&self.auth, &self.store, peer(), shop(), id);
         done.await.expect("revoked");
     }
 
-    async fn create_account(&self) -> AccountId {
+    pub(crate) async fn create_account(&self) -> AccountId {
         let address = Address::parse_typed(USER).expect("an address");
         let created =
             self.directory
@@ -220,8 +220,9 @@ impl Server {
         created.await.expect("created").id
     }
 
-    async fn app_password(&self, account: AccountId) -> String {
-        let (label, scopes) = ("a phone", Scopes::of(Protocol::Submission));
+    pub(crate) async fn app_password(&self, account: AccountId) -> String {
+        let scopes = Scopes::new([Protocol::Imap, Protocol::Submission]).expect("some");
+        let label = "a phone";
         let origin = Origin::Administrator;
         let created =
             self.auth
@@ -256,7 +257,7 @@ impl Server {
         self.sign_in(SHOP, secret, Protocol::Submission, HERE).await
     }
 
-    async fn stop(self) {
+    pub(crate) async fn stop(self) {
         self.identities.finish().await;
         self.auth.finish().await;
         self.directory.finish().await;
@@ -347,8 +348,8 @@ async fn an_account_and_an_identity_of_one_number_are_stopped_each_alone() {
         assert!(crossed.is_none(), "{login}");
     }
 
-    let user = server.sign_in(USER, &of_account, submission, HERE).await;
-    let user = user.expect("signed in");
+    let user = server.sign_in(USER, &of_account, Protocol::Imap, HERE);
+    let user = user.await.expect("signed in");
     assert!(matches!(user.holder, Holder::Account { account: of, .. } if of == account));
     let application = server.session(&secret).await.expect("signed in");
     server.suspend().await;
@@ -448,9 +449,8 @@ async fn a_store_of_the_version_before_starts_and_gets_identities() {
     server.stop().await;
 
     let server = site.start().await;
-    let submission = Protocol::Submission;
-    let user = server.sign_in(USER, &of_account, submission, HERE).await;
-    assert!(user.is_some(), "the App password works");
+    let user = server.sign_in(USER, &of_account, Protocol::Imap, HERE);
+    let user = user.await.expect("the App password works");
     server.create_shop().await;
     let (_, secret) = server.credential().await;
     assert!(server.session(&secret).await.is_some());

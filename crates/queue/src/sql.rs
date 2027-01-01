@@ -181,4 +181,17 @@ statements! {
     PRUNE_DELIVERIES = "DELETE FROM delivery_records WHERE message IN
          (SELECT position FROM outbound_messages WHERE (closed_at, position) <= (?1, ?2))";
     PRUNE_MESSAGES = "DELETE FROM outbound_messages WHERE (closed_at, position) <= (?1, ?2)";
+
+    /// What the Sending identities sent from a minute on.
+    SENDING_COUNTS = "SELECT identity, minute, recipients FROM sending_counts WHERE minute >= ?1";
+    ADD_TO_COUNT = "INSERT INTO sending_counts (identity, minute, recipients) VALUES (?1, ?2, ?3)
+         ON CONFLICT (minute, identity) DO UPDATE SET recipients = recipients + excluded.recipients";
+    /// Has what was sent after a minute, by a clock that was set back since,
+    /// count in that minute.
+    BRING_COUNTS_BACK = "INSERT INTO sending_counts (identity, minute, recipients)
+         SELECT identity, ?1, recipients FROM sending_counts WHERE minute > ?1
+         ON CONFLICT (minute, identity) DO UPDATE SET recipients = recipients + excluded.recipients";
+    PRUNE_LATER_COUNTS = "DELETE FROM sending_counts WHERE minute > ?1";
+    HAS_OLD_COUNTS = "SELECT EXISTS (SELECT 1 FROM sending_counts WHERE minute < ?1)";
+    PRUNE_COUNTS = "DELETE FROM sending_counts WHERE minute < ?1";
 }

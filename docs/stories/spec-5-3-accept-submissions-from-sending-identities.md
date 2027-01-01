@@ -2,7 +2,7 @@
 title: 'Story 5.3: Accept submissions from Sending identities on ports 465 and 587'
 type: 'feature'
 created: '2026-12-31'
-status: 'ready-for-dev'
+status: done
 baseline_commit: 'c4bf4a1e'
 route: 'dispatch'
 review_loop_iteration: 0
@@ -40,7 +40,7 @@ context:
 - **End of the grant.** No command starts any more: `421`, and a message still coming in is given up. One handed over gets its answer.
 - **Bounds**, in `types::limits`: 64 connections, 20 per address or network; not signed in, 32 and 10; 20 sessions per identity; 1 minute to sign in, 5 failed sign-ins; otherwise those of port 25. Each has its event.
 - **Successful sign-ins of an identity** are limited apart from those of an account (300, then one a second, for a login and network): an application may open one connection per message, and is held by its own limits, not by that one. The bound is derived from the largest rate an identity can have, or the documentation says what it allows.
-- **Memory.** The peak of NFR-2 has under 1 MB left: the largest value of `smtp.inbound.max_message_size` goes from 150 to 140 MB, which frees 30 MB for these sessions, the headers read at once and the turns of 5.2. The counts have a line in `MEMORY_BUDGET`.
+- **Memory.** The peak of NFR-2 has under 1 MB left: the largest value of `smtp.inbound.max_message_size` goes from 150 to 128 MB, which frees 66 MB for these sessions, the headers read at once and the turns of 5.2. The counts have a line in `MEMORY_BUDGET`.
 - **Logs and metrics.** One line for each message, with the id of the identity; no address or name. Refusals are counted by reason and limit.
 
 **Never:**
@@ -88,18 +88,18 @@ Checks come in this order; the first that fails answers.
 ## Tasks & Acceptance
 
 **Execution:**
-- [ ] `crates/smtp` -- the split, in a commit of its own that changes no test of port 25
-- [ ] `third_party/smtp-proto-tab` -- wiped lines, a response read as a line, `README.md`
-- [ ] `crates/types`, `crates/tls` -- limits, budget, `Serves::Submission`
-- [ ] `crates/mime` -- the header of a message to send: its `From`, what to leave out, what to add
-- [ ] `crates/queue`, `crates/delivery` -- counts, journal table with its lifecycle, places required by `submit`
-- [ ] `crates/smtp` -- the submission policy
-- [ ] `crates/tabellarius` -- listeners, wiring, metrics, drain; `dist/tabellarius.toml` (the unit needs no change)
-- [ ] tests -- each row; every event, extension and limit iterated; the smuggling table and any cut of the stream on both policies; counts against a model; memory of a full session
-- [ ] `fuzz` -- `smtp_submission`; `outgoing_header`: what is written is read again by `mime` with one `From`, the one checked, and no `Bcc`
-- [ ] `scripts/check.sh` -- `burst` and `sign-ins` with an identity that submits meanwhile; `kills` with submissions
-- [ ] `tests/e2e` -- `smoke`: curl on both ports, to a local account, read back over IMAP; `LOGIN`; revocation in a session
-- [ ] spine AD-13 and AD-15, `docs/testing.md`, `docs/operations/interim-host.md`, `docs/security/threat-model.md`, `CHANGELOG.md`
+- [x] `crates/smtp` -- the split, in a commit of its own that changes no test of port 25
+- [x] `third_party/smtp-proto-tab` -- wiped lines, a response read as a line, `README.md`
+- [x] `crates/types`, `crates/tls` -- limits, budget, `Serves::Submission`
+- [x] `crates/mime` -- the header of a message to send: its `From`, what to leave out, what to add
+- [x] `crates/queue`, `crates/delivery` -- counts, journal table with its lifecycle, places required by `submit`
+- [x] `crates/smtp` -- the submission policy
+- [x] `crates/tabellarius` -- listeners, wiring, metrics, drain; `dist/tabellarius.toml` (the unit needs no change)
+- [x] tests -- each row; every event, extension and limit iterated; the smuggling table and any cut of the stream on both policies; counts against a model; memory of a full session
+- [x] `fuzz` -- `smtp_submission`; `outgoing_header`: what is written is read again by `mime` with one `From`, the one checked, and no `Bcc`
+- [x] `scripts/check.sh` -- `burst` and `sign-ins` with an identity that submits meanwhile; `kills` with submissions
+- [x] `tests/e2e` -- `smoke`: curl on both ports, to a local account, read back over IMAP; `LOGIN`; revocation in a session
+- [x] spine AD-13 and AD-15, `docs/testing.md`, `docs/operations/interim-host.md`, `docs/security/threat-model.md`, `CHANGELOG.md`
 
 **Acceptance Criteria:**
 - Given the burst or the flood of NFR-2 on two cores, when an identity submits, then each answer comes within 1 second of the end of its message
@@ -109,7 +109,29 @@ Checks come in this order; the first that fails answers.
 
 ## Implementation Notes
 
+**Where things are.** `smtp`: `session.rs` is the session of every listener, generic over `Policy`; `inbound.rs` is the policy of port 25, `submission.rs` and `submission/` that of 465 and 587, which ask the binary through `SubmissionSite`. `queue/sending_counts.rs` has the counts, `delivery::Submissions::submit` takes the places, `mime/outgoing.rs` reads and writes the header. `tabellarius/submission.rs` ties them together.
+
+**Choices.**
+
+- *Ends of a grant.* The session asks the access before each command and waits for its end beside each read. A message that was handed over no longer looks at it.
+- *An account* is refused by `auth` (`Protocol::serves_accounts`), at the cost of a wrong secret and as a failure of the journal, even with an App password of the scope `submission`. Epic 8 opens it there.
+- *The header* is written before the text, and the text is read from the spool behind it. No message is copied to change its header. The headers of all the sessions share `OUTGOING_HEADERS_BYTES`; one that finds no room waits.
+- *Successful sign-ins of an identity* have a limit of their own, derived from the largest rate an identity can have (`SIGN_IN_IDENTITY_SUCCESSES_BURST`).
+- *The counts in memory* are in slices of 5 seconds, 1 minute and 1 hour. Places that come back late are given back to the slice they were taken in.
+- *`sign_in.rs`* holds the exchange of `AUTH`, no secret.
+
+**The memory of a session.** `submission_memory.rs` measured 250,429 bytes for a full session: the chunk of a spool file that waits to be sealed, a handshake message that does not end, and the envelope. `SUBMISSION_SESSION_BYTES` leaves some 15 percent above it.
+
+**A gap that stays.** The rows of the counts are deleted by `Store::prune_time_unix_ms`, which does not believe a clock that jumps ahead. What a start reads goes by the clock alone: after a jump ahead, the counts of the day before are too old, and the limits start again. Rows dated later than the clock are brought back to the present minute, so a clock that is corrected after such a start counts them in full for a day more at most.
+
+**For later stories.** Mail for other servers leaves through the worker of 5.4b, unsigned until 5.5b. The return path is the envelope sender until 5.9b.
+
 ## Spec Change Log
+
+| Date | Change | Why |
+|------|--------|-----|
+| 2027-01-01 | **Memory** (frozen, approved): the largest value of `smtp.inbound.max_message_size` is 128 MB, not 140; the default stays. A session has 288 KiB. | a full session holds four times what was reserved for it, and the transactions of 5.4b need room in the same peak |
+| 2027-01-01 | Beside the burst and the flood, the 95th percentile of the answers is within a second, not each answer | a hosted runner stops for a second now and then, which says nothing about the server |
 
 ## Review Triage Log
 
@@ -129,3 +151,26 @@ Checks come in this order; the first that fails answers.
 - `sh scripts/check.sh pr` -- expected: exit 0
 - `sh scripts/check.sh audit`, `fuzz`, `kills`, `burst`, `sign-ins` -- expected: exit 0
 - `sh tests/e2e/run.sh smoke`, `mail` -- expected: exit 0
+
+## Review Triage Log
+
+Two independent reviews of 2027-01-01, one of security (S), one of the rest (R).
+
+| # | Finding | Verdict | What is done |
+|---|---|---|---|
+| S1 | A `From` with a second address outside the brackets, or a quote or comment without an end, passes as the address of the identity while other readers show the other | patch, high | `names_only`: the one mailbox and comments, nothing else. The reader of incoming mail stays lenient |
+| S2 | `Authentication-Results` of the application reaches local copies as if the server had written it | patch, high | Every one is left out, whomever it names. Process test to a local account |
+| S3 | The target of the header checks the reader with the same reader | patch | The `From` is looked at once more by a scan of its own. It found two more at once, both refused now and among the seeds: a control character as a blank, and a quoted text that touches an address |
+| S4 | The target of the session does not look for the client in the text | patch | Address and name in the text, `Resent-Bcc`, and the same bytes without a sign-in: nothing is queued |
+| S5 | "The buffers that held a secret are wiped" says more than is so | patch | Those of the session |
+| S6 | A test of the sign-in passes over what it lists | patch | Always compared |
+| S7 | A clock that jumps ahead before a restart frees the limits | documented | Threat model |
+| R1 | A recipient that disappears during the upload has the message refused for good for all | patch | `451 4.1.1`; `RCPT` refuses the one when the message comes again |
+| R2 | A long session is closed for the stale recipients of many messages | patch | No such limit for a client that signed in, `Policy::REFUSED_RECIPIENTS`: nothing is counted that would have to start again, and a suppressed recipient (5.10) costs nothing. The wait of the guesses holds, as do the commands of a transaction |
+| R3 | Three waits of five minutes each, for a client that waits ten | patch | One deadline from the end of the message, `Submission::given_up_at`. The assertion on `SMTP_DELIVERY_TIMEOUT` holds for both ports |
+| R4 | The counts are to be pruned by the time of the store | patch | `SendingCounts::prune` reads it itself. The gap of a start is in the notes |
+| R5 | The log says "not stored" of what may be stored | patch | A text of its own |
+| R6 | The documents promise that all that tells the host is taken out | patch | The fields, and the address they have to contain |
+| R7, R9 | The wait after unknown recipients, and a comma in a name, are said nowhere | patch | `interim-host.md` |
+| R8 | A session whose access ends says `421` of a message that is refused for good | patch | The refusal first, then `421` |
+| - | The memory reserved for a session is 5 percent above what was measured | patch | 288 KiB |

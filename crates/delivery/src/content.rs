@@ -322,7 +322,9 @@ impl<R: Read> Read for Announced<R> {
 /// What changes in the header of a message once it was judged.
 #[derive(Clone, Copy)]
 pub(crate) enum Amendment<'a> {
-    /// Nothing: no client sent it.
+    /// Nothing. It was not judged: the server wrote it, or an identity
+    /// submitted it, and then `OutgoingHeader::written` of `mime` has taken out
+    /// what the application says the server found.
     None,
     /// The server says who sent it, and what others say in its name goes.
     Authenticated(&'a Authentication),

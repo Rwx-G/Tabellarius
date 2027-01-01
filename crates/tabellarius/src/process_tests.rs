@@ -17,6 +17,7 @@ mod outbound;
 mod pruning;
 mod reputation;
 mod sandbox;
+mod submission;
 
 use std::ffi::OsString;
 use std::future::poll_fn;

@@ -118,7 +118,7 @@ impl SignInFaults {
 
     /// Whether to log one now: none was for [`SIGN_IN_FAULT_LOG_INTERVAL`].
     /// The caller does it when this says so, since it is not said twice.
-    fn is_to_log(&self) -> bool {
+    pub(crate) fn is_to_log(&self) -> bool {
         let now = self.clock.monotonic();
         let mut logged_at = self
             .logged_at

@@ -14,6 +14,9 @@
 //! one line, not to put in a page without escaping it. The crate does not
 //! check that the sender is who the message says.
 //!
+//! [`OutgoingHeader`] reads the header of a message that is to be sent, where a
+//! doubt is a refusal, and writes it without what nobody is to see.
+//!
 //! [`delivery_report`] reads what a server that gave a message back says of it.
 //!
 //! [`PictureHeader`] reads what a picture says of itself, without decoding it.
@@ -47,6 +50,7 @@ mod html;
 mod identifiers;
 mod kept;
 mod message;
+mod outgoing;
 mod parameters;
 mod picture;
 mod read;
@@ -92,6 +96,7 @@ pub use message::{
     AddressEntry, AddressGroup, Content, Date, Disposition, FileName, Header, Limit, Mailbox,
     Message, Part, Source, TransferEncoding,
 };
+pub use outgoing::{InvalidHeader, OutgoingHeader};
 pub use picture::{GifFrames, PictureHeader, PictureType, is_other_picture, show_first_frame};
 pub use read::read;
 pub use searchable::searchable_text;

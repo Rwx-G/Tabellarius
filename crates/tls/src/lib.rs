@@ -18,10 +18,12 @@
 //! asks for another name, or for none, is refused: no certificate is made
 //! up for it. On SMTP it gets the one of the mail host instead, expired or
 //! not, since a refusal would only make it send in plaintext
-//! ([`Serves::Smtp`]). On IMAP a peer that asks for none gets the one of the
-//! mail host while it is valid ([`Serves::Imap`]). [`ServerTls::has_certificate_whatever_its_dates`] says
-//! whether there is one to offer `STARTTLS` with. [`Certificate::validity`]
-//! gives its dates, for who orders the certificates.
+//! ([`Serves::Smtp`]). Where clients sign in, on IMAP and for submission, a peer
+//! that asks for none gets the one of the mail host while it is valid
+//! ([`Serves::Imap`], [`Serves::Submission`]). Whether there is one to offer
+//! `STARTTLS` with is for [`ServerTls::has_certificate_whatever_its_dates`] to
+//! say on port 25, and for [`ServerTls::has_valid_certificate`] elsewhere.
+//! [`Certificate::validity`] gives its dates, for who orders the certificates.
 //!
 //! rustls reads the name a peer asks for before a certificate is chosen, on
 //! SMTP too. It drops one final dot, takes an IP address for no name, and

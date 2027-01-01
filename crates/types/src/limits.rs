@@ -84,10 +84,11 @@ pub const PASSWORD_HASH_MEMORY_BYTES: u64 = 19 * MIB;
 /// places; whoever comes after them is refused at once (FR-17). A hash takes
 /// some tens of milliseconds, so the last of them waits a few seconds, which
 /// a mail client bears, and longer would only serve a flood. What waits holds
-/// a password and no memory for its hash. As many as [`IMAP_STRANGERS_MAX`]:
-/// after a restart every client signs in at once, and none may be told that
-/// its password is wrong for that. An initial value, not measured.
-pub const PASSWORD_HASHES_WAITING_MAX: usize = 128;
+/// a password and no memory for its hash. As many as [`IMAP_STRANGERS_MAX`] and
+/// [`SUBMISSION_STRANGERS_MAX`]: after a restart every client signs in at once,
+/// and none may be told that its password is wrong for that. An initial value,
+/// not measured.
+pub const PASSWORD_HASHES_WAITING_MAX: usize = 160;
 
 /// The shortest password somebody may choose (FR-17), in code points after
 /// normalization.
@@ -171,6 +172,14 @@ pub const SENDING_QUEUE_EXPIRY_DEFAULT: Duration = Duration::from_secs(5 * DAY_S
 pub const SENDING_QUEUE_EXPIRY_MIN: Duration = Duration::from_secs(60 * 60);
 /// The longest that can be.
 pub const SENDING_QUEUE_EXPIRY_MAX: Duration = Duration::from_secs(7 * DAY_SECONDS);
+
+/// The recipients of each Sending identity in the last minute, hour and day, in
+/// memory. Taken from [`PROCESS_BASELINE_BYTES`]; `queue` holds its types to it.
+pub const SENDING_COUNTS_BYTES: u64 = 128 * KIB;
+
+/// How long the counts of a minute stay in the journal: a day, and the hour by
+/// which the count of a day may free its places late.
+pub const SENDING_COUNTS_RETENTION: Duration = Duration::from_secs(DAY_SECONDS + 60 * 60);
 
 /// The rows the right secrets of one Sending identity take in the journal in
 /// an hour before those of another network share the last one of their
@@ -353,6 +362,18 @@ const _: () = assert!(
     "one network alone uses up the sign-ins of an account"
 );
 
+/// The sign-ins that succeed for one Sending identity in a row, from all
+/// networks together. Beside them no login and network has a limit: an
+/// application may open a connection for each message, so what holds it is the
+/// recipients it may write to. This is as many as the largest limit allows, and
+/// it catches only one that signs in without end and sends nothing.
+pub const SIGN_IN_IDENTITY_SUCCESSES_BURST: u32 = SENDING_RECIPIENTS_RATE_MAX;
+
+/// How long that limit takes to allow one more: the burst again in an hour, the
+/// largest limit of one being that of a message for each of them.
+pub const SIGN_IN_IDENTITY_SUCCESSES_INTERVAL: Duration =
+    Duration::from_millis(60 * 60 * 1000 / SENDING_RECIPIENTS_RATE_MAX as u64);
+
 /// How long a wrong password is remembered after it was last tried, so that
 /// trying it again counts no more: longer than a mail client waits between two
 /// tries. An initial value.
@@ -372,7 +393,8 @@ pub const SIGN_IN_ACCOUNTS_MAX: usize = 2048;
 /// a pair does not stay long.
 pub const SIGN_IN_SUCCESSES_MAX: usize = 512;
 
-/// The accounts whose sign-ins that succeed are counted at once.
+/// The accounts and Sending identities whose sign-ins that succeed are counted
+/// at once.
 pub const SIGN_IN_ACCOUNT_SUCCESSES_MAX: usize = 128;
 
 /// The wrong passwords remembered at once.
@@ -537,10 +559,13 @@ pub const WRITER_TASK_BYTES: u64 = 32 * KIB;
 /// configuration, and what the skeleton lacks (logging, metrics registry,
 /// settings handles, directory and spam tables). S4 measured the skeleton
 /// at 0.4 MiB; the rest is a share for the real binary, less what
-/// [`FETCHES_BYTES`], [`SENDING_IDENTITIES_BYTES`] and [`DKIM_OPEN_KEYS_BYTES`]
-/// took of it.
-pub const PROCESS_BASELINE_BYTES: u64 =
-    8 * MIB - FETCHES_BYTES - SENDING_IDENTITIES_BYTES - DKIM_OPEN_KEYS_BYTES;
+/// [`FETCHES_BYTES`], [`SENDING_IDENTITIES_BYTES`], [`SENDING_COUNTS_BYTES`] and
+/// [`DKIM_OPEN_KEYS_BYTES`] took of it.
+pub const PROCESS_BASELINE_BYTES: u64 = 8 * MIB
+    - FETCHES_BYTES
+    - SENDING_IDENTITIES_BYTES
+    - SENDING_COUNTS_BYTES
+    - DKIM_OPEN_KEYS_BYTES;
 
 /// All `moka` caches together, but the resolver's
 /// ([`DNS_CACHE_BYTES`]). A share, not measured by S4 (none): whoever brings the
@@ -1698,8 +1723,8 @@ pub const SMTP_TEXT_LINE_MAX_BYTES: usize = 64 * KIB as usize;
 /// server take at least.
 pub const SMTP_RECIPIENTS_MAX: usize = 100;
 
-/// The recipients one session may name that are refused for good, before it
-/// is closed: whoever guesses addresses pays a connection for so many. A
+/// The recipients one session of port 25 may name that are refused for good,
+/// before it is closed: whoever guesses addresses pays a connection for so many. A
 /// sender with a stale list has a final answer for as many at each try, so
 /// it comes to the end of it. For a Trusted relay the count starts again with
 /// each message stored: strangers name the recipients, in as many messages.
@@ -1851,6 +1876,93 @@ const _: () = assert!(
     "one network has more than its share, or fills the spool with the largest messages"
 );
 
+/// The connections that submit mail at once, on all their listeners (NFR-9).
+/// What a session is not told otherwise here is as on port 25. The limits of
+/// submission are initial values: an application opens a few connections.
+pub const SUBMISSION_CONNECTIONS_MAX: usize = 64;
+
+/// The connections of [`SUBMISSION_CONNECTIONS_MAX`] one address may have, or
+/// one IPv6 network of 48 bits.
+pub const SUBMISSION_CONNECTIONS_PER_ADDRESS_MAX: usize = 20;
+
+/// The connections of [`SUBMISSION_CONNECTIONS_MAX`] whose peer has not signed
+/// in.
+pub const SUBMISSION_STRANGERS_MAX: usize = 32;
+
+/// The connections of [`SUBMISSION_STRANGERS_MAX`] one address may have, or one
+/// IPv6 network of 48 bits.
+pub const SUBMISSION_STRANGERS_PER_ADDRESS_MAX: usize = 10;
+
+/// The sessions one Sending identity may have at once.
+pub const SUBMISSION_SESSIONS_PER_IDENTITY_MAX: usize = 20;
+
+const _: () = assert!(
+    SUBMISSION_STRANGERS_PER_ADDRESS_MAX < SUBMISSION_STRANGERS_MAX
+        && SUBMISSION_STRANGERS_MAX < SUBMISSION_CONNECTIONS_MAX
+        && SUBMISSION_CONNECTIONS_PER_ADDRESS_MAX < SUBMISSION_CONNECTIONS_MAX
+        && SUBMISSION_SESSIONS_PER_IDENTITY_MAX < SUBMISSION_CONNECTIONS_MAX,
+    "one address, one identity or those who never sign in take every connection"
+);
+
+const _: () = assert!(
+    SUBMISSION_CONNECTIONS_PER_ADDRESS_MAX * SMTP_MESSAGE_SIZE_MAX_BYTES < SPOOL_FILES_BYTES,
+    "one application fills the spool with the largest messages"
+);
+
+/// How long a peer may take to sign in, from the start of its connection.
+pub const SUBMISSION_SIGN_IN_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The failed sign-ins of one session before it is closed.
+pub const SUBMISSION_SIGN_INS_FAILED_MAX: usize = 5;
+
+/// The longest login of a client that submits: that of an account, which is
+/// refused as a wrong password is, is longer than the name of a Sending
+/// identity.
+pub const SUBMISSION_LOGIN_MAX_BYTES: usize = INBOUND_ADDRESS_MAX_BYTES;
+
+const _: () = assert!(
+    SENDING_IDENTITY_NAME_MAX_LEN <= SUBMISSION_LOGIN_MAX_BYTES,
+    "a Sending identity has a name it cannot sign in with"
+);
+
+/// The longest header of a message that is submitted. It is held in memory and
+/// written again, so it is bounded apart from the message.
+pub const OUTGOING_HEADER_MAX_BYTES: usize = 128 * KIB as usize;
+
+const _: () = assert!(
+    2 * OUTGOING_HEADER_MAX_BYTES <= AUTHENTICATED_HEADER_MAX_BYTES
+        && 2 * OUTGOING_HEADER_MAX_BYTES < SIGNED_HEADER_BYTES_MAX,
+    "what is added to a header as it leaves has it signed in vain"
+);
+
+/// How many times its length a header that is submitted takes while it is read
+/// and written again: as it came, as it leaves, and its `From` in two forms.
+pub const OUTGOING_HEADER_GROWTH: usize = 4;
+
+/// The headers of submitted messages in memory at once, from when they are read
+/// until their messages are queued, each [`OUTGOING_HEADER_GROWTH`] times. One
+/// that finds no room waits. Ordinary ones have a few KB.
+pub const OUTGOING_HEADERS_BYTES: usize = MIB as usize;
+
+const _: () = assert!(
+    OUTGOING_HEADER_GROWTH * OUTGOING_HEADER_MAX_BYTES <= OUTGOING_HEADERS_BYTES,
+    "the longest header would wait for ever"
+);
+
+/// The memory one session that submits may hold, the text of its message
+/// excluded but for the last chunk, which waits to be sealed in its file: as
+/// [`SMTP_SESSION_BYTES`], but its recipients lead to no account yet, have no
+/// DSN parameters, and no client is checked.
+/// `crates/smtp/tests/submission_memory.rs` measures it.
+pub const SUBMISSION_SESSION_BYTES: u64 = 288 * KIB;
+
+/// The memory of everything that submits at once: the sessions, each with its
+/// grant, and the headers. No line of [`MEMORY_BUDGET`]: an idle server has
+/// none.
+pub const SUBMISSION_SESSIONS_BYTES: u64 = SUBMISSION_CONNECTIONS_MAX as u64
+    * (SUBMISSION_SESSION_BYTES + SIGN_IN_GRANT_BYTES)
+    + OUTGOING_HEADERS_BYTES as u64;
+
 /// The connections IMAP serves at once on all its listeners (NFR-9): a few
 /// for each device of the users of one host.
 pub const IMAP_CONNECTIONS_MAX: usize = 512;
@@ -1881,7 +1993,7 @@ const _: () = assert!(
 // A session has one sign-in at a time, and the hash of one that was given up
 // keeps a place of those that run.
 const _: () = assert!(
-    IMAP_STRANGERS_MAX <= PASSWORD_HASHES_WAITING_MAX,
+    IMAP_STRANGERS_MAX + SUBMISSION_STRANGERS_MAX <= PASSWORD_HASHES_WAITING_MAX,
     "those who sign in over IMAP at once are refused for being many"
 );
 
@@ -2289,8 +2401,9 @@ pub const IMAP_SESSIONS_BYTES: u64 = IMAP_CONNECTIONS_MAX as u64 * IMAP_SESSION_
 /// (RFC 5321, section 4.5.3.2.6). Past it, it sends the message again.
 pub const SMTP_SENDER_PATIENCE: Duration = Duration::from_secs(10 * 60);
 
-/// How long a message received on port 25 may wait to be read by a delivery.
-/// Past it the peer is told to come back, and nothing is stored. A message
+/// How long a message may wait from its end on, received on port 25 or
+/// submitted, to be read by what stores it: all its waits together. Past it
+/// the peer is told to come back, and nothing is stored. A message
 /// that was read whole by then goes to its commit, for which the rest of
 /// [`SMTP_SENDER_PATIENCE`] is left. An initial value, not measured.
 pub const SMTP_DELIVERY_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -2327,6 +2440,7 @@ const _: () = assert!(
         + INBOUND_DELIVERIES_BYTES
         + INBOUND_RECORDINGS_BYTES
         + SUBMISSION_RECORDINGS_BYTES
+        + SUBMISSION_SESSIONS_BYTES
         + OUTBOUND_TRANSACTIONS_BYTES
         + IMAP_SESSIONS_BYTES
         + IMAP_READS_BYTES
@@ -4887,6 +5001,7 @@ pub const MEMORY_BUDGET: &[BudgetLine] = &[
     ),
     line("limiter of the sign-ins", SIGN_IN_LIMITER_BYTES as u64),
     line("Sending identities", SENDING_IDENTITIES_BYTES),
+    line("recipients of the Sending identities", SENDING_COUNTS_BYTES),
     line("open DKIM keys", DKIM_OPEN_KEYS_BYTES),
     line("certificates in use", CERTIFICATES_BYTES),
     line(

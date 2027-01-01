@@ -1663,7 +1663,7 @@ async fn a_message_half_read_when_it_is_too_late_is_never_stored() {
             Way::SeveralAccounts => Box::pin(receiving),
         };
         {
-            let mut delivery = pin!(deliveries.in_time(&gate, receiving));
+            let mut delivery = pin!(in_time(&gate, &deliveries.giving_up, too_late(), receiving));
             tokio::select! {
                 _ = &mut delivery => panic!("the text is not read"),
                 reached = soon("a reader", reading.recv()) => reached.expect("a reader"),
@@ -1718,7 +1718,7 @@ async fn a_delivery_dropped_in_its_reading_lets_the_store_go_at_once() {
     {
         let deliveries = stage.deliveries();
         let delivery = reception.receive(&stage.store, mail);
-        let mut delivery = pin!(deliveries.in_time(&gate, delivery));
+        let mut delivery = pin!(in_time(&gate, &deliveries.giving_up, too_late(), delivery));
         tokio::select! {
             _ = &mut delivery => panic!("the text is not read"),
             reached = soon("a reader", reading.recv()) => reached.expect("a reader"),

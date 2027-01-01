@@ -9,7 +9,8 @@
  * out of the range of their RFC, dates that are not whole, repeated or
  * contradictory parameters, broken xtext, open quotes and words no command
  * takes are refused; mechanisms are read by the names they are written with;
- * `XCLIENT` and `XFORWARD` are commands.
+ * `XCLIENT` and `XFORWARD` are commands; an initial response is told apart from
+ * none.
  */
 
 use std::borrow::Cow;
@@ -112,7 +113,8 @@ impl<'a> Request<Cow<'a, str>> {
                     if parser.stop_char == LF {
                         return Ok(Request::Auth {
                             mechanism,
-                            initial_response,
+                            initial_response: (!initial_response.is_empty())
+                                .then(|| ClientResponse::new(initial_response.as_bytes())),
                         });
                     }
                 }
@@ -1035,56 +1037,56 @@ mod tests {
                 "AUTH GSSAPI",
                 Ok(Request::Auth {
                     mechanism: AUTH_GSSAPI,
-                    initial_response: "".into(),
+                    initial_response: None,
                 }),
             ),
             (
                 "AUTH ECDSA-NIST256P-CHALLENGE =",
                 Ok(Request::Auth {
                     mechanism: AUTH_ECDSA_NIST256P_CHALLENGE,
-                    initial_response: "=".into(),
+                    initial_response: Some(ClientResponse::new(b"=")),
                 }),
             ),
             (
                 "AUTH SCRAM-SHA-256-PLUS base64_goes_here",
                 Ok(Request::Auth {
                     mechanism: AUTH_SCRAM_SHA_256_PLUS,
-                    initial_response: "base64_goes_here".into(),
+                    initial_response: Some(ClientResponse::new(b"base64_goes_here")),
                 }),
             ),
             (
                 "AUTH PLAIN  dGVzdA==",
                 Ok(Request::Auth {
                     mechanism: AUTH_PLAIN,
-                    initial_response: "dGVzdA==".into(),
+                    initial_response: Some(ClientResponse::new(b"dGVzdA==")),
                 }),
             ),
             (
                 "AUTH LOGIN   dGVzdA==",
                 Ok(Request::Auth {
                     mechanism: AUTH_LOGIN,
-                    initial_response: "dGVzdA==".into(),
+                    initial_response: Some(ClientResponse::new(b"dGVzdA==")),
                 }),
             ),
             (
                 "AUTH PLAIN  =",
                 Ok(Request::Auth {
                     mechanism: AUTH_PLAIN,
-                    initial_response: "=".into(),
+                    initial_response: Some(ClientResponse::new(b"=")),
                 }),
             ),
             (
                 "AUTH PLAIN   ",
                 Ok(Request::Auth {
                     mechanism: AUTH_PLAIN,
-                    initial_response: "".into(),
+                    initial_response: None,
                 }),
             ),
             (
                 "AUTH ECDSA-NIST256P-CHALLENGE100 abcde",
                 Ok(Request::Auth {
                     mechanism: 0,
-                    initial_response: "abcde".into(),
+                    initial_response: Some(ClientResponse::new(b"abcde")),
                 }),
             ),
             (
@@ -2716,7 +2718,7 @@ mod tests {
                     parse(&format!("AUTH {name} =")),
                     Ok(Request::Auth {
                         mechanism,
-                        initial_response: "=".into()
+                        initial_response: Some(ClientResponse::new(b"="))
                     }),
                     "{name}"
                 );

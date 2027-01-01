@@ -6,6 +6,7 @@ mod attempts;
 mod bodies;
 mod outbound;
 mod outcomes;
+mod sending_counts;
 
 use std::io::Cursor;
 use std::net::{IpAddr, Ipv4Addr};

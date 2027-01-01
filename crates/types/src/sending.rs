@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::address::{Address, InvalidAddress, check_dot_string};
+use crate::address::{Address, InvalidAddress, check_dot_string, unquoted};
 use crate::host::DomainName;
 use crate::limits::{
     SENDING_IDENTITY_NAME_MAX_LEN, SENDING_QUEUE_EXPIRY_DEFAULT, SENDING_QUEUE_EXPIRY_MAX,
@@ -191,6 +191,33 @@ impl AllowedSender {
             domain,
             local_part: local_part.to_ascii_lowercase(),
         })
+    }
+
+    /// Whether `address`, as a message or its envelope writes it, is one of
+    /// those. Neither case nor quotes tell two apart. A `*` stands for ASCII
+    /// characters alone, those shown with a glyph: what is hidden or foreign in
+    /// an address would say something else to its reader than to the Operator.
+    ///
+    /// ```
+    /// use tabellarius_types::sending::AllowedSender;
+    ///
+    /// let sender = AllowedSender::parse_typed("news-*@example.org").expect("a pattern");
+    /// assert!(sender.allows("\"News-01\"@EXAMPLE.org"));
+    /// assert!(!sender.allows("news@example.org"));
+    /// ```
+    pub fn allows(&self, address: &str) -> bool {
+        let Some((local_part, domain)) = address.rsplit_once('@') else {
+            return false;
+        };
+        let local_part = unquoted(local_part).to_ascii_lowercase();
+        let is_allowed = match self.local_part.split_once(WILDCARD) {
+            Some((start, end)) => local_part
+                .strip_prefix(start)
+                .and_then(|rest| rest.strip_suffix(end))
+                .is_some_and(|run| run.bytes().all(|byte| byte.is_ascii_graphic())),
+            None => local_part == self.local_part,
+        };
+        is_allowed && DomainName::parse_typed(domain).is_ok_and(|domain| domain == self.domain)
     }
 
     /// The part before the `@`, with its `*` if it has one.
@@ -492,6 +519,38 @@ mod tests {
             ),
         ] {
             assert_eq!(AllowedSender::parse_typed(text), Err(rule), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_sender_is_allowed_in_every_way_it_is_written_and_no_other_is() {
+        for (allowed, address, expected) in [
+            ("shop@example.org", "Shop@Example.ORG", true),
+            ("shop@example.org", "\"sh\\op\"@example.org.", true),
+            ("shop@example.org", "shop+a@example.org", false),
+            ("shop@example.org", "shop@mail.example.org", false),
+            ("shop@example.org", "shop@example.net", false),
+            ("shop@example.org", "shop", false),
+            ("shop@example.org", "", false),
+            ("shop@example.org", "shop@example.net@example.org", false),
+            ("a@b\u{fc}cher.example", "a@B\u{dc}CHER.example", true),
+            ("a@b\u{fc}cher.example", "a@xn--bcher-kva.example", true),
+            ("*@example.org", "anybody@example.org", true),
+            ("*@example.org", "\"a@b\"@example.org", true),
+            ("*@example.org", "a@[192.0.2.1]", false),
+            ("*@example.org", "ann\u{e9}@example.org", false),
+            ("*@example.org", "\"a b\"@example.org", false),
+            ("news-*@example.org", "news-@example.org", true),
+            ("news-*@example.org", "news@example.org", false),
+            ("a*a@example.org", "aa@example.org", true),
+            ("a*a@example.org", "a@example.org", false),
+            ("a*b@example.org", "axxb@example.org", true),
+            ("a*b@example.org", "axxbc@example.org", false),
+            // Its `*` is one of the pattern, not one of the address alone.
+            ("a@example.org", "*@example.org", false),
+        ] {
+            let sender = AllowedSender::parse_typed(allowed).expect(allowed);
+            assert_eq!(sender.allows(address), expected, "{allowed}: {address}");
         }
     }
 

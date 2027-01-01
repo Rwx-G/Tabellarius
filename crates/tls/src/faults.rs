@@ -50,6 +50,7 @@ impl ServerTls {
             Serves::Https => "https",
             Serves::Smtp { .. } => "smtp",
             Serves::Imap { .. } => "imap",
+            Serves::Submission { .. } => "submission",
         };
         let now = self.clock.monotonic();
         let LoggedFaults(logged) = &self.logged_faults;
@@ -99,6 +100,7 @@ mod tests {
                 Serves::Https,
                 Serves::Smtp { mail_host },
                 Serves::Imap { mail_host },
+                Serves::Submission { mail_host },
             ] {
                 for fault in &faults {
                     let is_logged = tls.is_fault_to_log(serves, fault);

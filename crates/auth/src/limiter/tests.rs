@@ -1,7 +1,8 @@
 use std::net::Ipv4Addr;
 
 use tabellarius_types::ManualClock;
-use tabellarius_types::id::AllocatedId;
+use tabellarius_types::id::{AllocatedId, SendingIdentityId};
+use tabellarius_types::limits::SENDING_RECIPIENTS_RATE_MAX;
 
 use super::*;
 
@@ -347,6 +348,29 @@ fn sign_ins_without_end_wait_and_wrong_passwords_do_not_count_among_them() {
     bench.clock.elapse(wait);
     succeed(1).expect("one more");
     succeed(1).expect_err("no other one");
+}
+
+/// One connection for each recipient of the largest limit, all from one host.
+#[test]
+fn a_sending_identity_signs_in_as_often_as_it_may_send() {
+    let bench = bench(rate(1000, MINUTE), rate(1000, MINUTE));
+    let identity = |number: u64| {
+        let number = number.try_into().expect("not 0");
+        HolderId::SendingIdentity(SendingIdentityId::from_allocated(number))
+    };
+    let succeed = |number| bench.limiter.succeed(bench.who(1), identity(number));
+    for _ in 0..SENDING_RECIPIENTS_RATE_MAX {
+        succeed(1).expect("as many as it may send");
+    }
+    let limited = succeed(1).expect_err("without end");
+    let (by, wait) = (LimitedBy::Successes, IDENTITY_SUCCESSES.interval);
+    assert_eq!(limited, Limited { by, wait });
+    succeed(2).expect("another one");
+    assert!(bench.charge(1).is_ok(), "it tells that the secret is right");
+    bench.clock.elapse(Duration::from_secs(60 * 60));
+    for _ in 0..SENDING_RECIPIENTS_RATE_MAX {
+        succeed(1).expect("as many again in an hour");
+    }
 }
 
 /// New networks do not start afresh, and nobody else is told.

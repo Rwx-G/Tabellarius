@@ -344,17 +344,11 @@ async fn an_account_and_an_identity_of_one_number_do_not_touch_each_other() {
     assert!(application.is_ended() && !account.is_ended());
     site.applications.resume(SHOP);
 
-    // The identity signs in as often as anybody may, from everywhere.
-    let mut limited = false;
-    for number in 0..=SIGN_IN_ACCOUNT_SUCCESSES_BURST {
-        let [_, _, third, fourth] = number.to_be_bytes();
-        let peer = IpAddr::V4(Ipv4Addr::new(198, 18 + third, fourth, 1));
-        let outcome = site
-            .sign_in_from(&auth, &store, SHOP, &secret, Protocol::Submission, peer)
-            .await;
-        limited |= matches!(outcome, Err(SignInError::Limited { .. }));
+    // The identity signs in more often than an account may, from one network
+    // too.
+    for _ in 0..=SIGN_IN_ACCOUNT_SUCCESSES_BURST {
+        assert!(submission(&site, &auth, &store, SHOP, &secret).await);
     }
-    assert!(limited);
     of_account().await;
     let journal = site.journal(&auth, &store).await;
     assert!(

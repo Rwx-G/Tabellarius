@@ -54,6 +54,7 @@ mod shadow_reports;
 mod spam;
 mod spam_metric;
 mod spam_reports;
+mod submission;
 mod supervisor;
 mod watchdog;
 mod web_pages;

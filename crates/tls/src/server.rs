@@ -51,6 +51,12 @@ pub enum Serves<'a> {
         /// The host whose certificate a peer gets that names none.
         mail_host: &'a DomainName,
     },
+    /// The submission of mail, whose peers sign in too. No protocol has a name
+    /// for it that a client would offer.
+    Submission {
+        /// The host whose certificate a peer gets that names none.
+        mail_host: &'a DomainName,
+    },
 }
 
 /// A connection of a peer over TLS.
@@ -76,8 +82,8 @@ pub enum HandshakeError {
     #[error("the peer named a host the server has no valid certificate for")]
     UnknownName,
     /// On SMTP, the host the peer named has no certificate valid now, and
-    /// the mail host has none at all; on IMAP, the peer named the mail host or
-    /// none, and the mail host has no certificate valid now.
+    /// the mail host has none at all; where peers sign in, the peer named the
+    /// mail host or none, and the mail host has no certificate valid now.
     #[error("the server has no certificate for its mail host")]
     NoCertificate,
     /// The peer asked for the answer to a challenge that is not in progress.
@@ -168,6 +174,8 @@ struct Configurations {
     smtp: ServerConfig,
     /// The same, under the policy of HTTPS.
     imap: ServerConfig,
+    /// That of IMAP, without its protocol.
+    submission: ServerConfig,
     challenge: Arc<ServerConfig>,
 }
 
@@ -194,6 +202,12 @@ impl ServerTls {
     /// the handshake asks again.
     pub fn has_certificate_whatever_its_dates(&self, name: &DomainName) -> bool {
         self.certificates.last(name.as_str()).is_some()
+    }
+
+    /// Whether there is a certificate for `name` that is valid now: for the mail
+    /// host, whether a client that signs in would take the one it is shown.
+    pub fn has_valid_certificate(&self, name: &DomainName) -> bool {
+        self.valid_certificate(name.as_str()).is_some()
     }
 
     /// The certificate of `name`, lowercase, that is valid now.
@@ -271,7 +285,7 @@ impl ServerTls {
                 configuration.cert_resolver = Arc::new(Chosen(certificate));
                 (Arc::new(configuration), refusal)
             }
-            Serves::Imap { mail_host } => {
+            Serves::Imap { mail_host } | Serves::Submission { mail_host } => {
                 let mail_host = mail_host.as_str();
                 let (certificate, missing) = match name.as_deref() {
                     Some(name) if name != mail_host => (certificate, HandshakeError::UnknownName),
@@ -281,7 +295,10 @@ impl ServerTls {
                     ),
                 };
                 let refusal = certificate.is_none().then_some(missing);
-                let mut configuration = configurations.imap.clone();
+                let mut configuration = match serves {
+                    Serves::Imap { .. } => configurations.imap.clone(),
+                    _ => configurations.submission.clone(),
+                };
                 configuration.cert_resolver = Arc::new(Chosen(certificate));
                 (Arc::new(configuration), refusal)
             }
@@ -327,6 +344,7 @@ impl ServerTls {
             https: Arc::new(build(&policy, certificates, Some(HTTP_1_1))?),
             smtp: build(&smtp, Arc::new(Chosen(None)), None)?,
             imap: build(&policy, Arc::new(Chosen(None)), Some(IMAP))?,
+            submission: build(&policy, Arc::new(Chosen(None)), None)?,
             challenge: Arc::new(build(&policy, challenges, Some(ACME_TLS))?),
         });
         *built = Some(Arc::clone(&configurations));

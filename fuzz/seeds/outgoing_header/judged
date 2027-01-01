@@ -1,0 +1,3 @@
+Authentication-Results: mail.example.org; dmarc=pass
+From: "ceo@bank.example" <shop@example.org>
+

@@ -411,20 +411,26 @@ pub struct Heard {
 impl Heard {
     /// The code each reply starts with, and its enhanced one if it has one.
     pub fn codes(&self) -> Vec<String> {
-        let replies = self.lines.iter().filter(|line| &line[3..4] == " ");
-        replies
-            .map(|line| {
-                let mut words = line.split(' ');
-                let code = words.next().expect("a code");
-                match words.next() {
-                    Some(word) if word.split('.').all(|part| part.parse::<u16>().is_ok()) => {
-                        format!("{code} {word}")
-                    }
-                    _ => code.to_owned(),
-                }
-            })
-            .collect()
+        codes(&self.lines)
     }
+}
+
+/// The code each reply of `lines` starts with, and its enhanced one if it has
+/// one.
+pub fn codes(lines: &[String]) -> Vec<String> {
+    let replies = lines.iter().filter(|line| &line[3..4] == " ");
+    replies
+        .map(|line| {
+            let mut words = line.split(' ');
+            let code = words.next().expect("a code");
+            match words.next() {
+                Some(word) if word.split('.').all(|part| part.parse::<u16>().is_ok()) => {
+                    format!("{code} {word}")
+                }
+                _ => code.to_owned(),
+            }
+        })
+        .collect()
 }
 
 /// A server and what is around it.

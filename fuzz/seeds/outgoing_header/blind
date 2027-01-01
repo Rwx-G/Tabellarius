@@ -1,0 +1,5 @@
+Bcc: b@example.org,
+ c@example.org
+From: a@example.org
+RESENT-BCC: d
+

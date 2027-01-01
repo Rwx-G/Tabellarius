@@ -26,7 +26,9 @@ use tabellarius_types::actor::{Actor, Origin, Principal};
 use tabellarius_types::address::Address;
 use tabellarius_types::host::{DomainName, HostSet};
 use tabellarius_types::id::{AccountId, AllocatedId, MailboxId, MessageId};
+use tabellarius_types::limits::SENDING_RECIPIENTS_RATE_MAX;
 use tabellarius_types::peer::OriginalClient;
+use tabellarius_types::sending::SendingLimits;
 
 /// A splitmix64 generator: the tests need reproducible draws, not
 /// cryptographic ones.
@@ -75,6 +77,17 @@ pub fn system() -> Actor {
 #[allow(dead_code, reason = "each test binary uses what it needs of it")]
 pub fn domain() -> DomainName {
     DomainName::parse("example.org").expect("a name")
+}
+
+/// The widest limits an identity can have: what is not about them reaches none.
+#[allow(dead_code, reason = "each test binary uses what it needs of it")]
+pub fn widest_limits() -> SendingLimits {
+    SendingLimits {
+        per_minute: SENDING_RECIPIENTS_RATE_MAX,
+        per_hour: SENDING_RECIPIENTS_RATE_MAX,
+        per_day: SENDING_RECIPIENTS_RATE_MAX,
+        ..SendingLimits::default()
+    }
 }
 
 /// Starts what a server starts of it on the files under `root`.

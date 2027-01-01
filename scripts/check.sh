@@ -53,11 +53,12 @@
 #                                 one address keeps that of others waiting,
 #                                 what a server does whose filter has no
 #                                 thread left, and whether messages are read
-#                                 beside mail that keeps coming (the nightly
-#                                 workflow)
+#                                 beside mail that keeps coming, and submitted
+#                                 beside the burst (the nightly workflow)
 #   sh scripts/check.sh sign-ins  what a flood of guesses leaves of the
 #                                 release binary on two cores, against NFR-2
-#                                 and NFR-3, and whether the time of a
+#                                 and NFR-3, whether an application submits
+#                                 meanwhile, and whether the time of a
 #                                 refusal tells which addresses have an
 #                                 account (the nightly workflow)
 #   sh scripts/check.sh memory    the memory of the release binary while the
@@ -100,10 +101,10 @@
 # mixed writes, as many of account creations, of deliveries, of inbound
 # messages, of their fan-out, of submitted mail with the attempts to deliver
 # it, of the deliveries to other servers, of an account that learns, of the
-# learner that reads what its User moves and of the server while it receives
-# mail on port 25, stops a learner anywhere in the random commands of
-# TABELLARIUS_LEARNER_SEEDS clients (400 unless set), and times the recovery of
-# an account of
+# learner that reads what its User moves, of the server while it receives mail
+# on port 25 and while applications submit some, stops a learner anywhere in
+# the random commands of TABELLARIUS_LEARNER_SEEDS clients (400 unless set),
+# and times the recovery of an account of
 # TABELLARIUS_RECOVERY_BYTES of blobs (32 MiB unless set); the powerloss tier runs
 # TABELLARIUS_POWER_CUTS power cuts (5 unless set) of mixed writes, as many
 # of submitted mail, and as many of the server while it receives mail, in a privileged container of the
@@ -193,9 +194,10 @@ FLOOD_COST=a_flood_of_costly_messages_has_no_forged_one_accepted
 FILES_COST=the_files_of_the_largest_messages_are_judged_in_time
 FILES_LOAD=the_layer_is_in_time_for_many_recipients_under_load
 # Followed by two colons and the name of a test: these start the server and
-# send mail to its port 25.
+# send it mail.
 MAIL_TEST='cargo test -p tabellarius --lib --locked -- --ignored --nocapture --exact process_tests::inbound'
 MAIL_KILLS=received_mail_survives_forced_kills
+SUBMITTED_KILLS=submitted_mail_survives_forced_kills
 MAIL_POWER_CUTS=received_mail_survives_power_cuts
 MAIL_BURST=a_burst_of_mail_stays_within_the_memory_ceiling
 MAIL_BURST_WITHOUT_DNS=a_burst_that_waits_for_a_silent_nameserver_stays_within_the_memory_ceiling
@@ -529,7 +531,8 @@ case $TIER in
       run_tests_named $MOVES_KILLS -- $MOVES_KILLS_TEST $MOVES_KILLS
       export TABELLARIUS_LEARNER_SEEDS=$LEARNER_SEEDS
       run_tests_named $MOVES_SAID $MOVES_PAST_A_DAY -- $MOVES_TEST $MOVES_SAID $MOVES_PAST_A_DAY
-      run_tests_named $MAIL_KILLS -- $MAIL_TEST::$MAIL_KILLS" \
+      run_tests_named $MAIL_KILLS -- $MAIL_TEST::$MAIL_KILLS
+      run_tests_named $SUBMITTED_KILLS -- $MAIL_TEST::submitted::$SUBMITTED_KILLS" \
       --privileged -e TABELLARIUS_EXT4_FS=/ext4-fs -e TABELLARIUS_REQUIRE_EXT4_FS=1 \
       -e TABELLARIUS_KILLS -e TABELLARIUS_RECOVERY_BYTES
     ;;
