@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use tabellarius_alert::Alerts;
 use tabellarius_auth::Auth;
-use tabellarius_queue::Outbound;
+use tabellarius_queue::{AttemptSweep, Outbound};
 use tabellarius_store::{
     IntentFailed, IntentId, IntentSweep, MaintenanceReport, Store, StoreError,
 };
@@ -27,6 +27,8 @@ pub(crate) struct Tended {
     pub(crate) outbound: Arc<Outbound>,
     /// How long the Delivery history is kept.
     pub(crate) history_retention: Box<dyn Fn() -> Duration + Send + Sync>,
+    /// Told how many recipients on other servers ended, their time over.
+    pub(crate) expired: Box<dyn Fn(u64) + Send + Sync>,
 }
 
 /// Calls [`Store::maintain`] every `interval` until the store is closed,
@@ -46,6 +48,7 @@ pub(crate) async fn run(
 ) {
     let mut failures = Repeats::default();
     let mut daily = DailyPass::default();
+    let mut attempts = AttemptSweep::default();
     // What the last call left open: an intent started since the start, too.
     let mut last = None;
     loop {
@@ -70,9 +73,13 @@ pub(crate) async fn run(
         if report.wall_clock_high_water_unix_ms.is_some()
             && let Ok(now) = store.prune_time_unix_ms()
         {
-            if let Err(error) = tended.outbound.expire(&store, now).await {
-                let reason = describe(&error);
-                problems.push(format!("the outbound mail cannot expire: {reason}").into());
+            match tended.outbound.expire(&store, now).await {
+                Ok(0) => {}
+                Ok(ended) => (tended.expired)(ended),
+                Err(error) => {
+                    let reason = describe(&error);
+                    problems.push(format!("the outbound mail cannot expire: {reason}").into());
+                }
             }
             let kept_for = (tended.history_retention)();
             for (what, pruned) in [
@@ -84,6 +91,10 @@ pub(crate) async fn run(
                 (
                     "Delivery history",
                     tabellarius_queue::prune_history(&store, now, kept_for).await,
+                ),
+                (
+                    "rows of the attempts to deliver",
+                    attempts.go_on(&store).await,
                 ),
                 (
                     "rows of the rejection log",
@@ -345,6 +356,7 @@ pub(crate) fn tended_by_nobody(clock: &Arc<tabellarius_types::ManualClock>) -> T
         auth: auth_of_nobody(),
         outbound: Arc::new(Outbound::new(Arc::clone(clock) as _)),
         history_retention: Box::new(|| tabellarius_types::limits::DELIVERY_HISTORY_RETENTION),
+        expired: Box::new(|_| ()),
     }
 }
 
@@ -410,8 +422,9 @@ pub(crate) mod tests {
     use tabellarius_alert::{AlertFamily, StoredAlert};
     use tabellarius_auth::{AuthFamily, AuthOp, IssueActivationLink, PrincipalType};
     use tabellarius_queue::{
-        Envelope, Findings, InboundId, InboundMessage, OutboundMessage, OutboundRecipient, Outcome,
-        QueueFamily, Recipient, Route, Source, Target, TlsRequirement,
+        AppliedPolicy, Attempt, AttemptDetail, Envelope, Findings, InboundId, InboundMessage,
+        OutboundMessage, OutboundRecipient, Outcome, Protection, QueueFamily, Recipient, Route,
+        Source, Target, TlsRequirement, attempts, record_attempts,
     };
     use tabellarius_spam::SpamFamily;
     use tabellarius_store::test_families::{
@@ -419,13 +432,13 @@ pub(crate) mod tests {
         test_master_keys,
     };
     use tabellarius_store::{
-        Batch, DatabaseName, IntentFailure, IntentHome, IntentRegistry, KeyringFamily,
-        MailboxFamily, MailboxName, MailboxOp, MailboxRole, MaintenanceFailure, MaintenanceStep,
-        Registry, SequenceFamily, WallClockAnomaly,
+        Batch, DatabaseName, IntentFailure, IntentHome, IntentRegistry, JOURNAL_COMMIT_INTERVAL,
+        KeyringFamily, MailboxFamily, MailboxName, MailboxOp, MailboxRole, MaintenanceFailure,
+        MaintenanceStep, Registry, SequenceFamily, WallClockAnomaly,
     };
     use tabellarius_types::ManualClock;
     use tabellarius_types::actor::{Actor, Origin, Principal};
-    use tabellarius_types::id::AllocatedId;
+    use tabellarius_types::id::{AllocatedId, DeliveryId};
     use tabellarius_types::limits::{
         ALERT_RETENTION, ALERTS_OPEN_MAX, CHANGE_LOG_RETENTION, INBOUND_RECORD_RETENTION,
     };
@@ -967,16 +980,43 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn outbound_mail_expires_and_its_history_goes_after_the_time_that_is_set() {
+        use std::sync::atomic::Ordering::Relaxed;
         const KEPT: Duration = Duration::from_secs(60);
         let site = Site::open("outbound").await;
         site.waiting_submission(1_000).await;
         site.waiting_submission(i64::MAX).await;
+        // Of a record that is gone.
+        let gone = std::num::NonZeroU64::new(1_000).expect("not zero");
+        let gone = DeliveryId::from_allocated(gone);
+        let detail = AttemptDetail {
+            mx: "mx.example.net".to_owned(),
+            address: std::net::Ipv4Addr::new(192, 0, 2, 1).into(),
+            source: None,
+            protection: Protection::Undecided,
+            policy: AppliedPolicy::None,
+            answer: None,
+        };
+        let attempt = Attempt {
+            delivery: gone,
+            tried: 1,
+            at_unix_ms: 0,
+            detail,
+        };
+        let recorded = record_attempts(&site.store, vec![attempt]).await;
+        recorded.expect("recorded");
         let alerts = site.alerts().await;
+        let ended = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let rounds = run(
             Arc::clone(&site.store),
             alerts,
             Tended {
                 history_retention: Box::new(|| KEPT),
+                expired: Box::new({
+                    let ended = Arc::clone(&ended);
+                    move |count| {
+                        ended.fetch_add(count, Relaxed);
+                    }
+                }),
                 ..tended_by_nobody(&site.clock)
             },
             |_| None,
@@ -992,8 +1032,17 @@ pub(crate) mod tests {
         let done = async {
             site.clock.elapse(Duration::from_secs(1));
             until((2, 1)).await;
+            while ended.load(Relaxed) != 1 {
+                sleep(Duration::from_millis(1)).await;
+            }
             site.clock.elapse(KEPT * 2);
             until((1, 1)).await;
+            let left = async || attempts(&site.store, gone).await.expect("read");
+            while !left().await.is_empty() {
+                // The journal has its turn by this clock.
+                site.clock.elapse(JOURNAL_COMMIT_INTERVAL);
+                sleep(Duration::from_millis(1)).await;
+            }
         };
         tokio::select! {
             () = rounds => unreachable!("the store stays open"),

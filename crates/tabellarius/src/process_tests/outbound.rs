@@ -3,6 +3,9 @@
 
 use super::*;
 
+#[path = "outbound/sent.rs"]
+mod sent;
+
 const SENDING: &str = "outbound.sending";
 
 /// What `tabellarius admin outbound enable` prints with `more`, then its

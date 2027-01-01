@@ -1201,6 +1201,42 @@ fn smtp_data_seeds() -> BTreeMap<String, Vec<u8>> {
     ])
 }
 
+/// What a mail server says to who delivers to it, each way a message goes.
+fn smtp_client_seeds() -> BTreeMap<String, Vec<u8>> {
+    const OFFER: &str = "220 mx.example.net ESMTP\r\n250-mx.example.net\r\n250-PIPELINING\r\n\
+                         250-SIZE 50000\r\n250-DSN\r\n250-8BITMIME\r\n250 SMTPUTF8\r\n";
+    let seeds = [
+        (
+            "delivered",
+            format!(
+                "{OFFER}250 ok\r\n250 ok\r\n250 ok\r\n250 ok\r\n354 go on\r\n\
+                 250 2.0.0 ok queued as A1b2\r\n250 ok\r\n250 ok\r\n450 4.2.1 later\r\n\
+                 550-5.1.1 nobody\r\n550 5.1.1 here\r\n354 go on\r\n421 4.3.2 closing\r\n"
+            ),
+        ),
+        (
+            "no-room",
+            format!(
+                "{OFFER}250 ok\r\n250 ok\r\n452 4.5.3 too many\r\n552 too many\r\n354 go on\r\n\
+                 250 ok id=1a\r\n451 4.3.0 later\r\n503 no\r\n503 no\r\n503 no\r\n"
+            ),
+        ),
+        (
+            "helo",
+            "220 mx\r\n502 what\r\n250 mx\r\n250 ok\r\n250 ok\r\n550 no\r\n554 no\r\n".to_owned(),
+        ),
+        (
+            "starttls",
+            "220 mx\r\n250-mx\r\n250 STARTTLS\r\n220 go on\r\n\x15\x03\x01\x00\x02\x02\x46"
+                .to_owned(),
+        ),
+        ("ourselves", "220 mail.example.org ESMTP\r\n".to_owned()),
+        ("refused", "554 5.7.1 go away\r\n".to_owned()),
+    ];
+    let seeds = seeds.map(|(name, said)| (name.to_owned(), stream_seed(said.as_bytes())));
+    seeds.into()
+}
+
 /// Whole sessions: those the tests of `tabellarius-smtp` cut everywhere.
 fn smtp_session_seeds() -> BTreeMap<String, Vec<u8>> {
     let seeds = smtp_stage::DIALOGUES
@@ -2030,6 +2066,7 @@ fn seeds_and_fixtures_mean_what_the_targets_expect() {
     derived_seeds("smtp_commands", &smtp_command_seeds());
     derived_seeds("smtp_data", &smtp_data_seeds());
     derived_seeds("smtp_replies", &smtp_reply_seeds());
+    derived_seeds("smtp_client", &smtp_client_seeds());
     derived_seeds("smtp_session", &smtp_session_seeds());
     derived_seeds("imap_commands", &imap_command_seeds());
     derived_seeds("imap_session", &imap_session_seeds());

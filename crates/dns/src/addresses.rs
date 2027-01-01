@@ -19,9 +19,35 @@ pub enum LookupError {
     NoAnswer(String),
 }
 
+/// What the DNS says of the addresses of a host.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HostAddresses {
+    /// Those it has, maybe none, those of IPv4 first.
+    pub found: Vec<IpAddr>,
+    /// Why it may have others: a family had no answer.
+    pub missing: Option<String>,
+}
+
+impl HostAddresses {
+    /// One family without an answer does not cost the other its addresses, but
+    /// none is only said absent when both answered.
+    fn known(self) -> Result<Vec<IpAddr>, LookupError> {
+        match self.missing {
+            _ if !self.found.is_empty() => Ok(self.found),
+            Some(reason) => Err(LookupError::NoAnswer(reason)),
+            None => Err(LookupError::Absent),
+        }
+    }
+}
+
 impl Dns {
     /// The addresses of `host`, never none, those of IPv4 first.
     pub async fn addresses(&self, host: &DomainName) -> Result<Vec<IpAddr>, LookupError> {
+        self.host_addresses(host).await.known()
+    }
+
+    /// The addresses of `host`, and whether the DNS said all of them.
+    pub async fn host_addresses(&self, host: &DomainName) -> HostAddresses {
         let (v4, v6) = tokio::join!(
             self.lookup(host.as_str(), RecordType::A),
             self.lookup(host.as_str(), RecordType::AAAA),
@@ -30,32 +56,25 @@ impl Dns {
     }
 }
 
-/// The addresses of `answers`, in their order. One family without an answer
-/// does not cost the other its addresses, but none is only said absent when
-/// both answered.
-fn addresses_of(answers: [Answer; 2]) -> Result<Vec<IpAddr>, LookupError> {
-    let mut addresses = Vec::new();
-    let mut error = LookupError::Absent;
+/// The addresses of `answers`, in their order.
+fn addresses_of(answers: [Answer; 2]) -> HostAddresses {
+    let mut addresses = HostAddresses::default();
     for answer in answers {
         match answer {
             Answer::Secure(Found::Records(records)) | Answer::Insecure(Found::Records(records)) => {
-                addresses.extend(records.iter().filter_map(address));
+                addresses.found.extend(records.iter().filter_map(address));
             }
             Answer::Secure(Found::Absent(_)) | Answer::Insecure(Found::Absent(_)) => {}
             Answer::Bogus => {
                 let reason = "its signatures in the DNS do not hold";
-                error = LookupError::NoAnswer(reason.to_owned());
+                addresses.missing = Some(reason.to_owned());
             }
             Answer::Unavailable { reason } => {
-                error = LookupError::NoAnswer(format!("the DNS gives no answer: {reason}"));
+                addresses.missing = Some(format!("the DNS gives no answer: {reason}"));
             }
         }
     }
-    if addresses.is_empty() {
-        Err(error)
-    } else {
-        Ok(addresses)
-    }
+    addresses
 }
 
 fn address(record: &RData) -> Option<IpAddr> {
@@ -100,7 +119,12 @@ mod tests {
             ([Answer::Bogus, absent()], silent(bogus)),
             ([unavailable(), unavailable()], silent(late)),
         ] {
-            assert_eq!(addresses_of(answers.clone()), expected, "{answers:?}");
+            let addresses = addresses_of(answers.clone());
+            let is_silent =
+                |answer: &Answer| matches!(answer, Answer::Bogus | Answer::Unavailable { .. });
+            let has_silent = answers.iter().any(is_silent);
+            assert_eq!(addresses.missing.is_some(), has_silent, "{answers:?}");
+            assert_eq!(addresses.known(), expected, "{answers:?}");
         }
     }
 }

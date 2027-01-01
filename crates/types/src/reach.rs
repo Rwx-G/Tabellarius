@@ -1,32 +1,60 @@
 //! Which addresses a host on another network can have (RFC 6890).
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-/// The kind of `address`, when no host on another network reaches it. The
-/// documentation ranges are none of these: the tests stand on them.
+/// The kind of `address`, when no host on another network has it or is reached
+/// at it. The documentation ranges are none of these: the tests stand on them.
 pub fn unreachable(address: IpAddr) -> Option<&'static str> {
-    const SHARED: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 0);
-    const SHARED_MASK: u32 = u32::MAX << 22;
     match address {
-        _ if address.is_loopback() => Some("loopback"),
-        _ if address.is_unspecified() => Some("unspecified"),
-        _ if address.is_multicast() => Some("multicast"),
-        IpAddr::V4(v4) if v4.is_link_local() => Some("link-local"),
-        IpAddr::V4(v4) if v4.is_private() => Some("private"),
-        IpAddr::V4(v4) if v4.is_broadcast() => Some("broadcast"),
-        IpAddr::V4(v4) if v4.to_bits() & SHARED_MASK == SHARED.to_bits() => {
-            Some("shared by the customers of a provider")
-        }
-        IpAddr::V6(v6) if v6.is_unicast_link_local() => Some("link-local"),
-        IpAddr::V6(v6) if v6.is_unique_local() => Some("private"),
-        // On the wire it is an IPv4 address, which belongs in an A record.
-        IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some() => Some("IPv4 written as IPv6"),
-        _ => None,
+        IpAddr::V4(v4) => unreachable_v4(v4),
+        IpAddr::V6(v6) => unreachable_v6(v6),
     }
 }
 
+fn unreachable_v4(address: Ipv4Addr) -> Option<&'static str> {
+    Some(match address.octets() {
+        [0, 0, 0, 0] => "unspecified",
+        [0, ..] => "of no network",
+        [127, ..] => "loopback",
+        [169, 254, ..] => "link-local",
+        [100, 64..=127, ..] => "shared by the customers of a provider",
+        [192, 0, 0, _] => "kept for protocols",
+        [198, 18 | 19, ..] => "kept for benchmarks",
+        [224..=239, ..] => "multicast",
+        [255, 255, 255, 255] => "broadcast",
+        [240..=255, ..] => "kept for later",
+        _ if address.is_private() => "private",
+        _ => return None,
+    })
+}
+
+fn unreachable_v6(address: Ipv6Addr) -> Option<&'static str> {
+    Some(match address.segments() {
+        _ if address.is_loopback() => "loopback",
+        _ if address.is_unspecified() => "unspecified",
+        _ if address.is_multicast() => "multicast",
+        _ if address.is_unicast_link_local() => "link-local",
+        _ if address.is_unique_local() => "private",
+        // On the wire it is an IPv4 address, which belongs in an A record.
+        _ if address.to_ipv4_mapped().is_some() => "IPv4 written as IPv6",
+        // RFC 6052 and RFC 8215: a translator of the network sends it on to the
+        // IPv4 address written in it.
+        [0x64, 0xff9b, 0, 0, 0, 0, ..] | [0x64, 0xff9b, 1, ..] => "IPv4 behind a translator",
+        // 6to4 (RFC 3056): a router sends it on in the same way.
+        [0x2002, high, low, ..] => {
+            let [a, b] = high.to_be_bytes();
+            let [c, d] = low.to_be_bytes();
+            unreachable_v4(Ipv4Addr::new(a, b, c, d))?;
+            "6to4 of an IPv4 address nobody outside has"
+        }
+        // The one block given out to hosts so far, 2000::/3.
+        [first, ..] if first >> 13 != 1 => "given out to no host",
+        _ => return None,
+    })
+}
+
 /// Whether `address` can be the one of a host of the Internet: neither
-/// [`unreachable()`], nor of a range kept for documentation, tests or later. An
+/// [`unreachable()`], nor of a range kept for documentation. An
 /// IPv4 address written as an IPv6 one is the IPv4 address.
 ///
 /// ```
@@ -38,23 +66,13 @@ pub fn unreachable(address: IpAddr) -> Option<&'static str> {
 /// ```
 pub fn is_public(address: IpAddr) -> bool {
     let address = address.to_canonical();
-    if unreachable(address).is_some() {
-        return false;
-    }
+    unreachable(address).is_none() && !is_documentation(address)
+}
+
+fn is_documentation(address: IpAddr) -> bool {
     match address {
-        IpAddr::V4(v4) => {
-            let is_reserved = match v4.octets() {
-                // This network, the protocols of the IETF, benchmarks, later.
-                [0, ..] | [192, 0, 0, _] | [198, 18 | 19, ..] | [240..=255, ..] => true,
-                _ => false,
-            };
-            !v4.is_documentation() && !is_reserved
-        }
-        IpAddr::V6(v6) => match v6.segments() {
-            [0x2001, 0xdb8, ..] | [0x3fff, 0..=0xfff, ..] => false,
-            // The one block given out to hosts so far, 2000::/3.
-            [first, ..] => first >> 13 == 1,
-        },
+        IpAddr::V4(v4) => v4.is_documentation(),
+        IpAddr::V6(v6) => matches!(v6.segments(), [0x2001, 0xdb8, ..] | [0x3fff, 0..=0xfff, ..]),
     }
 }
 
@@ -86,6 +104,9 @@ mod tests {
             "::ffff:10.0.0.5",
             "::ffff:127.0.0.2",
             "64:ff9b::1",
+            "64:ff9b::a00:5",
+            "64:ff9b:1::a00:5",
+            "2002:a00:5::1",
             "100::1",
             "2001:db8::1",
             "3fff::1",
@@ -93,7 +114,11 @@ mod tests {
             "fe80::1",
             "ff02::1",
         ] {
-            assert!(!is_public(text.parse().expect("an address")), "{text}");
+            let address: IpAddr = text.parse().expect("an address");
+            assert!(!is_public(address), "{text}");
+            // Mail may go to those of the documentation, and to no other.
+            let goes = unreachable(address.to_canonical()).is_none();
+            assert_eq!(goes, is_documentation(address), "{text}");
         }
         for text in [
             "9.9.9.9",
@@ -101,6 +126,7 @@ mod tests {
             "172.32.0.1",
             "198.20.0.1",
             "2620:fe::fe",
+            "2002:909:909::1",
         ] {
             assert!(is_public(text.parse().expect("an address")), "{text}");
         }

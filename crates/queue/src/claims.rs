@@ -293,6 +293,8 @@ impl Outbound {
     /// others end. The last one to end closes the message, whose body goes
     /// unless local recipients wait for their copy.
     ///
+    /// Returns whether those that are deferred ended as expired.
+    ///
     /// After an error the same results may be given again: those that were
     /// committed change nothing.
     pub async fn finish(
@@ -301,8 +303,9 @@ impl Outbound {
         claim: &Claim,
         at_unix_ms: i64,
         results: Vec<(DeliveryId, AttemptResult)>,
-    ) -> Result<(), QueueError> {
+    ) -> Result<bool, QueueError> {
         let message = claim.message;
+        let aged_to_unix_ms = at_unix_ms.min(store.prune_time_unix_ms()?);
         let mut ended = BTreeSet::new();
         let of_claim = results.into_iter().map(|(delivery, result)| {
             let mut recipients = claim.recipients.iter();
@@ -320,7 +323,7 @@ impl Outbound {
         batch.push::<QueueFamily>(QueueOp::FinishAttempt(FinishAttempt {
             message,
             at_unix_ms,
-            aged_to_unix_ms: at_unix_ms.min(store.prune_time_unix_ms()?),
+            aged_to_unix_ms,
             results,
         }));
         store.submit(QUEUE, batch).await?;
@@ -328,11 +331,11 @@ impl Outbound {
         left.unwrap_or_else(PoisonError::into_inner)
             .retain(|delivery| !ended.contains(delivery));
         release_if_closed(store, message).await;
-        Ok(())
+        Ok(claim.expires_at_unix_ms <= aged_to_unix_ms)
     }
 
     /// Ends the recipients whose message expired by `now_unix_ms`, in commits
-    /// of [`OUTBOUND_EXPIRED_PER_COMMIT`], and returns how many. One that is
+    /// of [`OUTBOUND_EXPIRED_PER_COMMIT`], logs each, and returns how many. One that is
     /// claimed is left to the results of its attempt. The time to give is
     /// [`Store::prune_time_unix_ms`].
     pub async fn expire(&self, store: &Store, now_unix_ms: i64) -> Result<u64, QueueError> {
@@ -361,19 +364,25 @@ impl Outbound {
             if found.is_empty() {
                 return Ok(ended);
             }
-            let (deliveries, messages): (Vec<_>, BTreeSet<_>) = found.into_iter().unzip();
-            let deliveries = deliveries.into_iter().map(id_of);
-            let deliveries: Vec<DeliveryId> = deliveries.collect::<Result<_, _>>()?;
-            let count = deliveries.len();
+            let found = found.into_iter().map(|(delivery, message)| {
+                let message: OutboundId = message.parse().map_err(|_| DamagedRow::Id)?;
+                Ok((id_of(delivery)?, message))
+            });
+            let found: Vec<(DeliveryId, OutboundId)> = found.collect::<Result<_, DamagedRow>>()?;
+            let deliveries = found.iter().map(|(delivery, _)| *delivery).collect();
             let mut batch = batch(now_unix_ms);
             batch.push::<QueueFamily>(QueueOp::ExpireOutbound(ExpireOutbound {
                 at_unix_ms: now_unix_ms,
                 deliveries,
             }));
             store.submit(QUEUE, batch).await?;
-            ended += count as u64;
+            ended += found.len() as u64;
+            for (delivery, message) in &found {
+                tracing::info!(%message, %delivery, outcome = "expired", "delivery over");
+            }
+            let messages: BTreeSet<_> = found.into_iter().map(|(_, message)| message).collect();
             for message in messages {
-                release_if_closed(store, message.parse().map_err(|_| DamagedRow::Id)?).await;
+                release_if_closed(store, message).await;
             }
         }
     }

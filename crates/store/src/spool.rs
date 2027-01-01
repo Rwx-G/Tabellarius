@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use tabellarius_crypto::{CHUNK_LEN, SpoolKey, SpoolOpener, SpoolSealer, TAG_LEN};
 use tabellarius_types::limits::{
-    SPOOL_FILES_BYTES, SPOOL_MEMORY_BYTES, SPOOL_MEMORY_PER_MESSAGE_BYTES, SPOOL_PIECE_BYTES,
+    OUTBOUND_SPOOL_FILES_BYTES, OUTBOUND_SPOOL_MEMORY_BYTES,
+    OUTBOUND_SPOOL_MEMORY_PER_MESSAGE_BYTES, SPOOL_FILES_BYTES, SPOOL_MEMORY_BYTES,
+    SPOOL_MEMORY_PER_MESSAGE_BYTES, SPOOL_PIECE_BYTES,
 };
 
 use crate::error::StoreError;
@@ -32,6 +34,14 @@ const SHARES: Shares = Shares {
     all: SPOOL_MEMORY_BYTES,
     one_message: SPOOL_MEMORY_PER_MESSAGE_BYTES,
     files: SPOOL_FILES_BYTES,
+};
+
+/// For the messages on their way out, apart from the others: a queue that goes
+/// out at once refuses no mail that comes in.
+const OUTBOUND_SHARES: Shares = Shares {
+    all: OUTBOUND_SPOOL_MEMORY_BYTES,
+    one_message: OUTBOUND_SPOOL_MEMORY_PER_MESSAGE_BYTES,
+    files: OUTBOUND_SPOOL_FILES_BYTES,
 };
 
 /// The spool of an open store ([`Store::spool`](crate::Store::spool)). Its
@@ -147,6 +157,30 @@ impl Spool {
                 #[cfg(any(test, feature = "test-families"))]
                 hangs,
             }),
+        }
+    }
+
+    /// A spool beside this one, in the same directory and under `key`, with the
+    /// shares of the mail on its way out.
+    pub(crate) fn for_outbound(&self, key: SpoolKey) -> Self {
+        let shared = &self.shared;
+        Self::with_shares(
+            shared.directory.clone(),
+            shared.user,
+            shared.pool.clone(),
+            key,
+            OUTBOUND_SHARES,
+            #[cfg(any(test, feature = "test-families"))]
+            Arc::clone(&shared.hangs),
+        )
+    }
+
+    /// Takes a message that is read on the blocking pool.
+    pub(crate) fn sink<'pool>(&self, on_pool: &'pool OnPool) -> SpoolSink<'pool> {
+        SpoolSink {
+            on_pool,
+            writer: self.receive(),
+            failed: None,
         }
     }
 
@@ -464,17 +498,83 @@ impl SpoolWriter {
 /// Moves a message from memory to a new file, and adds `rest` to it. The
 /// memory is given back once the file has it all.
 async fn spill(held: InMemory, rest: Vec<u8>) -> Result<Box<FileWriter>, StoreError> {
-    let shared = Arc::clone(&held.shared);
-    let pool = shared.pool.clone();
-    pool.run(move |on_pool| {
-        let mut writer = FileWriter::create(on_pool, &shared)?;
-        for piece in &held.pieces {
-            writer.append(on_pool, piece)?;
-        }
-        writer.append(on_pool, &rest)?;
-        Ok(Box::new(writer))
-    })
-    .await
+    let pool = held.shared.pool.clone();
+    pool.run(move |on_pool| spill_on_pool(on_pool, held, &rest))
+        .await
+}
+
+fn spill_on_pool(
+    on_pool: &OnPool,
+    held: InMemory,
+    rest: &[u8],
+) -> Result<Box<FileWriter>, StoreError> {
+    let mut writer = FileWriter::create(on_pool, &held.shared)?;
+    for piece in &held.pieces {
+        writer.append(on_pool, piece)?;
+    }
+    writer.append(on_pool, rest)?;
+    Ok(Box::new(writer))
+}
+
+/// A message on its way into a spool from the thread of the blocking pool that
+/// reads it.
+pub(crate) struct SpoolSink<'pool> {
+    on_pool: &'pool OnPool,
+    writer: SpoolWriter,
+    /// What a write failed with: an [`io::Error`] would hide it.
+    failed: Option<StoreError>,
+}
+
+impl SpoolSink<'_> {
+    fn append(&mut self, bytes: &[u8]) -> Result<(), StoreError> {
+        let place = self.writer.place.take();
+        let place = match place.ok_or(StoreError::SpoolMessageLost)? {
+            Place::Memory(mut held) => match held.push(bytes) {
+                [] => Place::Memory(held),
+                rest => Place::File(spill_on_pool(self.on_pool, held, rest)?),
+            },
+            Place::File(mut writer) => {
+                writer.append(self.on_pool, bytes)?;
+                Place::File(writer)
+            }
+        };
+        self.writer.place = Some(place);
+        self.writer.size += bytes.len();
+        Ok(())
+    }
+
+    /// What a write failed with, if one did.
+    pub(crate) fn failure(&mut self) -> Option<StoreError> {
+        self.failed.take()
+    }
+
+    /// Ends the message.
+    pub(crate) fn finish(self) -> Result<Spooled, StoreError> {
+        let SpoolWriter { place, size } = self.writer;
+        let contents = match place.ok_or(StoreError::SpoolMessageLost)? {
+            Place::Memory(held) => Contents::Memory(held),
+            Place::File(writer) => writer.finish(self.on_pool)?,
+        };
+        Ok(Spooled {
+            contents: Arc::new(contents),
+            size,
+        })
+    }
+}
+
+impl Write for SpoolSink<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.append(bytes).map_err(|error| {
+            let shown = io::Error::other(error.to_string());
+            self.failed = Some(error);
+            shown
+        })?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 enum Contents {
@@ -777,6 +877,57 @@ mod tests {
                 assert_eq!(fixture.spool.memory_in_use(), 0);
             }
         }
+    }
+
+    /// A message that leaves is read on the pool into the spool of its own: the
+    /// same bytes, in memory or in a file, and a full one says so.
+    #[test]
+    fn a_message_that_leaves_has_shares_of_its_own() {
+        let fixture = Fixture::new("spool-outbound", SHARES);
+        let outbound = fixture
+            .spool
+            .for_outbound(SpoolKey::generate().expect("a key"));
+        let take = |spool: &Spool, sent: &[u8]| {
+            let (spool, sent) = (spool.clone(), sent.to_vec());
+            let taken = fixture.pool.run(move |on_pool| {
+                let mut sink = spool.sink(on_pool);
+                for part in sent.chunks(CHUNK_LEN + 7) {
+                    if sink.write_all(part).is_err() {
+                        return Err(sink.failure().expect("what the write failed with"));
+                    }
+                }
+                sink.finish()
+            });
+            fixture.runtime.block_on(taken)
+        };
+        let in_memory = OUTBOUND_SHARES.one_message;
+        for size in [0, 1, in_memory, in_memory + 1, 5 * CHUNK_LEN + 1] {
+            let sent = message(size);
+            let spooled = take(&outbound, &sent).expect("taken");
+            assert_eq!(spooled.size(), size);
+            assert_eq!(fixture.files().len(), usize::from(size > in_memory));
+            assert_eq!(fixture.read(&spooled).expect("read"), sent, "{size}");
+            assert_eq!(
+                fixture.spool.memory_in_use(),
+                0,
+                "that of the mail received"
+            );
+            drop(spooled);
+            assert_eq!(outbound.memory_in_use(), 0);
+            assert!(fixture.files().is_empty());
+        }
+
+        let small = Fixture::new(
+            "spool-outbound-full",
+            Shares {
+                files: CHUNK_LEN,
+                ..SHARES
+            },
+        );
+        let sent = message(SHARES.one_message + 2 * CHUNK_LEN);
+        let refused = take(&small.spool, &sent).map(|_| ());
+        let refused = refused.expect_err("no room");
+        assert!(matches!(refused, StoreError::SpoolFull), "{refused:?}");
     }
 
     /// What is kept takes no memory of the messages, and what it is counted by

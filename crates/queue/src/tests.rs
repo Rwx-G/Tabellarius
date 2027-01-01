@@ -2,6 +2,7 @@
 //! of a record and of its body, what a crash or a full disk leaves.
 
 mod accept;
+mod attempts;
 mod bodies;
 mod outbound;
 mod outcomes;

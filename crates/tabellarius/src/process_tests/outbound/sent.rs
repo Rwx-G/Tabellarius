@@ -1,0 +1,260 @@
+//! Mail that leaves for another mail server in wide use, the Postfix of the
+//! end-to-end harness, at addresses of a range of the documentation: one that
+//! offers TLS, and one that does not. The tests of `smtp` are their own servers.
+
+use std::collections::BTreeMap;
+use std::io::Cursor;
+use std::num::NonZeroU64;
+
+use tabellarius_queue::{
+    Answer, AppliedPolicy, DeliveryRecord, DeliveryStatus, Envelope, Findings, OutboundMessage,
+    OutboundRecipient, Protection, Recipient, Route, Source, TlsRequirement, attempts,
+    delivery_record, submit,
+};
+use tabellarius_store::DatabaseName;
+use tabellarius_types::clock::DAY_MS;
+use tabellarius_types::id::{DeliveryId, SendingIdentityId};
+use tabellarius_types::limits::OUTBOUND_RETRY_PAUSES;
+
+use super::*;
+
+/// The logs of the two mail servers of the harness.
+const LOG: &str = "TABELLARIUS_E2E_PEER_LOG";
+const PLAIN_LOG: &str = "TABELLARIUS_E2E_PLAIN_LOG";
+/// The domains they take mail for.
+const OVER_TLS: &str = "over-tls.test";
+const PLAIN: &str = "plain.test";
+
+/// Queues a message of `lines` lines for each of `recipients`, and nothing else
+/// has the store then.
+fn queue(site: &Site, recipients: &[String], lines: usize) {
+    let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+    runtime.block_on(async {
+        let store = open_store(site, Registries::assemble(), Arc::new(SystemClock)).await;
+        for (number, address) in recipients.iter().enumerate() {
+            let text = format!(
+                "Message-ID: <{number}@sent.example>\r\nSubject: hello\r\n\r\n{}",
+                ".0123456789 a line that begins with a dot\r\n".repeat(lines)
+            );
+            let now = SystemClock.now_unix_ms();
+            let recipient = Recipient {
+                address: address.clone(),
+                notify: None,
+                original: None,
+            };
+            let message = OutboundMessage {
+                source: Source::Identity(SendingIdentityId::from_allocated(NonZeroU64::MIN)),
+                envelope: Envelope {
+                    peer: std::net::Ipv4Addr::new(192, 0, 2, 10).into(),
+                    hello: String::new(),
+                    client: OriginalClient::default(),
+                    received_id: String::new(),
+                    received: vec!["by mail.example.com".to_owned()],
+                    size: text.len() as u64,
+                    sender: Some("sender@example.com".to_owned()),
+                    smtputf8: false,
+                    returned: None,
+                    id: None,
+                    recipients: Vec::new(),
+                },
+                recipients: vec![OutboundRecipient {
+                    recipient,
+                    route: Route::External,
+                }],
+                findings: Findings::default(),
+                tls: TlsRequirement::Opportunistic,
+                submitted_at_unix_ms: now,
+                expires_at_unix_ms: now + 5 * DAY_MS,
+                body: move || Cursor::new(text.clone().into_bytes()),
+            };
+            let system = Actor::new(Principal::System);
+            let queued = submit(&store, system, message, |_, batch| {
+                store.submit(DatabaseName::Queue, batch)
+            });
+            queued.await.expect("queued");
+        }
+        store.close().await.expect("closed");
+    });
+    site.hand_over();
+}
+
+/// Turns sending on, whatever did not pass on a network without the Internet.
+fn let_it_leave(site: &Site) {
+    let (_, refused) = enable(site, &[]);
+    let refused = refused.expect_err("the harness is not the Internet");
+    let options = refused.split('`');
+    let options = options.clone().find(|part| part.starts_with("--override"));
+    let options: Vec<&str> = options.expect("the options").split(' ').collect();
+    let (_, enabled) = enable(site, &[&options[..], &["--reason", "a test"]].concat());
+    enabled.expect("enabled");
+}
+
+/// What a log of the harness says of each message it was given since `from`: how
+/// many times it was taken whole, by its id.
+fn taken(log: &str, from: usize) -> BTreeMap<String, usize> {
+    let log = &read(log)[from..];
+    let mut ids = BTreeMap::new();
+    let mut taken = BTreeMap::new();
+    for line in log.lines() {
+        let Some((_, said)) = line.split_once("]: ") else {
+            continue;
+        };
+        let Some((queue_id, what)) = said.split_once(": ") else {
+            continue;
+        };
+        if let Some(id) = what.strip_prefix("message-id=") {
+            ids.insert(queue_id.to_owned(), id.to_owned());
+        } else if what.contains(" status=sent ")
+            && let Some(id) = ids.get(queue_id)
+        {
+            *taken.entry(id.clone()).or_default() += 1;
+        }
+    }
+    taken
+}
+
+fn read(log: &str) -> String {
+    let path = std::env::var(log).expect("the log of a mail server");
+    let log = std::fs::read(path).expect("read");
+    String::from_utf8_lossy(&log).into_owned()
+}
+
+/// The first `count` Delivery records of a server that ended, each with how the
+/// connections of its attempts were protected.
+fn records(site: &Site, count: u64) -> Vec<(DeliveryRecord, Vec<Protection>)> {
+    let site = copy_of(site);
+    let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+    runtime.block_on(async {
+        // Those of every server here.
+        let store = open_store(&site, test_registries(), Arc::new(SystemClock)).await;
+        let mut records = Vec::new();
+        for number in 1..=count {
+            let id = DeliveryId::from_allocated(NonZeroU64::new(number).expect("from 1"));
+            let record = delivery_record(&store, id).await.expect("read");
+            let tried = attempts(&store, id).await.expect("read").into_iter();
+            let protections = tried.map(|attempt| {
+                assert_eq!(attempt.detail.policy, AppliedPolicy::None);
+                attempt.detail.protection
+            });
+            records.push((record.expect("there"), protections.collect()));
+        }
+        store.close().await.expect("closed");
+        records
+    })
+}
+
+fn code(record: &DeliveryRecord) -> u16 {
+    let answers = record.events.iter().rev();
+    let mut answers = answers.filter_map(|event| event.detail.answer.as_ref());
+    match answers.next() {
+        Some(Answer::Reply(reply)) => reply.code,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+#[ignore = "needs the mail servers of the harness: sh tests/e2e/run.sh mail"]
+fn mail_leaves_over_tls_and_without_and_each_recipient_has_its_answer() {
+    let site = Site::new();
+    let recipients = [
+        format!("user01@{OVER_TLS}"),
+        format!("user01@{PLAIN}"),
+        format!("refused@{OVER_TLS}"),
+        format!("deferred@{OVER_TLS}"),
+    ];
+    queue(&site, &recipients, 20_000);
+    let (before, plain_before) = (read(LOG).len(), read(PLAIN_LOG).len());
+    // This same server, which also shows its metrics. It asks the nameserver of
+    // the harness too.
+    let resolv_conf = site.config().with_file_name("resolv.conf");
+    std::fs::copy("/etc/resolv.conf", resolv_conf).expect("copied");
+    let server = breakable_server(&site, None);
+    let_it_leave(&site);
+    wait_until("every recipient has an answer", || {
+        server.log().matches("delivery tried").count() >= recipients.len()
+    });
+    for (log, from, id) in [(LOG, before, 0), (PLAIN_LOG, plain_before, 1)] {
+        let id = format!("<{id}@sent.example>");
+        wait_until("the other server has it", || {
+            taken(log, from) == BTreeMap::from([(id.clone(), 1)])
+        });
+    }
+    let (status, metrics) = server.request("GET", "/metrics").expect("answered");
+    assert_eq!(status, 200);
+    assert!(metrics.contains("outbound_recipients"), "{metrics}");
+    // Which has no address either: `stop` looks.
+    let log = server.stop() + &metrics;
+    for domain in [OVER_TLS, PLAIN, "sender", "refused@", "198.51.100"] {
+        assert!(!log.contains(domain), "{domain}: {log}");
+    }
+
+    let found = records(&site, recipients.len() as u64);
+    let expected = [
+        (DeliveryStatus::Delivered, 250, true),
+        (DeliveryStatus::Delivered, 250, false),
+        (DeliveryStatus::BouncedSync, 550, true),
+        (DeliveryStatus::Deferred, 450, true),
+    ];
+    for ((record, protections), (status, answered, is_over_tls)) in found.iter().zip(expected) {
+        assert_eq!((record.status, code(record)), (status, answered));
+        let [protection] = &protections[..] else {
+            panic!("{protections:?}");
+        };
+        let is_as_offered = match protection {
+            Protection::Tls { .. } => is_over_tls,
+            Protection::Plaintext(_) => !is_over_tls,
+            _ => false,
+        };
+        assert!(is_as_offered, "{protection:?}");
+    }
+}
+
+#[test]
+#[ignore = "needs the mail servers of the harness: sh tests/e2e/run.sh mail"]
+fn a_server_that_is_killed_while_it_delivers_loses_nothing() {
+    const MESSAGES: usize = 200;
+    let site = Site::new();
+    let recipients: Vec<String> = (0..MESSAGES)
+        .map(|number| format!("user01@{}", [OVER_TLS, PLAIN][number % 2]))
+        .collect();
+    queue(&site, &recipients, 500);
+    let from = [LOG, PLAIN_LOG].map(|log| (log, read(log).len()));
+    let all_taken = || {
+        let mut all = BTreeMap::new();
+        for (log, from) in from {
+            all.extend(taken(log, from));
+        }
+        all
+    };
+    let mut server = site.serve();
+    server.wait_ready();
+    let_it_leave(&site);
+    wait_until("some are delivered", || all_taken().len() >= MESSAGES / 10);
+    server.signal(Signal::KILL);
+    server.wait_exit();
+    let before = all_taken().len();
+    assert!(before < MESSAGES, "it was over before the kill");
+
+    let mut server = site.serve();
+    server.wait_ready();
+    // Before any that was put off is tried again: none may be.
+    let patience = OUTBOUND_RETRY_PAUSES[0] / 2;
+    let deadline = now() + patience;
+    while all_taken().len() != MESSAGES {
+        assert!(
+            now() < deadline,
+            "{before} were delivered before the kill, and {} of {MESSAGES} are still missing \
+             {patience:?} after the start:\n{}",
+            MESSAGES - all_taken().len(),
+            server.log()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // The last ones are committed: nothing waits.
+    server.stop();
+    let worst = all_taken().into_values().max();
+    assert!(worst <= Some(2), "one came {worst:?} times");
+    for (record, _) in records(&site, MESSAGES as u64) {
+        assert_eq!(record.status, DeliveryStatus::Delivered);
+    }
+}

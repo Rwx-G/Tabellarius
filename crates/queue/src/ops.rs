@@ -6,8 +6,8 @@ use std::num::NonZeroU64;
 
 use serde::{Deserialize, Serialize};
 use tabellarius_store::{
-    BlobKind, BlobReference, CodecError, DatabaseKind, OpFamily, Prepare, StorageEffect, Table,
-    TableLifecycle, Tx, TxError, Variant, decode_payload, encode_payload,
+    BlobKind, BlobReference, CodecError, DatabaseKind, JournalTable, OpFamily, Prepare,
+    StorageEffect, Table, TableLifecycle, Tx, TxError, Variant, decode_payload, encode_payload,
 };
 use tabellarius_types::family::FamilyId;
 use tabellarius_types::id::{AccountId, AllocatedId, QUEUE_BLOB_ID_BYTES, QueueBlobId};
@@ -17,6 +17,7 @@ use tabellarius_types::lifecycle::{
 };
 use tabellarius_types::peer::OriginalClient;
 
+use crate::attempts;
 use crate::message::{
     DropReason, Envelope, Findings, InboundId, Notify, OriginalRecipient, Outcome, Recipient,
     Returned, Target, UnknownOutcome,
@@ -361,7 +362,9 @@ impl OpFamily for QueueFamily {
             LifecycleEvent::OutboundMessageClosed,
             "the ops of the attempts for a pruned message, with what the receivers answered",
         ),
+        attempts::ATTEMPTS_LIFECYCLE,
     ];
+    const JOURNAL: &'static [JournalTable] = &[attempts::ATTEMPTS_TABLE];
     // Both name the one body of a message with local recipients: its file goes
     // with the last of them.
     const BLOB_REFERENCES: &'static [BlobReference] = &[

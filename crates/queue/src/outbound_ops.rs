@@ -464,7 +464,7 @@ pub(crate) fn golden_samples() -> Vec<QueueOp> {
         recipient(1, "team@example.org", &[0, 1]),
     ];
     let reply = Reply {
-        host: "mx.example.net".to_owned(),
+        host: "mx.example.net".into(),
         command: AnsweredCommand::RcptTo,
         code: 451,
         enhanced: Some(EnhancedCode {
@@ -508,12 +508,12 @@ pub(crate) fn golden_samples() -> Vec<QueueOp> {
             results: vec![
                 tried(
                     0,
-                    AttemptResult::Deferred(Answer::Reply(reply.clone())),
+                    AttemptResult::Deferred(reply.clone().into()),
                     Some(AT + 301_000),
                 ),
                 tried(
                     2,
-                    AttemptResult::Delivered(Answer::Reply(Reply {
+                    AttemptResult::Delivered(Answer::from(Reply {
                         remote_id: Some("4f1a2b".to_owned()),
                         ..reply
                     })),

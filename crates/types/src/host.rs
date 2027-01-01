@@ -131,12 +131,31 @@ impl DomainName {
 
     /// Reads `text`, in any case and with or without its final dot.
     pub fn parse(text: &str) -> Result<Self, InvalidDomainName> {
+        Self::read(text, is_of_a_host)
+    }
+
+    /// Reads the name of a mail server as an MX record of somebody else has it:
+    /// like [`DomainName::parse`], but with underscores too. No host should be
+    /// called so (RFC 1123, section 2.1), and some are. Nothing of this server
+    /// is.
+    ///
+    /// ```
+    /// use tabellarius_types::host::DomainName;
+    ///
+    /// assert!(DomainName::parse_exchanger("mx_1.example.net.").is_ok());
+    /// assert!(DomainName::parse("mx_1.example.net.").is_err());
+    /// ```
+    pub fn parse_exchanger(text: &str) -> Result<Self, InvalidDomainName> {
+        Self::read(text, |byte| is_of_a_host(byte) || byte == b'_')
+    }
+
+    fn read(text: &str, allowed: impl Fn(u8) -> bool) -> Result<Self, InvalidDomainName> {
         let name = text.strip_suffix('.').unwrap_or(text);
         if name.len() > NAME_MAX_LEN {
             return Err(InvalidDomainName::TooLong);
         }
         for label in name.split('.') {
-            check_label(label)?;
+            check_label(label, &allowed)?;
         }
         let (_, last) = name.rsplit_once('.').ok_or(InvalidDomainName::OneLabel)?;
         if last.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -171,15 +190,22 @@ impl DomainName {
 }
 
 /// Refuses what is no label of a name.
-pub(crate) fn check_label(label: &str) -> Result<(), InvalidDomainName> {
+pub(crate) fn check_label(
+    label: &str,
+    allowed: impl Fn(u8) -> bool,
+) -> Result<(), InvalidDomainName> {
     if label.is_empty() || label.len() > LABEL_MAX_LEN {
         return Err(InvalidDomainName::LabelLength);
     }
-    let allowed = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'-';
     if !label.bytes().all(allowed) || label.starts_with('-') || label.ends_with('-') {
         return Err(InvalidDomainName::LabelCharacter);
     }
     Ok(())
+}
+
+/// Whether a label of the name of a host may have `byte` (RFC 1123, section 2.1).
+pub(crate) fn is_of_a_host(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'-'
 }
 
 /// `text` with its Unicode labels as the DNS holds them, its final dot kept.

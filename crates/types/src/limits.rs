@@ -1725,7 +1725,7 @@ pub const SMTP_MESSAGE_SIZE_MIN_BYTES: usize = 1_000_000;
 
 /// The most an Operator may set the largest message to: what the memory of
 /// the deliveries allows, by the assertion on [`INBOUND_DELIVERIES_BYTES`].
-pub const SMTP_MESSAGE_SIZE_MAX_BYTES: usize = 140_000_000;
+pub const SMTP_MESSAGE_SIZE_MAX_BYTES: usize = 128_000_000;
 
 /// What is read of a message past the largest one, so that its sender gets
 /// the refusal at the end of it. Past this too, the server answers and
@@ -2327,6 +2327,7 @@ const _: () = assert!(
         + INBOUND_DELIVERIES_BYTES
         + INBOUND_RECORDINGS_BYTES
         + SUBMISSION_RECORDINGS_BYTES
+        + OUTBOUND_TRANSACTIONS_BYTES
         + IMAP_SESSIONS_BYTES
         + IMAP_READS_BYTES
         <= PEAK_MEMORY_CEILING_BYTES,
@@ -2627,6 +2628,144 @@ pub const OUTBOUND_MESSAGES_PER_PRUNE: usize = 256;
 /// The most events one commit prunes from the Delivery history. One message
 /// that has more goes over it.
 pub const OUTBOUND_EVENTS_PER_PRUNE: usize = 5_000;
+
+/// The Delivery records whose attempts are looked at in one round, for those
+/// whose record is gone: a page of an index, read with each maintenance.
+pub const OUTBOUND_ATTEMPTS_PER_PRUNE: u32 = 5_000;
+
+/// The attempts to deliver to other servers under way at once, each with the
+/// recipients of one message in one domain. An initial value of story 5.4b, as
+/// the limits after it.
+pub const OUTBOUND_TRANSACTIONS_MAX: usize = 32;
+
+/// Those of one domain, so that a slow one leaves room to the others.
+pub const OUTBOUND_TRANSACTIONS_PER_DOMAIN_MAX: usize = 4;
+
+/// The connections open to one server, idle ones included, whatever the domains
+/// it takes mail for. Large receivers refuse many more.
+pub const OUTBOUND_CONNECTIONS_PER_HOST_MAX: usize = 8;
+
+const _: () = assert!(
+    OUTBOUND_TRANSACTIONS_PER_DOMAIN_MAX <= OUTBOUND_CONNECTIONS_PER_HOST_MAX
+        && OUTBOUND_CONNECTIONS_PER_HOST_MAX < OUTBOUND_TRANSACTIONS_MAX,
+    "one domain or one server takes every place"
+);
+
+/// How long a domain is left alone once none of its servers took a connection:
+/// its other messages would only wait for the same time-out.
+pub const OUTBOUND_DOMAIN_PAUSE: Duration = Duration::from_secs(5 * 60);
+
+/// The domains left alone at once. Past it the one whose pause ends first is
+/// tried again early.
+pub const OUTBOUND_DOMAINS_PAUSED_MAX: usize = 1_024;
+
+/// What the pauses take: the name of each domain with what a map keeps beside
+/// it. An upper estimate that `smtp` holds its entries to.
+pub const OUTBOUND_PAUSES_BYTES: u64 = OUTBOUND_DOMAINS_PAUSED_MAX as u64 * 512;
+
+/// The addresses one attempt connects to.
+pub const OUTBOUND_ADDRESSES_PER_TRY_MAX: usize = 10;
+
+/// The servers of a domain one attempt looks for the addresses of: who has the
+/// domain chooses how many it names.
+pub const OUTBOUND_SERVERS_PER_TRY_MAX: usize = 16;
+
+/// The servers that took a session in one attempt (RFC 5321, section 5.1, asks
+/// for two at least).
+pub const OUTBOUND_SESSIONS_PER_TRY_MAX: usize = 2;
+
+/// The messages one connection is used for.
+pub const OUTBOUND_MESSAGES_PER_CONNECTION_MAX: usize = 100;
+
+/// How long a connection waits for another message.
+pub const OUTBOUND_IDLE_CONNECTION_TIME: Duration = Duration::from_secs(10);
+
+/// The connections that wait so. One more ends the one that waited the longest.
+pub const OUTBOUND_IDLE_CONNECTIONS_MAX: usize = 8;
+
+/// How long a server may take to accept a connection.
+pub const OUTBOUND_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long it may take to greet, and to reply to a command (RFC 5321, sections
+/// 4.5.3.2.1 to 4.5.3.2.3), a TLS handshake included.
+pub const OUTBOUND_REPLY_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// How long it may take to reply to `DATA` (RFC 5321, section 4.5.3.2.4).
+pub const OUTBOUND_DATA_TIMEOUT: Duration = Duration::from_secs(2 * 60);
+
+/// How long it may take to read a piece of a message (RFC 5321, section
+/// 4.5.3.2.5).
+pub const OUTBOUND_BLOCK_TIMEOUT: Duration = Duration::from_secs(3 * 60);
+
+/// How long one attempt may take in all, so that a server that answers now and
+/// then gives its place up. The reply to the end of a message is waited for
+/// [`SMTP_SENDER_PATIENCE`], within it.
+pub const OUTBOUND_TRANSACTION_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+
+const _: () = assert!(
+    SMTP_MESSAGE_SIZE_MAX_BYTES as u64 * 8 / SMTP_SLOWEST_LINK_BITS
+        <= OUTBOUND_TRANSACTION_TIMEOUT.as_secs() * 3 / 4,
+    "the largest message does not leave in time over a slow link"
+);
+
+/// How long the goodbye of a connection may take.
+pub const OUTBOUND_QUIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long the delivery sleeps at most before it looks for due mail and at the
+/// switch of outbound mail again: nothing tells it that the clock was set.
+pub const OUTBOUND_LOOK_INTERVAL: Duration = Duration::from_secs(10);
+
+/// How long a commit of results that failed waits before the next try, and the
+/// longest it does, twice as long each time.
+pub const OUTBOUND_COMMIT_RETRY_FIRST: Duration = Duration::from_secs(1);
+/// See [`OUTBOUND_COMMIT_RETRY_FIRST`].
+pub const OUTBOUND_COMMIT_RETRY_MAX: Duration = Duration::from_secs(60);
+
+/// What one message on its way out may hold in memory; a longer one goes to a
+/// file.
+pub const OUTBOUND_SPOOL_MEMORY_PER_MESSAGE_BYTES: usize = 32 * KIB as usize;
+
+/// What all of them hold: each has its part.
+pub const OUTBOUND_SPOOL_MEMORY_BYTES: usize =
+    OUTBOUND_TRANSACTIONS_MAX * OUTBOUND_SPOOL_MEMORY_PER_MESSAGE_BYTES;
+
+/// The files of those on their way out, apart from [`SPOOL_FILES_BYTES`]. A
+/// message that finds no room there waits for its turn.
+pub const OUTBOUND_SPOOL_FILES_BYTES: usize = 1024 * MIB as usize;
+
+const _: () = assert!(
+    OUTBOUND_SPOOL_MEMORY_PER_MESSAGE_BYTES.is_multiple_of(SPOOL_PIECE_BYTES)
+        && OUTBOUND_TRANSACTIONS_PER_DOMAIN_MAX * SMTP_MESSAGE_SIZE_MAX_BYTES
+            < OUTBOUND_SPOOL_FILES_BYTES,
+    "the largest messages for one domain leave no room to the others"
+);
+
+/// What is read of a message at a time to send it.
+pub const OUTBOUND_PIECE_BYTES: usize = 16 * KIB as usize;
+
+/// The memory of one attempt, its part of [`OUTBOUND_SPOOL_MEMORY_BYTES`]
+/// excluded: the envelope with its results, the command lines, the pieces of the
+/// message and of the spool file, the TLS session, and the commit of the results.
+/// `crates/smtp/tests` measures it, and about a quarter more is reserved.
+pub const OUTBOUND_TRANSACTION_BYTES: u64 = 360 * KIB;
+
+/// The rows that say where the attempts went, while they wait for their turn of
+/// the journal. An attempt whose rows find no room keeps its place.
+pub const OUTBOUND_ATTEMPT_ROWS_BYTES: usize = 512 * KIB as usize;
+
+/// How long it does before its rows are given up: no row decides anything.
+pub const OUTBOUND_ATTEMPT_ROWS_PATIENCE: Duration = Duration::from_secs(60);
+
+/// The memory of all the attempts under way at once. No line of
+/// [`MEMORY_BUDGET`]: an idle server sends nothing.
+pub const OUTBOUND_TRANSACTIONS_BYTES: u64 = OUTBOUND_TRANSACTIONS_MAX as u64
+    * OUTBOUND_TRANSACTION_BYTES
+    + OUTBOUND_SPOOL_MEMORY_BYTES as u64
+    + OUTBOUND_ATTEMPT_ROWS_BYTES as u64;
+
+/// What the connections that wait for a message hold.
+pub const OUTBOUND_IDLE_CONNECTIONS_BYTES: u64 =
+    OUTBOUND_IDLE_CONNECTIONS_MAX as u64 * (TLS_SESSION_IDLE_BYTES + 2 * TLS_RECORD_BUFFER_BYTES);
 
 /// The intent rows one transaction prunes, and the open intents one read
 /// of the startup sweep loads, so neither holds a writer or memory for
@@ -4784,6 +4923,10 @@ pub const MEMORY_BUDGET: &[BudgetLine] = &[
     ),
     line("MTA-STS policies not had", MTA_STS_FAILURES_BYTES),
     line("requests to URLs from outside", FETCHES_BYTES),
+    line(
+        "idle connections to mail servers, and the pauses of domains",
+        OUTBOUND_IDLE_CONNECTIONS_BYTES + OUTBOUND_PAUSES_BYTES,
+    ),
     line("in-flight message bytes", IN_FLIGHT_BYTES),
     BudgetLine {
         component: "sandbox children",

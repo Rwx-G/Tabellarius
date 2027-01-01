@@ -580,7 +580,7 @@ async fn send<S: AsyncWrite + Unpin>(
 }
 
 /// What `future` gives, or `None` if it panics.
-async fn unless_panic<F: Future>(future: F) -> Option<F::Output> {
+pub(crate) async fn unless_panic<F: Future>(future: F) -> Option<F::Output> {
     let mut future = pin!(future);
     poll_fn(|context| {
         // What the future left half done is its session, which ends.

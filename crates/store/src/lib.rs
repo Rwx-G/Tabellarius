@@ -1181,6 +1181,7 @@ pub struct Store {
     lookup_key: MacKey,
     data_directory: PathBuf,
     spool: Spool,
+    outbound_spool: Spool,
     intent_sweep: IntentSweep,
 }
 
@@ -1328,7 +1329,8 @@ impl Store {
         let data_directory = data_directory.into();
         // First: an error past the open of the databases would close them on
         // the thread of the caller.
-        let spool_key = SpoolKey::generate().map_err(StoreError::SpoolKey)?;
+        let new_key = || SpoolKey::generate().map_err(StoreError::SpoolKey);
+        let (spool_key, outbound_key) = (new_key()?, new_key()?);
         let pool = BlockingPool::new(BLOCKING_THREADS);
         let directory = data_directory.clone();
         let opened = pool
@@ -1354,6 +1356,7 @@ impl Store {
         );
         Ok(Self {
             pool,
+            outbound_spool: spool.for_outbound(outbound_key),
             spool,
             state: Some(Arc::new(opened.state)),
             released: Some(opened.released),
@@ -1373,6 +1376,12 @@ impl Store {
     /// sessions first.
     pub fn spool(&self) -> &Spool {
         &self.spool
+    }
+
+    /// Where a message waits while it is sent to other servers, with memory and
+    /// a part of the disk of its own.
+    pub fn outbound_spool(&self) -> &Spool {
+        &self.outbound_spool
     }
 
     /// The server lookup key: the MAC handle of permanent lookup records

@@ -1,0 +1,390 @@
+//! Takes the mail of the queue to the servers of its recipients (FR-26, AD-13).
+//!
+//! [`Delivery::run`] claims what is due, one message with its recipients in one
+//! domain at a time, and sends it: [`Route::find`] says which servers the domain
+//! has, [`decide`] what a connection to one has to be, and [`ClientSession`]
+//! speaks to it. Nothing is claimed while [`Site::is_on`] says no.
+//!
+//! # At least once
+//!
+//! What a server said is committed before its connection does anything else. A
+//! stop between the two has the message sent again: SMTP has nothing against
+//! that (RFC 1047). While the process lives a result that could not be committed
+//! is kept and written again, and the message is not sent again for it. Once the
+//! end of a message was sent, no other server gets it in the same attempt,
+//! whatever became of the reply.
+//!
+//! # What stays apart
+//!
+//! A domain has a part of the attempts under way
+//! ([`OUTBOUND_TRANSACTIONS_PER_DOMAIN_MAX`]), and a server a part of the
+//! connections, so one that is slow holds up its own mail alone. The mail of a
+//! server that has all its connections waits without a try being counted. A
+//! domain that could not be reached is left alone for [`OUTBOUND_DOMAIN_PAUSE`],
+//! and so is one that finds too many others waiting.
+//!
+//! # What the log says
+//!
+//! The id of a message and of its Delivery record, the outcome and its code. No
+//! address, domain or reply.
+
+mod attempt;
+mod command;
+mod connections;
+mod internet;
+mod release;
+mod route;
+mod session;
+mod transport;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use tabellarius_queue::{AttemptResult, Claim, Outbound, Protection, WaitingRecipients};
+use tabellarius_store::Store;
+use tabellarius_tls::ClientTls;
+use tabellarius_types::Clock;
+use tabellarius_types::host::DomainName;
+use tabellarius_types::limits::{
+    OUTBOUND_ATTEMPT_ROWS_BYTES, OUTBOUND_DOMAIN_PAUSE, OUTBOUND_DOMAINS_PAUSED_MAX,
+    OUTBOUND_LOOK_INTERVAL, OUTBOUND_TRANSACTIONS_MAX, OUTBOUND_TRANSACTIONS_PER_DOMAIN_MAX,
+};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+use tokio::time::{sleep, timeout};
+use tokio_util::sync::CancellationToken;
+
+use crate::connection::unless_panic;
+
+use attempt::{Attempt, Ended};
+use connections::{Connection, Connections};
+
+pub use internet::Internet;
+pub use release::{Outgoing, Receiver};
+pub use route::{Network, Route, Sources};
+pub use session::{ClientSession, Deadline, Failure, NotOpened, Opening, Transaction, Verdict};
+pub use transport::{Transport, decide};
+
+/// What happened, for the metrics.
+#[derive(Clone, Copy, Debug)]
+pub enum Event<'a> {
+    /// A recipient has a result, and it is committed.
+    Recipient {
+        /// What the attempt gave.
+        result: &'a AttemptResult,
+        /// Whether its time was over: it was not delivered, and is not tried
+        /// again.
+        is_expired: bool,
+    },
+    /// An address was connected to, or a message went over a connection that
+    /// was there, and this is how it was protected.
+    Connected(&'a Protection),
+    /// An attempt panicked.
+    Panicked,
+    /// How many connections are open.
+    Open(usize),
+    /// How many recipients wait.
+    Waiting(WaitingRecipients),
+}
+
+/// What the delivery asks of the server it is in.
+pub struct Site {
+    /// The name this server gives itself.
+    pub mail_host: DomainName,
+    /// Whether mail may leave now.
+    pub is_on: Box<dyn Fn() -> bool + Send + Sync>,
+    /// The addresses it leaves from now.
+    pub sources: Box<dyn Fn() -> Sources + Send + Sync>,
+    /// Whether this server hosts a domain now.
+    pub is_hosted: Box<dyn Fn(&DomainName) -> bool + Send + Sync>,
+    /// Told of each event.
+    pub happened: Box<dyn Fn(Event<'_>) + Send + Sync>,
+}
+
+/// What every attempt uses.
+struct Shared<N: Network> {
+    store: Arc<Store>,
+    outbound: Arc<Outbound>,
+    clock: Arc<dyn Clock>,
+    tls: ClientTls,
+    network: N,
+    site: Site,
+    connections: Arc<Connections<N::Stream>>,
+    /// The room for the rows of the attempts that wait for the journal, in
+    /// bytes.
+    rows: Arc<Semaphore>,
+}
+
+/// What an attempt says once it is over.
+struct Done {
+    domain: DomainName,
+    ended: Ended,
+}
+
+/// Until when domains are left alone, by the monotonic clock.
+#[derive(Default)]
+struct Pauses(BTreeMap<DomainName, Duration>);
+
+impl Pauses {
+    /// Forgets those that are over by `now`, and returns how long until the
+    /// next one is.
+    fn elapse(&mut self, now: Duration) -> Option<Duration> {
+        self.0.retain(|_, until| *until > now);
+        let first = self.0.values().min();
+        first.map(|until| until.saturating_sub(now))
+    }
+
+    /// Notes at `now` how an attempt for `domain` ended.
+    fn note(&mut self, domain: DomainName, ended: Ended, now: Duration) {
+        match ended {
+            Ended::Unreached | Ended::Crowded => {}
+            // Another attempt got through meanwhile.
+            Ended::Reached => {
+                self.0.remove(&domain);
+                return;
+            }
+            Ended::NotDialed | Ended::Full => return,
+        }
+        self.0.insert(domain, now + OUTBOUND_DOMAIN_PAUSE);
+        if self.0.len() > OUTBOUND_DOMAINS_PAUSED_MAX {
+            let first = self.0.iter().min_by_key(|(_, until)| **until);
+            if let Some(first) = first.map(|(domain, _)| domain.clone()) {
+                self.0.remove(&first);
+            }
+        }
+    }
+}
+
+/// The one worker that delivers the mail of a server to others.
+pub struct Delivery<N: Network> {
+    shared: Arc<Shared<N>>,
+    attempts: JoinSet<Done>,
+    /// The connections that say goodbye.
+    goodbyes: JoinSet<()>,
+    /// How many attempts each domain has under way.
+    running: BTreeMap<DomainName, usize>,
+    paused: Pauses,
+    /// When the recipients that wait were last counted.
+    counted_at: Option<Duration>,
+}
+
+impl<N: Network> Delivery<N> {
+    /// Nothing leaves before [`Delivery::run`].
+    pub fn new(
+        store: Arc<Store>,
+        outbound: Arc<Outbound>,
+        clock: Arc<dyn Clock>,
+        tls: ClientTls,
+        network: N,
+        site: Site,
+    ) -> Self {
+        let connections = Arc::new(Connections::new(Arc::clone(&clock)));
+        Self {
+            shared: Arc::new(Shared {
+                store,
+                outbound,
+                clock,
+                tls,
+                network,
+                site,
+                connections,
+                rows: Arc::new(Semaphore::new(OUTBOUND_ATTEMPT_ROWS_BYTES)),
+            }),
+            attempts: JoinSet::new(),
+            goodbyes: JoinSet::new(),
+            running: BTreeMap::new(),
+            paused: Pauses::default(),
+            counted_at: None,
+        }
+    }
+
+    /// Delivers until `stop` is cancelled, once the network is ready. The attempts under way have
+    /// `patience` then, asked at that moment. One it cuts ends without the end
+    /// of its message, and no try is counted.
+    pub async fn run(mut self, stop: CancellationToken, patience: impl FnOnce() -> Duration) {
+        let shared = Arc::clone(&self.shared);
+        tokio::select! {
+            () = stop.cancelled() => {}
+            () = shared.network.ready() => {}
+        }
+        while !stop.is_cancelled() {
+            let wait = self.look().await;
+            tokio::select! {
+                () = stop.cancelled() => {}
+                () = shared.outbound.wait_queued() => {}
+                () = shared.connections.changed() => {}
+                Some(done) = self.attempts.join_next() => self.note(done.ok()),
+                Some(_) = self.goodbyes.join_next() => {}
+                () = sleep(wait) => {}
+            }
+        }
+        self.say_goodbye(shared.connections.close());
+        let finished = timeout(patience(), async {
+            while self.attempts.join_next().await.is_some() {}
+            while self.goodbyes.join_next().await.is_some() {}
+        });
+        if finished.await.is_err() {
+            tracing::info!(
+                attempts = self.attempts.len(),
+                "deliveries are cut, and made again after the next start"
+            );
+            self.attempts.shutdown().await;
+            self.goodbyes.shutdown().await;
+        }
+        (shared.site.happened)(Event::Open(shared.connections.count()));
+    }
+
+    /// Begins every attempt there is room for, and returns how long there is
+    /// nothing else to do unless something happens.
+    async fn look(&mut self) -> Duration {
+        let shared = Arc::clone(&self.shared);
+        let now = shared.clock.monotonic();
+        let (expired, until_next) = shared.connections.expired();
+        self.say_goodbye(expired);
+        let pause_left = self.paused.elapse(now);
+        self.count(now).await;
+        (shared.site.happened)(Event::Open(shared.connections.count()));
+        let due = match (shared.site.is_on)() {
+            true => self.claim_all().await,
+            false => None,
+        };
+        let waits = [until_next, pause_left, due].into_iter().flatten();
+        waits.fold(OUTBOUND_LOOK_INTERVAL, Duration::min)
+    }
+
+    /// Claims what is due, as far as there is room. Returns how long until
+    /// something else is.
+    async fn claim_all(&mut self) -> Option<Duration> {
+        let shared = Arc::clone(&self.shared);
+        while self.attempts.len() < OUTBOUND_TRANSACTIONS_MAX {
+            let now = shared.clock.now_unix_ms();
+            let skip = self.skipped();
+            match shared.outbound.claim(&shared.store, now, &skip).await {
+                Ok(Some(claim)) => self.begin(claim),
+                Ok(None) => {
+                    let next = shared.outbound.next_due(&shared.store, now, &skip).await;
+                    let next = next.inspect_err(|error| {
+                        tracing::error!(%error, "cannot read when outbound mail is due");
+                    });
+                    let wait = next.ok().flatten()?.saturating_sub(now);
+                    // What is due by now is not claimed before the next round.
+                    return Some(Duration::from_millis(wait.max(1).cast_unsigned()));
+                }
+                Err(error) => {
+                    tracing::error!(%error, "cannot claim outbound mail");
+                    return None;
+                }
+            }
+        }
+        None
+    }
+
+    /// The domains that take nothing more now.
+    fn skipped(&self) -> BTreeSet<DomainName> {
+        let busy = self.running.iter();
+        let busy = busy.filter(|(_, count)| **count >= OUTBOUND_TRANSACTIONS_PER_DOMAIN_MAX);
+        busy.map(|(domain, _)| domain.clone())
+            .chain(self.paused.0.keys().cloned())
+            .chain(self.shared.connections.waiting())
+            .collect()
+    }
+
+    fn begin(&mut self, claim: Claim) {
+        *self.running.entry(claim.domain.clone()).or_default() += 1;
+        let shared = Arc::clone(&self.shared);
+        self.attempts.spawn(async move {
+            let domain = claim.domain.clone();
+            let ended = attempt(&shared, claim).await;
+            Done { domain, ended }
+        });
+    }
+
+    /// `done` is `None` for an attempt that was cut, which a stop alone does.
+    fn note(&mut self, done: Option<Done>) {
+        let Some(Done { domain, ended }) = done else {
+            return;
+        };
+        if let Some(count) = self.running.get_mut(&domain) {
+            *count -= 1;
+            if *count == 0 {
+                self.running.remove(&domain);
+            }
+        }
+        let now = self.shared.clock.monotonic();
+        self.paused.note(domain, ended, now);
+    }
+
+    /// Tells how many recipients wait, once in [`OUTBOUND_LOOK_INTERVAL`].
+    async fn count(&mut self, now: Duration) {
+        let is_recent = |at: Duration| now.saturating_sub(at) < OUTBOUND_LOOK_INTERVAL;
+        if self.counted_at.is_some_and(is_recent) {
+            return;
+        }
+        self.counted_at = Some(now);
+        let Shared {
+            store,
+            outbound,
+            clock,
+            site,
+            ..
+        } = &*self.shared;
+        match outbound.count(store, clock.now_unix_ms()).await {
+            Ok(waiting) => (site.happened)(Event::Waiting(waiting)),
+            Err(error) => tracing::error!(%error, "cannot count the outbound mail"),
+        }
+    }
+
+    fn say_goodbye(&mut self, connections: Vec<Connection<N::Stream>>) {
+        for connection in connections {
+            self.goodbyes
+                .spawn(async move { drop(connection.end().await) });
+        }
+    }
+}
+
+/// Makes the attempt of `claim`, which ends alone if it panics.
+async fn attempt<N: Network>(shared: &Arc<Shared<N>>, claim: Claim) -> Ended {
+    let mut attempt = Attempt::new(shared, &claim);
+    let Some(ended) = unless_panic(attempt.run()).await else {
+        let message = claim.message;
+        tracing::error!(%message, "an attempt to deliver panicked");
+        (shared.site.happened)(Event::Panicked);
+        // A second one leaves the claim without results.
+        let _ = unless_panic(attempt.give_up()).await;
+        return Ended::NotDialed;
+    };
+    drop(attempt);
+    if matches!(ended, Ended::Full | Ended::Crowded) {
+        claim.release();
+    }
+    ended
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_domain_is_left_alone_by_how_an_attempt_ended() {
+        let domain = DomainName::parse("example.net").expect("a name");
+        let (begun, later) = (Duration::from_secs(1), Duration::from_secs(2));
+        let (until, until_later) = (begun + OUTBOUND_DOMAIN_PAUSE, later + OUTBOUND_DOMAIN_PAUSE);
+        for (ended, from_none, from_one) in [
+            (Ended::Reached, None, None),
+            (Ended::Unreached, Some(until_later), Some(until_later)),
+            (Ended::Crowded, Some(until_later), Some(until_later)),
+            (Ended::NotDialed, None, Some(until)),
+            (Ended::Full, None, Some(until)),
+        ] {
+            for (is_paused, expected) in [(false, from_none), (true, from_one)] {
+                let mut pauses = Pauses::default();
+                if is_paused {
+                    pauses.note(domain.clone(), Ended::Unreached, begun);
+                }
+                pauses.note(domain.clone(), ended, later);
+                assert_eq!(pauses.0.get(&domain).copied(), expected, "{ended:?}");
+            }
+        }
+    }
+}

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use tabellarius_store::{Batch, Store, StoreError};
+use tabellarius_store::{Batch, Spooled, Store, StoreError};
 use tabellarius_types::actor::{Actor, Origin, Principal};
 use tabellarius_types::address_key::AddressKey;
 use tabellarius_types::clock::milliseconds;
@@ -183,9 +183,30 @@ pub async fn read_outbound_body<W: Write + Send + 'static>(
     output: W,
 ) -> Result<(u64, W), QueueError> {
     expect_open(store, message).await?;
-    match store.open_queue_blob(message.body(), output).await {
+    let read = store.open_queue_blob(message.body(), output).await;
+    body_read(store, message, read).await
+}
+
+/// The body of the open message `message`, read whole into the spool of the mail
+/// that leaves: what fails later fails before its first byte is sent.
+pub async fn spool_outbound_body(
+    store: &Store,
+    message: OutboundId,
+) -> Result<Spooled, QueueError> {
+    expect_open(store, message).await?;
+    let spooled = store.spool_queue_blob(message.body()).await;
+    body_read(store, message, spooled).await
+}
+
+/// What reading the body of `message` gave, which goes when the message closes:
+/// that may have been meanwhile.
+async fn body_read<T>(
+    store: &Store,
+    message: OutboundId,
+    read: Result<T, StoreError>,
+) -> Result<T, QueueError> {
+    match read {
         Ok(read) => Ok(read),
-        // The body goes when the message closes, which may be meanwhile.
         Err(source) => match expect_open(store, message).await {
             Err(gone @ (QueueError::MessageClosed { .. } | QueueError::NoSuchMessage { .. })) => {
                 Err(gone)

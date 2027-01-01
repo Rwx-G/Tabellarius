@@ -27,7 +27,7 @@ fn millis(duration: Duration) -> i64 {
     i64::try_from(duration.as_millis()).expect("small")
 }
 
-fn external(address: &str) -> OutboundRecipient {
+pub(super) fn external(address: &str) -> OutboundRecipient {
     OutboundRecipient {
         recipient: recipient(address),
         route: Route::External,
@@ -69,13 +69,13 @@ async fn try_queue<R: std::io::Read + Send + 'static>(
     .map(|(message, _)| message)
 }
 
-async fn queue(store: &Store, recipients: Vec<OutboundRecipient>) -> OutboundId {
+pub(super) async fn queue(store: &Store, recipients: Vec<OutboundRecipient>) -> OutboundId {
     let queued = try_queue(store, leaving(b"x", recipients)).await;
     queued.expect("queued")
 }
 
 /// The outbound mail, with the clock that times its claims.
-fn outbound() -> (Outbound, Arc<ManualClock>) {
+pub(super) fn outbound() -> (Outbound, Arc<ManualClock>) {
     let clock = Arc::new(ManualClock::new(AT));
     (Outbound::new(Arc::clone(&clock) as _), clock)
 }
@@ -90,7 +90,7 @@ async fn due_after(outbound: &Outbound, store: &Store, now: i64) -> Option<i64> 
     due.expect("read")
 }
 
-async fn claim(outbound: &Outbound, store: &Store) -> Claim {
+pub(super) async fn claim(outbound: &Outbound, store: &Store) -> Claim {
     claim_at(outbound, store, AT)
         .await
         .expect("something is due")
@@ -105,8 +105,8 @@ async fn record_time(store: &Store) {
 const JUMP: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 fn reply(code: u16) -> Answer {
-    Answer::Reply(Reply {
-        host: "mx.example.net".to_owned(),
+    Answer::from(Reply {
+        host: "mx.example.net".into(),
         command: AnsweredCommand::RcptTo,
         code,
         enhanced: None,
@@ -115,7 +115,7 @@ fn reply(code: u16) -> Answer {
     })
 }
 
-fn delivered() -> AttemptResult {
+pub(super) fn delivered() -> AttemptResult {
     AttemptResult::Delivered(reply(250))
 }
 
@@ -124,14 +124,14 @@ fn deferred() -> AttemptResult {
 }
 
 /// `result` for each recipient of `claim`.
-fn all(claim: &Claim, result: &AttemptResult) -> Vec<(DeliveryId, AttemptResult)> {
+pub(super) fn all(claim: &Claim, result: &AttemptResult) -> Vec<(DeliveryId, AttemptResult)> {
     let recipients = claim.recipients.iter();
     recipients
         .map(|recipient| (recipient.delivery, result.clone()))
         .collect()
 }
 
-fn delivery(number: u64) -> DeliveryId {
+pub(super) fn delivery(number: u64) -> DeliveryId {
     DeliveryId::from_allocated(NonZeroU64::new(number).expect("not zero"))
 }
 
@@ -574,10 +574,8 @@ async fn the_results_of_an_attempt_count_past_the_expiry_but_nothing_is_tried_ag
         .iter()
         .map(|recipient| recipient.delivery);
     let results = recipients.zip([delivered(), deferred()]).collect();
-    outbound
-        .finish(&store, &claimed, EXPIRES + 1, results)
-        .await
-        .expect("set");
+    let finished = outbound.finish(&store, &claimed, EXPIRES + 1, results);
+    assert!(finished.await.expect("set"), "its time was over");
     assert_eq!(kinds(&store, 1).await, [Submitted, Queued, Delivered]);
     assert_eq!(kinds(&store, 2).await, [Submitted, Queued, Expired]);
     let last = history(&store, 2).await.events.pop().expect("an event");
@@ -802,8 +800,8 @@ async fn what_a_receiver_says_is_cut_and_no_debug_output_shows_it() {
     queue(&store, vec![external("secret@example.net")]).await;
     let claim = claim(&outbound, &store).await;
     let long = "\u{e9}secret".repeat(OUTBOUND_ANSWER_TEXT_MAX_BYTES);
-    let answer = Answer::Reply(Reply {
-        host: long.clone(),
+    let answer = Answer::from(Reply {
+        host: long.as_str().into(),
         command: AnsweredCommand::EndOfData,
         code: 250,
         enhanced: None,

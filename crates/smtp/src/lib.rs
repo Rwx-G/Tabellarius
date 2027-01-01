@@ -1,4 +1,5 @@
-//! The SMTP server: the session of port 25 (FR-24, AD-15).
+//! The SMTP server: the session of port 25 (FR-24, AD-15), and the delivery of
+//! mail to other servers ([`outbound`]).
 //!
 //! [`serve`] speaks SMTP (RFC 5321) over any byte stream, in plaintext and,
 //! after `STARTTLS`, over TLS. What it needs from the server is in
@@ -133,6 +134,7 @@ mod connection;
 mod extension;
 mod guesses;
 mod incoming;
+pub mod outbound;
 mod reply;
 mod server;
 mod session;
