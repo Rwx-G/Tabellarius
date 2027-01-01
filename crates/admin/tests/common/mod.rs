@@ -18,7 +18,9 @@ use tabellarius_config::{Settings, SettingsBuilder, SettingsFamily};
 use tabellarius_directory::{CreateAccountStore, Directory, DirectoryFamily, UsageHook};
 use tabellarius_dnscheck::outbound::{Ipv6Site, Ipv6Watch, Sending};
 use tabellarius_dnscheck::{Answer, Answering, Lookup, RecordType, Verifier};
-use tabellarius_identity::{DkimKeys, Identities, IdentityFamily, uses_of_domain};
+use tabellarius_identity::{
+    DkimKeys, Identities, IdentityFamily, RemoveSuppressionList, uses_of_domain,
+};
 use tabellarius_spam::learning::{Learner, Reading};
 use tabellarius_spam::metric::SPAM_METRIC;
 use tabellarius_spam::reputation::{
@@ -33,6 +35,7 @@ use tabellarius_types::ManualClock;
 use tabellarius_types::alert::NoAlerts;
 use tabellarius_types::egress::reputation::{Asked, InstallType, Service, Switch};
 use tabellarius_types::host::{DomainName, HostSet};
+use tabellarius_types::limits::SUPPRESSION_LIST_RETENTION;
 use tokio::sync::watch;
 use tower::ServiceExt;
 
@@ -77,6 +80,7 @@ pub async fn open_store(Scratch(scratch): &Scratch, clock: Arc<ManualClock>) -> 
     let intents = IntentRegistry::builder()
         .handler(GlobalNotes)
         .handler(CreateAccountStore)
+        .owned_flow::<RemoveSuppressionList>()
         .build()
         .expect("intents");
     let data: &Path = &scratch.join("data");
@@ -165,6 +169,7 @@ pub async fn admin(
                 changed: Box::new(|_| ()),
             })),
         },
+        suppression_retention: Box::new(|| SUPPRESSION_LIST_RETENTION),
         shadow: ShadowSource {
             key: "test.shadow",
             read: Box::new(|| None),

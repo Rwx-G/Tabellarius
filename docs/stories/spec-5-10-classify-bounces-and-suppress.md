@@ -82,11 +82,11 @@ context:
 
 **Execution:**
 - [ ] `crates/types` -- range and kind of the intent, alert and key, limits, lifecycle event
-- [ ] `crates/identity` -- Suppression lists: ops, table with its cause, lookup, prune; intent
+- [x] `crates/identity` -- Suppression lists: ops, table with its cause, lookup, prune; intent
 - [ ] `crates/queue` -- both tables and the classification, a pure function; event and result `suppressed`, records without message and their prune; ops of `identity` in the commits of `finish` and of a bounce
 - [ ] `crates/smtp` -- submission, worker, bounce path
 - [ ] `crates/admin`, `crates/tabellarius` -- routes, commands, setting, check of the alert, wiring
-- [ ] `docs/operations/bounces.md` -- what each class does, with the table of classes; a test compares it with the constant
+- [x] `docs/operations/bounces.md` -- what each class does, with the table of classes; a test compares it with the constant
 - [ ] tests -- each row of the matrix; every row of both tables iterated, at each stage; kill between the deletion and its follow-up; replay, fixtures, fuzz seeds; e2e smoke: a dead address, then its refusal
 - [ ] `docs/security/threat-model.md`, `CHANGELOG.md`, spine AD-4 and AD-27
 
@@ -98,9 +98,42 @@ context:
 
 ## Implementation Notes
 
+Part one, which needs neither 5.3, 5.4b nor 5.9b: the tables and the classification, the lists with their intent, the setting, the prune, the administrator's routes and commands. Part two connects them: the event and result `suppressed`, records without a message, the entry in the commits of `finish` and of a bounce, the checks at `RCPT` and before an attempt, the alert about policy with its key, the e2e smoke, and what the threat model says of these. The tasks that are partly done are not ticked.
+
+- **Classification.** `queue::FAILURE_CLASSES` and `queue::KNOWN_ANSWERS` are the two constants. `Judgment::of_refusal`, `of_expiry` and `of_report` are pure, and `of_refusal` is told whether the recipient was alone in its transaction; `FailureClass::suppresses` gives the cause.
+- **Words of a known answer.** The text of a reply of several lines repeats the enhanced code at the start of each, so a row has words looked for one by one, never a phrase. The row of Gmail is `receiving` and `rate`.
+- **The door for part two.** `Identities::submit_failures` takes the batch of `queue.db` that records the failures, adds their entries and commits it, while it holds the turn of the changes shared: others commit theirs meanwhile, and no identity goes. `Identities::suppression` is the lookup.
+- **The flow of a deletion** is one that `identity` runs itself (`OwnedFlow`), since an intent has one follow-up, in one commit. The deletion runs it, and the maintenance round runs what is left, first right after the start.
+- **A domain without mail.** `OwnCause::NoMx` is a null MX alone, and `DomainAbsent`, which does not suppress, the rest: the names, codes and words of story 5.4b.
+- **The time of an entry** is `Store::prune_time_unix_ms`. One of the future is dated again only when it is past the later of the clock and the recorded time, so that a host that starts in 1970 loses no list.
+- **An entry that expired and is not pruned** gives its place to the next failure: the op has the moment before which an entry no longer counts, so replay gives the same.
+- **Ops of `identity` are numbered 13 to 16**, since story 5.5a takes those before. None is declared to grow: an entry goes in the commit that ends a recipient, which the reserve of free disk space lets pass.
+- **Reading a list is in the audit log too**, before anything is shown, as the reading of the rejection log is (AD-18). The entry does not say for what was searched.
+- **The setting** is `outbound.suppression_retention`, `90d` for instance: `config` reads and shows days now, for every duration.
+
 ## Spec Change Log
 
+| Date | Change | Why |
+|------|--------|-----|
+| 2027-01-01 | **Invalid only if ours** (frozen, approved): an answer to the message suppresses only when the transaction had one recipient | to several, it does not say which address is dead, and live ones would be suppressed |
+
 ## Review Triage Log
+
+Independent review of part one, 2027-01-01.
+
+| # | Finding | Verdict | What is done |
+|---|---|---|---|
+| 1 | A report that names no host matches no known answer, so a live mailbox over its rate is suppressed | patch, high | Without a host, the code and the words are enough; another named host still does not match. The test that asserted the defect asserts the contrary |
+| 2 | `DeleteSuppressionList` is unbounded and holds the writer of `queue.db`, at a start too | patch | The op takes `most`. The flow is an `OwnedFlow` in bounded commits, run by the deletion and by the maintenance. What is left counts for nothing. The first commit comes without a look, for a failure that still waits for the writer |
+| 3 | An empty page with a `next` shows an address and is not in the audit log | patch | Every page is |
+| 4 | The period goes by the clock alone, and an entry of the future lasts too long | patch | `SuppressionPeriod::now` takes the time the store deletes by. An entry of the future counts as made now, and the prune dates it, unless the clock may be the one that is wrong |
+| 5 | `--after '-a@...'` is taken for an option | patch | `--after='...'` is printed |
+| 6 | `NoMx` is also a domain that does not exist, which must not suppress | patch | `DomainAbsent` is apart, as in 5.4b, and does not suppress |
+| 7 | A test about the time of the flow shows nothing of a second run | patch | The op is applied twice, and the rows of two identities compared |
+| 8 | Failures commit one by one, behind every change of an administrator, and the turn can be dropped before the commit | patch | The turn is an `RwLock`, and `submit_failures` holds it shared until the commit ended: no caller has it in hand |
+| 9 | An answer to a message for several recipients suppresses them all | patch, high | `of_refusal` is told whether the recipient was alone |
+| 10 | The setting is in hours | patch | `config` takes `d` |
+| 11 | The prune and the removal of a list go on for ever when a commit changes nothing, and the maintenance with them (seen in a mutation check) | patch | After a round that left the same first entry they end with `ClearingError::Stuck`, which the maintenance reports |
 
 ## Design Notes
 

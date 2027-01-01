@@ -268,7 +268,8 @@ impl RecordEntry {
             | Action::ShadowEnd
             | Action::ShadowLabelingOpen
             | Action::SendingIdentitySuspend
-            | Action::SendingIdentityResume => (None, None, false),
+            | Action::SendingIdentityResume
+            | Action::SendingSuppressionListRead => (None, None, false),
             Action::ShadowSampleRead { messages } => {
                 (None, Some(format!("up to {messages} messages")), false)
             }
@@ -343,6 +344,9 @@ impl RecordEntry {
             }
             Action::DkimKeysDiscard { keys } => (dkim_keys(&keys), None, false),
             Action::DkimKeyImport { key } => (None, Some(key.to_string()), false),
+            Action::SendingSuppressionRemove { delivery } => {
+                (Some(delivery.to_string()), None, false)
+            }
         };
 
         let mut entry = PreparedEntry {

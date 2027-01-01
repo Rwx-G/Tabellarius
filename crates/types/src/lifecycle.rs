@@ -83,6 +83,11 @@ pub enum LifecycleEvent {
     AppPasswordRevoked,
     /// An Administrator deletes the Sending identity.
     SendingIdentityDeleted,
+    /// An entry of a Suppression list ends: its period passes, which the
+    /// Operator sets
+    /// ([`SUPPRESSION_LIST_RETENTION`](crate::limits::SUPPRESSION_LIST_RETENTION)
+    /// by default), an Administrator removes it, or its identity is deleted.
+    SuppressionEnded,
     /// A credential of a Sending identity is revoked, by itself or with the
     /// identity.
     SendingCredentialRevoked,

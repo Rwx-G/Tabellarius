@@ -617,6 +617,41 @@ pub(crate) enum SendingIdentityCommand {
         #[command(subcommand)]
         command: SendingCredentialCommand,
     },
+    /// List the recipients a Sending identity writes to no more, since their
+    /// server said that the address is none, and take one off.
+    ///
+    /// Each reading and each removal goes to the audit log first, which never
+    /// has an address.
+    Suppression {
+        #[command(subcommand)]
+        command: SuppressionCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum SuppressionCommand {
+    /// List the recipients in the order of their addresses, each with the
+    /// answer that put it there, since when and until when.
+    List {
+        /// The name of the identity.
+        #[arg(value_parser = NonEmptyStringValueParser::new())]
+        name: String,
+        /// Only those with this in their address.
+        #[arg(long, value_name = "PART", value_parser = NonEmptyStringValueParser::new())]
+        search: Option<String>,
+        /// The page after the one that ended with this address.
+        #[arg(long, value_name = "ADDRESS", value_parser = NonEmptyStringValueParser::new())]
+        after: Option<String>,
+    },
+    /// Take a recipient off the list: the identity writes to it again. A new
+    /// failure puts it back.
+    Remove {
+        #[command(flatten)]
+        identity: OfSendingIdentity,
+        /// The address of the recipient.
+        #[arg(value_parser = NonEmptyStringValueParser::new())]
+        recipient: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1066,7 +1101,7 @@ pub(crate) enum ConfigCommand {
         #[arg(value_parser = NonEmptyStringValueParser::new())]
         key: String,
         /// The new value: `true`, `42`, a duration such as `1500ms`, `30s`
-        /// or `24h`, or a text.
+        /// or `90d`, or a text.
         #[arg(allow_hyphen_values = true)]
         value: String,
         /// Why, for the audit log.
@@ -1699,6 +1734,13 @@ mod tests {
                             label: more,
                         }
                         | SendingCredentialCommand::Revoke { identity, id: more },
+                }
+                | SendingIdentityCommand::Suppression {
+                    command:
+                        SuppressionCommand::Remove {
+                            identity,
+                            recipient: more,
+                        },
                 } => (identity, vec![more]),
                 other => panic!("{other:?} changes nothing"),
             };
@@ -1751,6 +1793,7 @@ mod tests {
                 &["web01"],
             ),
             (&["credential", "revoke", "shop", "an-id"], &["an-id"]),
+            (&["suppression", "remove", "shop", sender], &[sender]),
         ] {
             let given: Vec<String> = std::iter::once(&"shop")
                 .chain(more)
@@ -1778,6 +1821,8 @@ mod tests {
             (&["create"], "`-`, `_` and `.`"),
             (&["create"], "stays in the audit log"),
             (&["credential"], "never has its label"),
+            (&["suppression"], "goes to the audit log first"),
+            (&["suppression"], "never has an address"),
             (&[], "with the name of the identity"),
         ] {
             let help = help(&[&["admin", "sending-identity"], command].concat());

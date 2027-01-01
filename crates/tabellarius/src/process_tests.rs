@@ -3060,6 +3060,40 @@ fn create_sending_credential(site: &Site, label: &str) -> (String, String) {
     (id, secret.to_owned())
 }
 
+/// Nothing fills a list yet, so this one stays empty.
+#[test]
+fn the_suppression_list_of_an_identity_is_read_and_its_time_set() {
+    let site = Site::new();
+    let mut server = site.serve();
+    server.wait_ready();
+    site.administer(&["domain", "add", DOMAIN]);
+    let sender = format!("shop@{DOMAIN}");
+    let create = ["sending-identity", "create", "shop", "--type", "list"];
+    site.administer(&[&create[..], &["--sender", &sender]].concat());
+    let about = |line: &[&'static str]| [&["sending-identity", "suppression"], line].concat();
+    let listed = site.administer(&about(&["list", "shop", "--search", "example.net"]));
+    assert_eq!(
+        listed,
+        "nothing found on the Suppression list of Sending identity shop\n"
+    );
+    let line = ["remove", "shop", "user@example.net"];
+    let removed = site.administer(&about(&line));
+    assert_eq!(
+        removed,
+        "user@example.net was not on the Suppression list of Sending identity shop\n"
+    );
+    let refused = site.administer_refused(&about(&["list", "nobody"]));
+    assert!(refused.contains("nobody"), "{refused}");
+    let set = ["config", "set", "outbound.suppression_retention"];
+    site.administer(&[&set[..], &["90d"]].concat());
+    site.administer_refused(&[&set[..], &["731d"]].concat());
+    site.administer(&["sending-identity", "delete", "shop"]);
+    server.stop();
+    let recorded = "SELECT group_concat(action, ';') FROM audit_entries
+                    WHERE action LIKE 'sending_identity.suppression.%'";
+    assert_eq!(stored(&site, recorded), "sending_identity.suppression.read");
+}
+
 #[test]
 fn a_sending_identity_outlives_a_restart_and_its_secrets_are_nowhere() {
     let site = Site::new();

@@ -2588,6 +2588,8 @@ dependencies = [
  "serde",
  "tabellarius-audit",
  "tabellarius-directory",
+ "tabellarius-identity",
+ "tabellarius-mime",
  "tabellarius-store",
  "tabellarius-types",
  "thiserror",

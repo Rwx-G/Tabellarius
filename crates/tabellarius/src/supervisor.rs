@@ -639,6 +639,7 @@ impl Server {
                 source_trouble: Box::new(move || OutboundSettings::source_trouble(&of_sources)),
                 ipv6: Arc::clone(&ipv6),
             },
+            suppression_retention: self.outbound.suppression_retention(),
             shadow: ShadowSource {
                 key: ShadowSettings::KEY,
                 read: Box::new(move || {
@@ -693,6 +694,7 @@ impl Server {
                         let metrics = Arc::clone(&self.metrics);
                         Box::new(move |ended| metrics.count_expired(ended))
                     },
+                    suppression_retention: self.outbound.suppression_retention(),
                 },
                 {
                     let directory = Arc::clone(&directory);

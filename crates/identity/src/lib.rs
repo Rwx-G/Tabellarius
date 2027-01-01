@@ -39,6 +39,23 @@
 //! Keys belong to the id of their domain and do not hold it back.
 //! [`DkimKeys::forget_removed`] deletes those of a domain that is gone, and one
 //! that is added again has another id.
+//!
+//! # Suppression lists
+//!
+//! Each identity has a list of the recipients it writes to no more (FR-50), in
+//! `queue.db`, so that an entry is in the commit of the failure that makes it.
+//! `queue` judges the failure and gives the cause; nothing here looks at a code.
+//!
+//! - An entry is committed with its failure ([`Identities::submit_failures`])
+//!   while no identity can go, so none appears once its identity did. The first
+//!   one of a recipient stays until it ends.
+//! - It counts for as long as a setting says from when it was made
+//!   ([`SuppressionPeriod`]), whether or not [`prune_suppressions`] deleted it.
+//! - [`Identities::suppression`] finds the one of a recipient by an index.
+//!   Nothing holds a list in memory.
+//! - The deletion of an identity starts a flow ([`RemoveSuppressionList`]). The
+//!   list counts no more from then on, and goes in bounded commits, which
+//!   [`remove_deleted_lists`] makes when the deletion could not.
 
 #![forbid(unsafe_code)]
 
@@ -49,6 +66,10 @@ mod load;
 mod ops;
 mod service;
 mod snapshot;
+mod suppression;
+mod suppression_ops;
+#[cfg(test)]
+mod suppression_tests;
 #[cfg(test)]
 mod tests;
 
@@ -66,3 +87,11 @@ pub use service::{
     ChangeError, CredentialError, Identities, LimitsAsked, NewIdentity, Replacement,
 };
 pub use snapshot::{SendingIdentity, Snapshot};
+pub use suppression::{
+    ClearingError, Failure, Suppression, SuppressionError, SuppressionPage, SuppressionPeriod,
+    SuppressionQuery, prune_suppressions, remove_deleted_lists,
+};
+pub use suppression_ops::{
+    DeleteSuppressionList, PruneSuppressions, RemoveSuppression, RemoveSuppressionList,
+    SuppressRecipient, SuppressionCause,
+};

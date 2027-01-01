@@ -13,15 +13,21 @@ use common::{Scratch, admin, call, open_store, uri};
 use serde_json::{Value, json};
 use tabellarius_admin::{
     CHANGES_SEGMENT, DOMAINS_PATH, SENDING_IDENTITIES_PATH, SENDING_SECRETS_SEGMENT,
-    SendingCredentialCreated, SendingCredentialList, SendingCredentialRevoked,
-    SendingIdentityChanged, SendingIdentityDeleted, SendingIdentitySummary, SendingIdentityView,
+    SUPPRESSIONS_SEGMENT, SendingCredentialCreated, SendingCredentialList,
+    SendingCredentialRevoked, SendingIdentityChanged, SendingIdentityDeleted,
+    SendingIdentitySummary, SendingIdentityView, SuppressionList, SuppressionRemoved,
     for_local_peer, router,
 };
 use tabellarius_config::SettingsBuilder;
-use tabellarius_store::{DatabaseName, Store, WalSync};
+use tabellarius_identity::{Failure, Identities, SuppressionCause, SuppressionPeriod};
+use tabellarius_store::{Batch, DatabaseName, Store, WalSync};
 use tabellarius_types::ManualClock;
-use tabellarius_types::limits::SENDING_CREDENTIALS_PER_IDENTITY_MAX;
-use tabellarius_types::sending::{SendingIdentityType, SendingLimits};
+use tabellarius_types::actor::{Actor, Origin, Principal};
+use tabellarius_types::id::{AllocatedId, DeliveryId};
+use tabellarius_types::limits::{
+    SENDING_CREDENTIALS_PER_IDENTITY_MAX, SUPPRESSION_LIST_RETENTION, SUPPRESSIONS_READ_PER_PAGE,
+};
+use tabellarius_types::sending::{SendingIdentityName, SendingIdentityType, SendingLimits};
 use tower::ServiceExt;
 
 const AT: i64 = 1_796_515_200_000;
@@ -323,6 +329,139 @@ async fn a_credential_is_created_listed_and_revoked() {
         let answer = api.send(method, &path, &body).await;
         answer.refused(NOT_FOUND, "there is no Sending identity `nobody`");
     }
+}
+
+/// Puts `recipient` on the Suppression list of the identity `name`, for the
+/// failure `number`.
+async fn suppress(api: &Api, name: &str, recipient: &str, number: u64) {
+    let identities = Identities::load(&api.store).await.expect("loaded");
+    let name = SendingIdentityName::parse_typed(name).expect("a name");
+    let (id, _) = identities.snapshot().named(&name).expect("there");
+    let delivery = std::num::NonZeroU64::new(number).expect("not zero");
+    let failure = Failure {
+        identity: id,
+        recipient,
+        cause: SuppressionCause::InvalidAddress,
+        delivery: DeliveryId::from_allocated(delivery),
+        code: Some(550),
+        enhanced: Some("5.1.1".to_owned()),
+        answer: Some("No such user"),
+    };
+    let period = SuppressionPeriod {
+        now_unix_ms: AT,
+        lasts: SUPPRESSION_LIST_RETENTION,
+    };
+    let batch = Batch::new(Actor::new(Principal::System), Origin::System, AT);
+    let failures = [failure];
+    let submitted = identities.submit_failures(&api.store, batch, &failures, period);
+    submitted.await.expect("committed");
+}
+
+/// The actions of the audit log that are about a Suppression list.
+async fn suppression_entries(api: &Api) -> Vec<String> {
+    let read = api.store.read(DatabaseName::Global, |connection| {
+        let sql = "SELECT action FROM audit_entries
+                   WHERE action LIKE 'sending_identity.suppression.%' ORDER BY rowid";
+        let mut select = connection.prepare(sql)?;
+        let rows = select.query_map([], |row| row.get(0))?;
+        rows.collect()
+    });
+    read.await.expect("read")
+}
+
+#[tokio::test]
+async fn a_suppression_list_is_searched_and_a_recipient_taken_off() {
+    const READ: &str = "sending_identity.suppression.read";
+    const REMOVE: &str = "sending_identity.suppression.remove";
+    let api = Api::new("suppressions").await;
+    let _: SendingIdentityView = api.create(&shop("shop")).await.read();
+    suppress(&api, "shop", "User01@example.net", 1).await;
+    suppress(&api, "shop", "other@example.com", 2).await;
+    let path = below("SHOP", SUPPRESSIONS_SEGMENT);
+    let search = async |body: Value| -> SuppressionList {
+        api.send(Method::POST, &path, &body).await.read()
+    };
+    let all = search(json!({})).await;
+    assert_eq!((&*all.identity, all.next), ("shop", None));
+    let found = search(json!({ "part": "EXAMPLE.NET" })).await.suppressions;
+    let [found] = &found[..] else {
+        panic!("one is there: {found:?}");
+    };
+    assert_eq!(all.suppressions.iter().filter(|it| *it == found).count(), 1);
+    assert_eq!(all.suppressions.len(), 2);
+    assert_eq!(found.recipient, "User01@example.net");
+    assert_eq!(found.cause, SuppressionCause::InvalidAddress.name());
+    assert_eq!((found.code, found.at_unix_ms), (Some(550), AT));
+    assert_eq!(found.enhanced.as_deref(), Some("5.1.1"));
+    assert_eq!(found.answer.as_deref(), Some("No such user"));
+    let lasts = i64::try_from(SUPPRESSION_LIST_RETENTION.as_millis()).expect("small");
+    assert_eq!(found.expires_at_unix_ms, AT + lasts);
+    let after = search(json!({ "after": "other@example.com" })).await;
+    assert_eq!(after.suppressions.len(), 1);
+    assert_eq!(suppression_entries(&api).await, [READ; 3]);
+
+    let remove = async |recipient: &str| {
+        let body = json!({ "recipient": recipient, "reason": "a test" });
+        api.send(Method::DELETE, &path, &body).await
+    };
+    for removed in [true, false] {
+        let answer: SuppressionRemoved = remove("user01@example.net").await.read();
+        assert_eq!((&*answer.identity, answer.removed), ("shop", removed));
+    }
+    assert_eq!(search(json!({})).await.suppressions.len(), 1);
+    let entries = suppression_entries(&api).await;
+    assert_eq!(entries, [READ, READ, READ, REMOVE, READ]);
+
+    for recipient in ["user01", "user01@[192.0.2.1]", ""] {
+        remove(recipient).await.refused(UNPROCESSABLE, "no address");
+    }
+    let nobody = below("nobody", SUPPRESSIONS_SEGMENT);
+    let body = json!({});
+    let refused = api.send(Method::POST, &nobody, &body).await;
+    refused.refused(NOT_FOUND, "nobody");
+    let body = json!({ "recipient": "a@example.net" });
+    let refused = api.send(Method::DELETE, &nobody, &body).await;
+    refused.refused(NOT_FOUND, "nobody");
+}
+
+/// It looked at so many entries and found none: where it goes on is an address.
+#[tokio::test]
+async fn an_empty_page_that_others_follow_is_recorded_too() {
+    let api = Api::new("suppressions-empty").await;
+    let _: SendingIdentityView = api.create(&shop("shop")).await.read();
+    let many = SUPPRESSIONS_READ_PER_PAGE + 1;
+    let sql = format!(
+        "WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {many})
+         INSERT INTO sending_suppressions (identity, address, recipient, cause, delivery, at)
+         SELECT 1, printf('a%06d@example.net', i), printf('a%06d@example.net', i), 1, i, {AT}
+         FROM n"
+    );
+    let filled = api.store.tamper(DatabaseName::Queue, sql).await;
+    filled.expect("filled");
+    let path = below("shop", SUPPRESSIONS_SEGMENT);
+    let mut after = None::<String>;
+    for pages in 1..=2 {
+        let body = json!({ "part": "nobody", "after": after });
+        let page: SuppressionList = api.send(Method::POST, &path, &body).await.read();
+        assert!(page.suppressions.is_empty());
+        assert_eq!(page.next.is_some(), pages == 1);
+        after = page.next;
+        assert_eq!(suppression_entries(&api).await.len(), pages);
+    }
+}
+
+#[tokio::test]
+async fn no_recipient_is_shown_when_the_audit_log_does_not_record_the_reading() {
+    let api = Api::new("suppressions-unrecorded").await;
+    let _: SendingIdentityView = api.create(&shop("shop")).await.read();
+    suppress(&api, "shop", "user01@example.net", 1).await;
+    let rename = "ALTER TABLE audit_entries RENAME TO hidden";
+    let renamed = api.store.tamper(DatabaseName::Global, rename).await;
+    renamed.expect("renamed");
+    let path = below("shop", SUPPRESSIONS_SEGMENT);
+    let answer = api.send(Method::POST, &path, &json!({})).await;
+    answer.refused(StatusCode::INTERNAL_SERVER_ERROR, "nothing is shown");
+    assert!(!answer.text.contains("user01"), "{}", answer.text);
 }
 
 #[tokio::test]

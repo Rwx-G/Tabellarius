@@ -446,6 +446,10 @@ async fn a_store_of_the_version_before_starts_and_gets_identities() {
             .await;
         dropped.expect("dropped");
     }
+    let dropped = server
+        .store
+        .tamper(DatabaseName::Queue, "DROP TABLE sending_suppressions");
+    dropped.await.expect("dropped");
     server.stop().await;
 
     let server = site.start().await;

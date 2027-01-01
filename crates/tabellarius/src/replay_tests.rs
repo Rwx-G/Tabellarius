@@ -39,7 +39,10 @@ use tabellarius_delivery::{
     ReceivedMail, Reception, Recipient, ReturnPath,
 };
 use tabellarius_directory::{AccountChange, AliasChange, Directory, Snapshot};
-use tabellarius_identity::{DkimKeys, Identities, LimitsAsked, NewIdentity, Replacement};
+use tabellarius_identity::{
+    DkimKeys, Failure, Identities, LimitsAsked, NewIdentity, Replacement, SuppressionCause,
+    SuppressionPeriod, prune_suppressions,
+};
 use tabellarius_pim::{AddressKey, PimFamily, PimOp, Recipient as Correspondent};
 use tabellarius_queue::{
     Answer, AttemptResult, DropReason, Envelope, Findings, InboundId, InboundMessage, Notify,
@@ -68,12 +71,12 @@ use tabellarius_types::dkim::{DkimKeyType, Selector};
 use tabellarius_types::egress::reputation::Provider;
 use tabellarius_types::host::{DomainName, HostSet};
 use tabellarius_types::id::{
-    AccountId, AliasId, AllocatedId, AppPasswordId, MailboxId, MessageId, SendingCredentialId,
-    SendingIdentityId,
+    AccountId, AliasId, AllocatedId, AppPasswordId, DeliveryId, MailboxId, MessageId,
+    SendingCredentialId, SendingIdentityId,
 };
 use tabellarius_types::limits::{
     CHANGE_LOG_RETENTION, DELIVERY_HISTORY_RETENTION, DKIM_RETIRED_RECORD_KEPT,
-    INBOUND_RECORD_RETENTION, SPAM_TEXT_HASH_BYTES,
+    INBOUND_RECORD_RETENTION, SPAM_TEXT_HASH_BYTES, SUPPRESSION_LIST_RETENTION,
 };
 use tabellarius_types::mta_sts::MtaStsMode;
 use tabellarius_types::peer::OriginalClient;
@@ -578,6 +581,13 @@ impl Run<'_> {
                 resumed.map(drop)
             }
             "DeleteSendingIdentity" => identities.delete(store, then, AT, identity).await,
+            "SuppressRecipient"
+            | "RemoveSuppression"
+            | "PruneSuppressions"
+            | "DeleteSuppressionList" => {
+                self.suppress_and(name, identity, then).await;
+                return;
+            }
             _ => panic!("no generator for {name} of identity: add one here with the variant"),
         };
         done.expect("done");
@@ -637,6 +647,57 @@ impl Run<'_> {
                 dkim.forget_removed(store, AT).await.expect("deleted");
             }
             _ => panic!("no generator for {name} of identity: add one here with the variant"),
+        }
+    }
+
+    /// Puts some recipients on the Suppression list of `identity`, then does to
+    /// it what the variant `name` is of.
+    async fn suppress_and(&mut self, name: &str, identity: SendingIdentityName, by: Actor) {
+        let (id, _) = self.identities.snapshot().named(&identity).expect("there");
+        let period = SuppressionPeriod {
+            now_unix_ms: AT,
+            lasts: SUPPRESSION_LIST_RETENTION,
+        };
+        let recipient = |number: u64| format!("User{number}@example.net");
+        for number in 0..=self.generator.below(3) {
+            let delivery = std::num::NonZeroU64::MIN.saturating_add(self.generator.below(1000));
+            let failure = Failure {
+                identity: id,
+                recipient: &recipient(number),
+                cause: SuppressionCause::InvalidAddress,
+                delivery: DeliveryId::from_allocated(delivery),
+                code: Some(550),
+                enhanced: Some("5.1.1".to_owned()),
+                answer: Some("No such user"),
+            };
+            let batch = Batch::new(Actor::new(Principal::System), Origin::System, AT);
+            let (identities, failures) = (&self.identities, [failure]);
+            let submitted = identities.submit_failures(&self.store, batch, &failures, period);
+            let submitted = submitted.await;
+            submitted.expect("committed");
+        }
+        let (identities, store) = (&self.identities, &self.store);
+        match name {
+            "SuppressRecipient" => {}
+            "RemoveSuppression" => {
+                let address = AddressKey::of(&recipient(0)).expect("an address");
+                let removed =
+                    identities.remove_suppression(store, by, AT, identity, address, period);
+                assert!(removed.await.expect("removed"));
+            }
+            "PruneSuppressions" => {
+                let now_unix_ms = period.expiry_unix_ms(AT);
+                let later = SuppressionPeriod {
+                    now_unix_ms,
+                    ..period
+                };
+                let pruned = prune_suppressions(store, later).await;
+                pruned.expect("pruned");
+            }
+            _ => {
+                let deleted = identities.delete(store, by, AT, identity).await;
+                deleted.expect("deleted");
+            }
         }
     }
 

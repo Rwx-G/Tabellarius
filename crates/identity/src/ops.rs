@@ -1,4 +1,5 @@
-//! The `identity` op family and its tables in `global.db`.
+//! The `identity` op family and its tables in `global.db`. Those of the
+//! Suppression lists are in `suppression_ops.rs`.
 
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;
@@ -30,6 +31,9 @@ use crate::dkim_ops;
 use crate::dkim_ops::{
     AddDkimKeys, ConfirmDkimKeys, DKIM_KEYS, DiscardDkimKeys, DkimKeyState, DkimRefusal, OfDomain,
     PruneDkimKeys, SealDkimKey,
+};
+use crate::suppression_ops::{
+    self, DeleteSuppressionList, PruneSuppressions, RemoveSuppression, SuppressRecipient,
 };
 
 /// The Sending identities.
@@ -184,9 +188,18 @@ pub enum IdentityOp {
     PruneDkimKeys(PruneDkimKeys),
     /// Variant 12.
     DeleteDkimKeys(OfDomain),
+    /// Variant 13, in `queue.db` as those after it.
+    Suppress(Box<SuppressRecipient>),
+    /// Variant 14.
+    RemoveSuppression(RemoveSuppression),
+    /// Variant 15.
+    PruneSuppressions(PruneSuppressions),
+    /// Variant 16: what follows the deletion of the identity.
+    DeleteSuppressionList(DeleteSuppressionList),
 }
 
-/// The family owning the Sending identities and the DKIM keys (AD-4).
+/// The family owning the Sending identities, the DKIM keys and the Suppression
+/// lists (AD-4).
 pub struct IdentityFamily;
 
 const fn variant(number: u16, name: &'static str, storage: StorageEffect) -> Variant {
@@ -232,6 +245,10 @@ impl OpFamily for IdentityFamily {
         variant(10, "SealDkimKey", StorageEffect::DoesNotGrow),
         variant(11, "PruneDkimKeys", StorageEffect::DoesNotGrow),
         variant(12, "DeleteDkimKeys", StorageEffect::DoesNotGrow),
+        suppression_ops::variant(13, "SuppressRecipient"),
+        suppression_ops::variant(14, "RemoveSuppression"),
+        suppression_ops::variant(15, "PruneSuppressions"),
+        suppression_ops::variant(16, "DeleteSuppressionList"),
     ];
     const TABLES: &'static [Table] = &[
         Table {
@@ -276,6 +293,7 @@ impl OpFamily for IdentityFamily {
             keyed_hash: None,
         },
         DKIM_KEYS,
+        suppression_ops::TABLE,
     ];
     const LIFECYCLE: &'static [TableLifecycle] = &[
         lifecycle(
@@ -291,6 +309,7 @@ impl OpFamily for IdentityFamily {
             "the ops that created or changed a Sending identity, with each address and network it could sign in from",
         ),
         dkim_ops::LIFECYCLE,
+        suppression_ops::LIFECYCLE,
     ];
 
     type Op = IdentityOp;
@@ -310,6 +329,10 @@ impl OpFamily for IdentityFamily {
             IdentityOp::SealDkimKey(_) => 10,
             IdentityOp::PruneDkimKeys(_) => 11,
             IdentityOp::DeleteDkimKeys(_) => 12,
+            IdentityOp::Suppress(_) => 13,
+            IdentityOp::RemoveSuppression(_) => 14,
+            IdentityOp::PruneSuppressions(_) => 15,
+            IdentityOp::DeleteSuppressionList(_) => 16,
         }
     }
 
@@ -328,6 +351,10 @@ impl OpFamily for IdentityFamily {
             IdentityOp::SealDkimKey(payload) => encode_payload(payload),
             IdentityOp::PruneDkimKeys(payload) => encode_payload(payload),
             IdentityOp::DeleteDkimKeys(payload) => encode_payload(payload),
+            IdentityOp::DeleteSuppressionList(payload) => encode_payload(payload),
+            IdentityOp::Suppress(payload) => encode_payload(payload),
+            IdentityOp::RemoveSuppression(payload) => encode_payload(payload),
+            IdentityOp::PruneSuppressions(payload) => encode_payload(payload),
         }
     }
 
@@ -345,6 +372,10 @@ impl OpFamily for IdentityFamily {
             (10, 1) => decode_payload(payload).map(IdentityOp::SealDkimKey),
             (11, 1) => decode_payload(payload).map(IdentityOp::PruneDkimKeys),
             (12, 1) => decode_payload(payload).map(IdentityOp::DeleteDkimKeys),
+            (13, 1) => decode_payload(payload).map(IdentityOp::Suppress),
+            (14, 1) => decode_payload(payload).map(IdentityOp::RemoveSuppression),
+            (15, 1) => decode_payload(payload).map(IdentityOp::PruneSuppressions),
+            (16, 1) => decode_payload(payload).map(IdentityOp::DeleteSuppressionList),
             _ => Err(CodecError::UnknownVariant { variant, version }),
         }
     }
@@ -387,6 +418,12 @@ impl OpFamily for IdentityFamily {
             IdentityOp::DiscardDkimKeys(discard) => discard.check(prepare)?,
             IdentityOp::SealDkimKey(seal) => seal.check(prepare)?,
             IdentityOp::PruneDkimKeys(_) | IdentityOp::DeleteDkimKeys(_) => {}
+            // `queue.db` does not have the identities: who adds an entry holds
+            // the turn of their changes.
+            IdentityOp::Suppress(_)
+            | IdentityOp::RemoveSuppression(_)
+            | IdentityOp::PruneSuppressions(_)
+            | IdentityOp::DeleteSuppressionList(_) => {}
         }
         Ok(op)
     }
@@ -449,6 +486,10 @@ impl OpFamily for IdentityFamily {
             IdentityOp::SealDkimKey(seal) => seal.apply(tx)?,
             IdentityOp::PruneDkimKeys(prune) => prune.apply(tx)?,
             IdentityOp::DeleteDkimKeys(of) => of.apply(tx)?,
+            IdentityOp::Suppress(suppress) => suppress.apply(tx)?,
+            IdentityOp::RemoveSuppression(remove) => remove.apply(tx)?,
+            IdentityOp::PruneSuppressions(prune) => prune.apply(tx)?,
+            IdentityOp::DeleteSuppressionList(delete) => delete.apply(tx)?,
         }
         Ok(())
     }
@@ -490,6 +531,7 @@ impl OpFamily for IdentityFamily {
             IdentityOp::Delete(of),
         ]);
         samples.extend(dkim_ops::golden_samples());
+        samples.extend(suppression_ops::golden_samples(id));
         samples
     }
 }

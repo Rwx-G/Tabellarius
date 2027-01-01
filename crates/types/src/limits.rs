@@ -2515,6 +2515,32 @@ pub const SENDER_REPUTATION_RETENTION: Duration = Duration::from_secs(180 * DAY_
 /// NFR-23 default: Suppression list entries.
 pub const SUPPRESSION_LIST_RETENTION: Duration = Duration::from_secs(180 * DAY_SECONDS);
 
+/// The least an Operator may set [`SUPPRESSION_LIST_RETENTION`] to.
+pub const SUPPRESSION_LIST_RETENTION_MIN: Duration = Duration::from_secs(DAY_SECONDS);
+
+/// The most: an address may be somebody else's after some years.
+pub const SUPPRESSION_LIST_RETENTION_MAX: Duration = Duration::from_secs(730 * DAY_SECONDS);
+
+const _: () = assert!(
+    SUPPRESSION_LIST_RETENTION_MIN.as_secs() <= SUPPRESSION_LIST_RETENTION.as_secs()
+        && SUPPRESSION_LIST_RETENTION.as_secs() <= SUPPRESSION_LIST_RETENTION_MAX.as_secs()
+);
+
+/// The entries of the Suppression lists one prune op deletes at most, so that
+/// what else is written to `queue.db` waits for a moment only. An initial
+/// value.
+pub const SUPPRESSIONS_PER_PRUNE: u32 = 1_000;
+
+/// The entries of a Suppression list one page shows at most: they fit in
+/// [`ADMIN_REPLY_MAX_BYTES`] whatever they hold, which the crate `admin`
+/// checks.
+pub const SUPPRESSIONS_PER_PAGE: usize = 100;
+
+/// The entries of a Suppression list one page of a search looks at.
+pub const SUPPRESSIONS_READ_PER_PAGE: usize = 5_000;
+
+const _: () = assert!(SUPPRESSIONS_PER_PAGE < SUPPRESSIONS_READ_PER_PAGE);
+
 /// How long an alert stays listed after its condition ended (AD-32).
 pub const ALERT_RETENTION: Duration = Duration::from_secs(30 * DAY_SECONDS);
 

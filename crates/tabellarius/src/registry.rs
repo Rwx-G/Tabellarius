@@ -23,7 +23,7 @@ use tabellarius_auth::AuthFamily;
 use tabellarius_config::{SettingsFamily, SettingsRegistryError};
 use tabellarius_delivery::FanOut;
 use tabellarius_directory::{CreateAccountStore, DirectoryFamily};
-use tabellarius_identity::IdentityFamily;
+use tabellarius_identity::{IdentityFamily, RemoveSuppressionList};
 use tabellarius_pim::PimFamily;
 use tabellarius_queue::QueueFamily;
 use tabellarius_search::SearchFamily;
@@ -114,7 +114,10 @@ pub(crate) fn assemble() -> Result<Registry, RegistryError> {
 
 /// Adds the handler of every intent kind of this build to `builder`.
 pub(crate) fn handlers(builder: IntentRegistryBuilder) -> IntentRegistryBuilder {
-    builder.handler(CreateAccountStore).owned_flow::<FanOut>()
+    builder
+        .handler(CreateAccountStore)
+        .owned_flow::<FanOut>()
+        .owned_flow::<RemoveSuppressionList>()
 }
 
 /// The handler of every intent kind of this build, refused when a kind has

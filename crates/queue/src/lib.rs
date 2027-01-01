@@ -70,6 +70,13 @@
 //! recipients now: whoever submits takes the places first. Nothing else here
 //! checks who may send what, and nothing here speaks SMTP.
 //!
+//! # A failure for good
+//!
+//! [`Judgment`] says what a failure is about, from the codes in
+//! [`FAILURE_CLASSES`] and the known answers in [`KNOWN_ANSWERS`]. An address
+//! that is none is for the Suppression list of the identity, which `identity`
+//! keeps in the same database. `docs/operations/bounces.md` has the table.
+//!
 //! # What a record costs
 //!
 //! Only acceptance and submission grow storage
@@ -86,7 +93,9 @@
 
 mod attempts;
 mod claims;
+mod failure_classes;
 mod inbound;
+mod known_answers;
 mod message;
 mod ops;
 mod outbound;
@@ -102,11 +111,13 @@ pub use attempts::{
     record_attempts,
 };
 pub use claims::{Claim, ClaimedRecipient, Outbound, WaitingRecipients};
+pub use failure_classes::{ClassRow, Codes, FAILURE_CLASSES, FailureClass, Judgment};
 pub use inbound::{
     InboundMessage, InboundRecord, OpenRecord, QueueError, RecordState, RecordedTarget, Waiting,
     accept, count_open, delete_released_body, open_records, outcome_op, prune, read_body, record,
     set_outcomes, waiting,
 };
+pub use known_answers::{KNOWN_ANSWERS, KnownAnswer, KnownCause};
 pub use message::{
     DropReason, Envelope, EnvelopeError, Findings, InboundId, InvalidMessage, Notify,
     OriginalRecipient, OutboundId, Outcome, Recipient, Returned, Target, UnknownOutcome,
