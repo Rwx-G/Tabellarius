@@ -2275,8 +2275,15 @@ async fn a_session_that_is_dropped_leaves_no_message_and_says_what_it_knows() {
             }
             assert!(stage.delivery.delivered.lock().unwrap().is_empty());
             assert_eq!(*stage.site.events.lock().unwrap(), []);
+            // A write that had begun on the blocking pool goes on to its end.
+            let given_back = async {
+                while scratch.store.spool().memory_in_use() > 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            let given_back = tokio::time::timeout(Duration::from_secs(30), given_back);
+            given_back.await.expect("the memory is given back");
             scratch.assert_spool_is_empty();
-            assert_eq!(scratch.store.spool().memory_in_use(), 0);
             let logged = lines.take();
             if is_whole {
                 // The delivery alone may know what becomes of it.
