@@ -1,0 +1,7 @@
+HTTP/1.0 200 OK
+Content-Type: text/plain
+
+version: STSv1
+mode: testing
+mx: mx.plain.test
+max_age: 86400

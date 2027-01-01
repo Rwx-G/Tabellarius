@@ -2,13 +2,18 @@
 
 use tabellarius_store::JOURNAL_COMMIT_INTERVAL;
 use tabellarius_types::id::DeliveryId;
-use tabellarius_types::limits::{DELIVERY_HISTORY_RETENTION, OUTBOUND_ANSWER_TEXT_MAX_BYTES};
+use tabellarius_types::limits::{
+    DANE_RECORDS_RECORDED_MAX, DELIVERY_HISTORY_RETENTION, MTA_STS_FAILURE_MAX_CHARS,
+    OUTBOUND_ANSWER_TEXT_MAX_BYTES,
+};
+use tabellarius_types::text::is_one_line;
 
 use super::outbound::{all, claim, delivered, delivery, external, outbound, queue};
 use super::*;
 use crate::{
     Answer, AnsweredCommand, AppliedPolicy, Attempt, AttemptDetail, AttemptSweep, Downgrade,
-    OwnCause, Protection, Reply, attempts, prune_history, record_attempts,
+    OwnCause, PolicyMode, Protection, Reply, TlsFailure, TlsFailureKind, attempts, prune_history,
+    record_attempts,
 };
 
 const DAY: i64 = 24 * 3_600_000;
@@ -20,10 +25,12 @@ fn attempt(delivery: DeliveryId, tried: u32, host: u8, answer: Option<Answer>) -
         at_unix_ms: AT,
         detail: AttemptDetail {
             mx: format!("mx{host}.example.net"),
-            address: IpAddr::V4(Ipv4Addr::new(192, 0, 2, host)),
+            address: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, host))),
             source: None,
             protection: Protection::Undecided,
             policy: AppliedPolicy::None,
+            failure: None,
+            policy_failure: None,
             answer,
         },
     }
@@ -51,12 +58,77 @@ fn a_cause_and_what_an_attempt_met_keep_their_codes() {
             (11, OwnCause::Utf8Missing),
             (12, OwnCause::Internal),
             (13, OwnCause::LineEnds),
+            (14, OwnCause::MtaStsUnmet),
+            (15, OwnCause::MtaStsUnknown),
             (16, OwnCause::DkimKeysUnusable),
+            (17, OwnCause::DaneUnmet),
+            (18, OwnCause::DaneUnknown),
         ]
     );
     assert_eq!(u8::from(Downgrade::NotOffered), 1);
     assert_eq!(u8::from(Downgrade::NoExtensions), 2);
-    assert_eq!(u8::from(AppliedPolicy::None), 1);
+    assert_eq!(u8::from(PolicyMode::Testing), 1);
+    assert_eq!(u8::from(PolicyMode::Enforce), 2);
+    // With the names of RFC 8460, section 4.3.
+    let kinds = TlsFailureKind::ALL.iter();
+    let kinds: Vec<_> = kinds
+        .map(|&kind| (u8::from(kind), kind.report_name()))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            (1, Some("starttls-not-supported")),
+            (2, Some("certificate-host-mismatch")),
+            (3, Some("certificate-expired")),
+            (4, Some("certificate-not-trusted")),
+            (5, Some("validation-failure")),
+            (6, Some("sts-policy-fetch-error")),
+            (7, Some("sts-policy-invalid")),
+            (8, Some("sts-webpki-invalid")),
+            (9, None),
+            (10, Some("tlsa-invalid")),
+            (11, Some("dnssec-invalid")),
+        ]
+    );
+}
+
+/// A server of an earlier build wrote this one, with version 1.
+#[test]
+fn a_row_from_before_the_policies_is_read() {
+    let mut row = vec![1, 14];
+    row.extend(b"mx.example.net");
+    // IPv4, no source, a protection that was not settled, no policy, and an
+    // answer of our own with the code of `NotReached`.
+    row.extend([0, 192, 0, 2, 1, 0, 0, 1, 1, 1, 1]);
+    let read = AttemptDetail::from_row(&row).expect("read");
+    let expected = AttemptDetail {
+        mx: "mx.example.net".to_owned(),
+        answer: Some(Answer::Own(OwnCause::NotReached)),
+        ..attempt(delivery(1), 1, 1, None).detail
+    };
+    assert_eq!(read, expected);
+    assert!(AttemptDetail::from_row(&[3, 0]).is_err());
+}
+
+#[test]
+fn the_records_of_a_server_are_kept_as_far_as_there_is_room() {
+    let whole = format!("3 1 2 {}", "ab".repeat(64));
+    let long = format!("{whole}cd");
+    let records = [whole.clone(), long].into_iter().cycle();
+    let many = records.take(2 * DANE_RECORDS_RECORDED_MAX);
+    let AppliedPolicy::Dane { base, records } = AppliedPolicy::dane("mx.example.net", many) else {
+        panic!("another policy");
+    };
+    assert_eq!(base, "mx.example.net");
+    assert_eq!(records, vec![whole; DANE_RECORDS_RECORDED_MAX]);
+}
+
+#[test]
+fn a_reason_is_one_short_line() {
+    let long = format!("a\r\n{}", "\u{e9}".repeat(MTA_STS_FAILURE_MAX_CHARS));
+    let failure = TlsFailure::new(TlsFailureKind::ValidationFailure, &long);
+    assert_eq!(failure.reason.chars().count(), MTA_STS_FAILURE_MAX_CHARS);
+    assert!(is_one_line(&failure.reason));
 }
 
 #[test]
@@ -94,7 +166,18 @@ async fn the_addresses_of_each_try_are_read_back_in_their_order() {
     secured.detail.source = Some(Ipv4Addr::new(192, 0, 2, 200).into());
     let mut plain = attempt(delivery(1), 2, 3, None);
     plain.detail.protection = Protection::Plaintext(Downgrade::NoExtensions);
-    let first = attempt(delivery(1), 1, 9, None);
+    plain.detail.policy = AppliedPolicy::MtaSts {
+        domain: "example.net".to_owned(),
+        id: "1".to_owned(),
+        mode: PolicyMode::Testing,
+    };
+    let failure = |kind| Some(TlsFailure::new(kind, "of mx3.example.net"));
+    plain.detail.failure = failure(TlsFailureKind::StartTlsNotSupported);
+    plain.detail.policy_failure = failure(TlsFailureKind::StsPolicyFetch);
+    let mut first = attempt(delivery(1), 1, 9, None);
+    first.detail.address = None;
+    let records = ["3 1 1 0a0b".to_owned()];
+    first.detail.policy = AppliedPolicy::dane("mx9.example.net", records.into_iter());
     let cut = attempt(delivery(1), 2, 2, Some(long));
     let of_another = attempt(delivery(2), 1, 7, None);
     for rows in [

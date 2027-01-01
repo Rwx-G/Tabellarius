@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 #[path = "support/certificate.rs"]
+#[expect(dead_code, reason = "the tests of the server use the rest")]
 mod certificate;
 mod hosted;
 mod logs;

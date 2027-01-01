@@ -49,7 +49,7 @@
 //! [`ClientTls`] connects under the same policy, trusting the certification
 //! authorities of the operating system ([`TrustAnchors::of_system`]).
 //!
-//! [`ClientTls::connect_with_dane`] trusts the TLSA records of the host
+//! [`CertificateCheck::Records`] trusts the TLSA records of the host
 //! instead (`dane`), and never both: a certificate of a public authority does
 //! not make up for one that matches no record.
 //!
@@ -83,9 +83,12 @@ mod mail_client_tests;
 mod tests;
 
 pub use certificates::{Certificate, Certificates, ChainError};
-pub use client::{ClientStream, ClientTls, ConnectError, TrustAnchors, TrustAnchorsError};
+pub use client::{
+    CertificateFault, ClientStream, ClientTls, ConnectError, SharedAnchors, TrustAnchors,
+    TrustAnchorsError,
+};
 pub use dane::{MatchesNoRecord, UsableRecords};
-pub use mail_client::{CertificateCheck, versions_offered_to_mail_servers};
+pub use mail_client::{CertificateCheck, MailStream, versions_offered_to_mail_servers};
 pub use policy::{
     DEFAULT_FLOOR, DEFAULT_GROUPS, DEFAULT_SUITES, InvalidPolicy, Policy, PolicySource, PolicyText,
     allows_floor, allows_groups, allows_suites, describe_floor, describe_groups, describe_suites,

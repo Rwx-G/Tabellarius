@@ -2,7 +2,7 @@
 title: 'Story 5.6b: Enforce MTA-STS in the outbound worker'
 type: 'feature'
 created: '2026-12-31'
-status: 'ready-for-dev'
+status: done
 baseline_commit: 'c4bf4a1e'
 route: 'dispatch'
 review_loop_iteration: 0
@@ -70,13 +70,13 @@ context:
 ## Tasks & Acceptance
 
 **Execution:**
-- [ ] `crates/tls` -- a mode that accepts any certificate and says what the check would have said, for `testing`
-- [ ] `crates/queue` -- the table, its API and pruning, lifecycle entry; type of failure in the attempts, our own causes in the events
-- [ ] `crates/smtp` -- the choice, the adapter, the worker
-- [ ] `crates/tabellarius` -- wiring; metric of attempts by policy and result
-- [ ] tests -- each row of the matrix against a scripted server; the choice over every combination of its inputs, with the property that `enforce` never gives plaintext nor an unchecked certificate
-- [ ] `tests/e2e` -- an internal network in a part of 2000::/3 that nobody was given (3000::/16), for the policy hosts alone, served by `openssl s_server -HTTP`; the MX hosts stay on the network of 5.4b; the harness authority in the bundle of the server; in `run.sh mail`, nightly cases `enforce`, `testing`, no policy, MX not named, wrong certificate, no `STARTTLS`, with the release binary
-- [ ] spine data table, AD-10 and AD-14, `docs/security/threat-model.md`, `docs/testing.md`, `CHANGELOG.md`
+- [x] `crates/tls` -- a mode that accepts any certificate and says what the check would have said, for `testing`
+- [x] `crates/queue` -- the table, its API and pruning, lifecycle entry; type of failure in the attempts, our own causes in the events
+- [x] `crates/smtp` -- the choice, the adapter, the worker
+- [x] `crates/tabellarius` -- wiring; metric of attempts by policy and result
+- [x] tests -- each row of the matrix against a scripted server; the choice over every combination of its inputs, with the property that `enforce` never gives plaintext nor an unchecked certificate
+- [x] `tests/e2e` -- an internal network in a part of 2000::/3 that nobody was given (3000::/16), for the policy hosts alone, served by `openssl s_server -HTTP`; the MX hosts stay on the network of 5.4b; the harness authority in the bundle of the server; in `run.sh mail`, nightly cases `enforce`, `testing`, no policy, MX not named, wrong certificate, no `STARTTLS`, with the release binary
+- [x] spine data table, AD-10 and AD-14, `docs/security/threat-model.md`, `docs/testing.md`, `CHANGELOG.md`
 
 **Acceptance Criteria:**
 - Given a policy in force and a peer that fails each demand in turn, when the traffic is captured, then no `MAIL` and no byte of the message is in it
@@ -85,9 +85,49 @@ context:
 
 ## Implementation Notes
 
+**Choices**
+
+- `smtp::outbound::decide` takes what is known (`Known`: the message, whether a handshake failed in the attempt, what the policy asks of this server, the authorities of the system) and gives `Choice::Go` with the demands, or `Choice::Leave` with the reason. It is pure. `Asked::of` turns what `fetch` found into what it asks of one server; a `Decision` that cannot be for the mode of its policy reads as unknown. Story 5.7b puts its records into `Known`, before the policy; `Demands::mode` is `None` where no policy held, which is what story 5.8 asks before it falls back.
+- The policy and the authorities come through the trait `Network`, as the DNS does: the tests have their own.
+- The policy is asked for once an attempt, after the servers are known and before the first address is looked up, within the time of the attempt. It is let go of then, so that an attempt never holds it with a message.
+- A `454` under `enforce`, or any other refusal of `STARTTLS`, gives our own cause (`OwnCause::MtaStsUnmet`): what the server says of it does not decide. A server that is not reached, or turns us away in its greeting, keeps its own answer.
+- `OwnCause::MtaStsUnknown` is the cause where this server cannot tell.
+- A server that is left takes no place among the 16 an attempt looks for, or else whoever adds names to the MX records would push the others out. Four of them are recorded at most (`OUTBOUND_SERVERS_LEFT_PER_TRY_MAX`): each row takes memory for every recipient. This server itself stays in the list even when it is left, since no server after it may be tried.
+- The authorities are read once for the attempts that use them together, and again after five minutes at most (`tls::SharedAnchors`). Connections are the same only with the same reading, so a new one costs new connections.
+- In the mode `testing` the handshake accepts any certificate and says what the check would have said (`CertificateCheck::Reported`), the signature included.
+- The detail of the attempts has the version 2. Version 1 is still read.
+
+- A policy in force whose record names another id, or that is a day old, is fetched again within `MTA_STS_REFRESH_PATIENCE`. After that the one in force is applied and the fetch goes on for the next message, among `MTA_STS_REFRESHES_AT_ONCE`. So a policy that is relaxed holds at the next attempt where its host answers in time.
+- Bound by a policy, an attempt gives a permanent result only for what a server said as the policy asks: a refusal, or an extension it lacks when no other server of the domain was passed over for what the DNS says.
+
+**Memory**
+
+- The policies that wait for the journal take 192 KiB at most, and the authorities of the connections to mail servers 512 KiB, both with a line in the budget and taken from the share of the process. A policy that finds no room in five seconds is applied and not kept.
+- `outbound_memory.rs` has a policy for every domain now, with the longest id and reasons: an attempt in the worst case holds 294 kB where it held 289 kB, of 369 kB reserved. Rows of servers that are left are not in the measure; four of them are some 20 kB.
+
+**Limits**
+
+- A kept policy that cannot be read stays so while the record of the domain is gone or no answer comes: nothing says then which policy to fetch, and the mail waits.
+- The end-to-end cases are written and have never run. `openssl s_server -HTTP` sends a file as it is, so the policies of the harness carry the header of the answer; a test of `fetch` reads both files.
+- A server of the policy that is an alias of this one by its address alone, and not among the four that are recorded, is not seen as this one.
+
 ## Spec Change Log
 
+- 2027-01-01, `fetch` (5.6a): a policy with more than `MTA_STS_MX_MAX` hosts is refused as invalid. The size of the document bounded its text and not the memory its hosts take.
+- 2027-01-01, `testing` without authorities: the spec has mail wait when they cannot be read, and has `testing` change nothing in the delivery. The mail goes, and a fault of this server is recorded.
+- 2027-01-01, the acceptance criterion about the kill is held by a test that kills a process which kept a policy, then asks without DNS and host (`crates/smtp/tests/outbound_policies.rs`); no end-to-end case is needed for it.
+
 ## Review Triage Log
+
+| Finding | Severity | Outcome |
+|---------|----------|---------|
+| Under `enforce`, or with a policy that cannot be told, forged answers of the DNS ended mail for good: no mail taken, no such domain, this server or an address of it as MX, an MX without an address of use | high | fixed: the policy is asked for before any of these is final, and then only what a server says over a connection the policy allows is; a test has each of these answers under every kind of policy |
+| The harness gave a container the address of the gateway of its network | medium | fixed: two others, in the zone too; not run |
+| A kept policy that cannot be read held the mail of its domain up until it expired | medium | fixed: another one is fetched and takes its place, and the mail waits only when that fails; the log names the row, and not the domain |
+| Hosts of policies that take their time could hold every place for a delivery | high | fixed: a policy in force is applied after a second and the fetch goes on; of the attempts for domains without one, `OUTBOUND_POLICY_WAITS_MAX` wait, and the mail of the others goes back to the queue without a try |
+| A certificate marked as one of an authority, and other faults of the chain, were recorded as `validation-failure` | low | fixed: `certificate-not-trusted`, with a case in the test of the faults |
+| Servers of attempts that were given back were counted in the metric, once for each time | low | fixed: counted with the rows of the Delivery history |
+| In the mode `testing`, a certificate that would have failed was not recorded when the session ended at the `EHLO` after the handshake | low | fixed |
 
 ## Design Notes
 

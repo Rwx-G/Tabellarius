@@ -27,7 +27,9 @@
 #           crate `dnscheck` verifies the Hosted domains they hold, and a
 #           server without any network starts and says that DNSSEC
 #           validation is unavailable. Another one tests its reputation
-#           services against the stand-ins of the knot service.
+#           services against the stand-ins of the knot service. The delivery
+#           of the crate `smtp` sends to Postfix by the TLSA records of the
+#           signed zones, and holds back what no record vouches for.
 #   acme    the server gets a certificate from the ACME test CA, once with
 #           its port 443 alone, where a Hosted domain gets one too, and once
 #           with its port 80 alone; the domain serves its MTA-STS policy.
@@ -47,7 +49,12 @@
 #           during the deliveries loses nothing. What an application
 #           submits on port 587 reaches an account and one of the peers. Mail
 #           of a Hosted domain whose keys are published has a signature of
-#           each, which dkimpy passes.
+#           each, which dkimpy passes. A third peer has the
+#           certificate the MTA-STS policies ask for: mail for a domain that
+#           enforces one goes there alone, and waits where no server is as the
+#           policy asks; one that is tested changes nothing. The server can
+#           validate nothing there: mail goes out without DANE, and one alert
+#           says so.
 #   imap    imaptest, the tester of Dovecot, runs each of its scripts against
 #           the server, then many clients at once: in one Mailbox, as they
 #           are, with QRESYNC, and with stops to compare what they know, then
@@ -173,7 +180,7 @@ if [ "$COMMAND" = labeling ]; then
   exit 0
 fi
 compose --profile runner build
-# Before pebble starts, which reads them once.
+# Before pebble and knot start, which read them once.
 compose run --rm certificates
 compose up --detach --wait --wait-timeout 120
 

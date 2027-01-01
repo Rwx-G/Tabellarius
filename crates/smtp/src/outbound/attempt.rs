@@ -1,31 +1,38 @@
 //! One attempt to deliver a claim: which servers it goes to, in what order, and
 //! what it means for each recipient.
 
-use std::net::IpAddr;
+use std::collections::BTreeMap;
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use tabellarius_dns::{Dane, Undecided};
+use tabellarius_fetch::{FailureKind, Found as Policy, KeptPolicy};
 use tabellarius_queue::{
     Answer, AnsweredCommand, AppliedPolicy, Attempt as AttemptRow, AttemptDetail, AttemptResult,
-    Claim, OwnCause, Protection, QueueError, Reply, record_attempts,
+    Claim, OwnCause, PolicyMode, Protection, QueueError, Reply, TlsFailure, TlsFailureKind,
+    record_attempts,
 };
 use tabellarius_store::{JOURNAL_COMMIT_INTERVAL, StoreError};
+use tabellarius_tls::{TrustAnchors, UsableRecords};
+use tabellarius_types::host::DomainName;
 use tabellarius_types::id::DeliveryId;
 use tabellarius_types::limits::{
     OUTBOUND_ADDRESSES_PER_TRY_MAX, OUTBOUND_ATTEMPT_ROWS_BYTES, OUTBOUND_ATTEMPT_ROWS_PATIENCE,
     OUTBOUND_COMMIT_RETRY_FIRST, OUTBOUND_COMMIT_RETRY_MAX, OUTBOUND_CONNECT_TIMEOUT,
-    OUTBOUND_QUIT_TIMEOUT, OUTBOUND_SESSIONS_PER_TRY_MAX,
+    OUTBOUND_POLICY_PATIENCE, OUTBOUND_QUIT_TIMEOUT, OUTBOUND_SERVERS_LEFT_PER_TRY_MAX,
+    OUTBOUND_SESSIONS_PER_TRY_MAX, OUTBOUND_TRANSACTION_TIMEOUT,
 };
+use tabellarius_types::mta_sts::MtaStsMode;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{sleep, timeout};
 
 use super::connections::{Connection, Found, Place, Way};
 use super::release::release;
-use super::route::{Network, Route, Server};
+use super::route::{Group, Network, Nowhere, Route, Server};
 use super::session::{ClientSession, Deadline, Failure, NotOpened, Opening, Verdict};
 use super::signing::Outgoing;
-use super::transport::{Transport, decide};
+use super::transport::{Asked, Basis, Choice, Demands, Known, Tlsa, Unmet, decide};
 use super::{Event, Shared};
 
 /// Why an attempt stops before its recipients have a result.
@@ -33,6 +40,8 @@ use super::{Event, Shared};
 enum Leave {
     /// A server of the domain takes no other connection, and nothing was tried.
     Full,
+    /// The policy of the domain takes its time, as those of too many others.
+    Crowded,
     /// The message does not leave now, or the store closes.
     NotNow,
 }
@@ -42,14 +51,16 @@ enum Leave {
 pub(super) enum Ended {
     /// A server took a connection.
     Reached,
-    /// None of those it went to did: the domain is left alone for a while.
+    /// None of those it went to did, or the DNS left it waiting for what it asked
+    /// about them and it went to none: the domain is left alone for a while.
     Unreached,
     /// It went to none, which says nothing of the servers.
     NotDialed,
     /// The claim is to be given back: a server is full, and the domain waits for
     /// a place.
     Full,
-    /// The same, but too many domains wait: this one is left alone for a while.
+    /// The same, but too many domains wait, for a place or for their policy: this
+    /// one is left alone for a while.
     Crowded,
 }
 
@@ -81,8 +92,8 @@ impl Standing {
     }
 }
 
-/// An address the attempt went to, with what came of it. The rows of the
-/// recipients are made when they are written.
+/// An address the attempt went to, or a server that was left, with what came of
+/// it. The rows of the recipients are made when they are written.
 struct Dialed {
     detail: AttemptDetail,
     /// The recipients that were left, by index. One without an answer of its own
@@ -98,6 +109,19 @@ enum Used<S> {
     WasGone(Box<Connection<S>>),
 }
 
+/// What was looked up of the TLSA records of a server.
+struct Records {
+    tlsa: Tlsa,
+    /// What is recorded of them.
+    policy: AppliedPolicy,
+}
+
+/// How the message goes to a server, and what is recorded of why.
+struct Terms {
+    demands: Demands,
+    policy: AppliedPolicy,
+}
+
 /// What a server was to the attempt.
 enum Tried {
     Server,
@@ -108,7 +132,26 @@ enum Tried {
 pub(super) struct Attempt<'a, N: Network> {
     shared: &'a Arc<Shared<N>>,
     claim: &'a Claim,
-    transport: Transport,
+    /// Whether a handshake failed.
+    has_failed: bool,
+    /// Whether DNSSEC proves which servers the domain has.
+    is_secure: bool,
+    /// The names of the domain a certificate may have under DANE.
+    names: Arc<[String]>,
+    /// The servers that may be tried.
+    servers: Vec<DomainName>,
+    /// What the policy of the domain asks of each of them, once it was asked
+    /// for.
+    asked: Option<BTreeMap<DomainName, Asked>>,
+    /// The policy of the domain that is in force, if it asks for anything.
+    policy: AppliedPolicy,
+    /// Whether that policy or the TLSA records of a server are to be met, or
+    /// cannot be told. What the DNS says without a proof is not final then.
+    is_bound: bool,
+    /// Why the one the domain has now was not had.
+    policy_failure: Option<TlsFailure>,
+    /// What the certificates are checked by, once a policy asks for that.
+    authorities: Option<TrustAnchors>,
     is_hosted: bool,
     deadline: Deadline,
     message: Option<Arc<Outgoing<'a>>>,
@@ -125,6 +168,9 @@ pub(super) struct Attempt<'a, N: Network> {
     waits: bool,
     /// Whether the DNS did not say where the domain or a server is.
     is_unresolved: bool,
+    /// Whether the DNS gave no answer about a server, which takes the longest
+    /// of all.
+    is_unanswered: bool,
     /// Whether the domain has a server that was not asked for another reason.
     is_unasked: bool,
     /// Whether a server has addresses of a family alone that no mail leaves over
@@ -133,6 +179,12 @@ pub(super) struct Attempt<'a, N: Network> {
     /// Whether a server had addresses of no use alone.
     has_unreachable: bool,
     is_ourselves: bool,
+    /// Whether DNSSEC proves that.
+    is_ourselves_proven: bool,
+    /// How many servers were left without a connection.
+    left: usize,
+    /// Whether a server could not be asked, for what the DNS says of it.
+    is_passed_over: bool,
     is_implicit: bool,
 }
 
@@ -141,7 +193,15 @@ impl<'a, N: Network> Attempt<'a, N> {
         Self {
             shared,
             claim,
-            transport: decide(claim.tls),
+            has_failed: false,
+            is_secure: false,
+            names: Arc::default(),
+            servers: Vec::new(),
+            asked: None,
+            policy: AppliedPolicy::None,
+            is_bound: false,
+            policy_failure: None,
+            authorities: None,
             is_hosted: (shared.site.is_hosted)(&claim.domain),
             deadline: Deadline::start(),
             message: None,
@@ -157,10 +217,14 @@ impl<'a, N: Network> Attempt<'a, N> {
             is_full: false,
             waits: false,
             is_unresolved: false,
+            is_unanswered: false,
             is_unasked: false,
             has_unused: false,
             has_unreachable: false,
             is_ourselves: false,
+            is_ourselves_proven: false,
+            left: 0,
+            is_passed_over: false,
             is_implicit: false,
         }
     }
@@ -169,14 +233,14 @@ impl<'a, N: Network> Attempt<'a, N> {
     pub(super) async fn run(&mut self) -> Ended {
         match self.deliver().await {
             Err(Leave::Full) if self.waits => return Ended::Full,
-            Err(Leave::Full) => return Ended::Crowded,
+            Err(Leave::Full | Leave::Crowded) => return Ended::Crowded,
             Ok(()) | Err(Leave::NotNow) => {}
         }
         self.shared.connections.stop_waiting(&self.claim.domain);
         self.write_rows().await;
         match (self.is_connected, self.addresses) {
             (true, _) => Ended::Reached,
-            (false, 0) => Ended::NotDialed,
+            (false, 0) if !self.is_unanswered => Ended::NotDialed,
             (false, _) => Ended::Unreached,
         }
     }
@@ -196,24 +260,47 @@ impl<'a, N: Network> Attempt<'a, N> {
         let (network, site) = (&self.shared.network, &self.shared.site);
         let mut route = match Route::find(network, &self.claim.domain).await {
             Ok(route) => route,
-            Err(OwnCause::NoDnsAnswer) => {
+            Err(Nowhere {
+                cause: OwnCause::NoDnsAnswer,
+                ..
+            }) => {
                 self.is_unresolved = true;
                 return self.settle(false, &mut None).await;
             }
-            Err(cause) => {
+            Err(Nowhere { cause, is_secure }) => {
+                if !is_secure {
+                    self.find_policy().await?;
+                }
+                let ended = match self.is_bound {
+                    true => AttemptResult::Deferred(Answer::Own(cause)),
+                    false => AttemptResult::Refused(Answer::Own(cause)),
+                };
                 for standing in &mut self.standings {
-                    standing.ended = Some(AttemptResult::Refused(Answer::Own(cause)));
+                    standing.ended = Some(ended.clone());
                 }
                 return self.settle(false, &mut None).await;
             }
         };
+        self.is_secure = route.is_secure;
+        if route.is_secure {
+            self.names = std::mem::take(&mut route.names).into();
+            route.keep(&site.mail_host, |_| false);
+            self.servers = route.servers().cloned().collect();
+        } else {
+            // Most servers need it then, and it says which ones to look at.
+            let policy = self.find_policy().await?;
+            route.keep(&site.mail_host, |server| {
+                asked(policy.as_deref(), server).rules_out().is_some()
+            });
+            self.servers = route.servers().cloned().collect();
+            self.note_asked(policy.as_deref());
+        }
         self.is_implicit = route.is_implicit;
         self.is_unasked = route.has_others;
-        'route: while let Some(group) = route.next_group(network, &site.mail_host).await {
+        'route: while let Some(group) = route.next_group(network).await {
             self.is_unresolved |= group.is_unresolved;
             // One that hosts the domain by now takes its mail as any other.
-            if group.has_ourselves && !self.is_hosted {
-                self.is_ourselves = true;
+            if !self.is_hosted && self.finds_ourselves(&group).await? {
                 break;
             }
             let mut servers = group.servers.into_iter();
@@ -227,6 +314,7 @@ impl<'a, N: Network> Attempt<'a, N> {
                     }
                     Tried::Ourselves => {
                         self.is_ourselves = true;
+                        self.look_for_what_binds().await?;
                         break 'route;
                     }
                 }
@@ -236,6 +324,241 @@ impl<'a, N: Network> Attempt<'a, N> {
             return Err(Leave::Full);
         }
         self.settle(false, &mut None).await
+    }
+
+    /// Whether this server is in `group`, which ends the attempt. Notes then
+    /// what may keep that from being final.
+    async fn finds_ourselves(&mut self, group: &Group) -> Result<bool, Leave> {
+        let mail_host = &self.shared.site.mail_host;
+        let is_named = group.servers.iter().any(|one| one.name == *mail_host);
+        if !is_named && !group.servers.iter().any(|one| one.is_own) {
+            return Ok(false);
+        }
+        self.is_ourselves = true;
+        self.is_ourselves_proven = is_named && self.is_secure;
+        if !is_named {
+            self.look_for_what_binds().await?;
+        }
+        Ok(true)
+    }
+
+    /// Looks for what has the mail wait where this server was found by an address
+    /// or a greeting, as far as the first thing. Either may be forged, to have
+    /// the mail bounce that another server of the domain would take under DANE.
+    async fn look_for_what_binds(&mut self) -> Result<(), Leave> {
+        let mail_host = &self.shared.site.mail_host;
+        for server in self.servers.clone() {
+            if self.is_bound {
+                return Ok(());
+            }
+            if server != *mail_host {
+                self.look_up_records(&server).await;
+            }
+        }
+        if !self.is_bound && self.asked.is_none() {
+            self.find_policy().await?;
+        }
+        Ok(())
+    }
+
+    /// Looks up the TLSA records of `server`.
+    async fn look_up_records(&mut self, server: &DomainName) -> Records {
+        let looking = self.shared.network.dane(server);
+        let deadline = &mut self.deadline;
+        let found = deadline.within(OUTBOUND_TRANSACTION_TIMEOUT, looking).await;
+        let (tlsa, policy) = match found {
+            Some(Ok(Dane::DoesNotApply)) => (Tlsa::None, AppliedPolicy::None),
+            Some(Ok(Dane::Applies(found))) => {
+                let as_text = found.records.iter().map(ToString::to_string);
+                let policy = AppliedPolicy::dane(&found.base, as_text);
+                let tlsa = match UsableRecords::of(&found) {
+                    None => Tlsa::Unusable,
+                    // What DNSSEC proves of the domain (RFC 7672, section 3.2.2).
+                    Some(records) if records.need_a_name() => Tlsa::Usable {
+                        names: std::iter::once(found.base)
+                            .chain(self.names.iter().cloned())
+                            .collect(),
+                        records: Arc::new(records),
+                    },
+                    Some(records) => Tlsa::Usable {
+                        names: Arc::default(),
+                        records: Arc::new(records),
+                    },
+                };
+                (tlsa, policy)
+            }
+            undecided @ (Some(Err(_)) | None) => {
+                let is_bogus = matches!(undecided, Some(Err(Undecided::Bogus)));
+                self.is_unanswered |= !is_bogus;
+                let none = std::iter::empty();
+                (
+                    Tlsa::Undecided { is_bogus },
+                    AppliedPolicy::dane(server.as_str(), none),
+                )
+            }
+        };
+        self.is_bound |= tlsa != Tlsa::None;
+        Records { tlsa, policy }
+    }
+
+    /// Notes what `policy`, that of the domain, asks of each server.
+    fn note_asked(&mut self, policy: Option<&Policy>) {
+        let of_each = self
+            .servers
+            .iter()
+            .map(|server| (server.clone(), asked(policy, server)));
+        self.asked = Some(of_each.collect());
+    }
+
+    /// Finds the policy of the domain, and notes what it asks of the attempt.
+    /// None when it cannot be told.
+    async fn find_policy(&mut self) -> Result<Option<Arc<Policy>>, Leave> {
+        let Shared { network, site, .. } = &**self.shared;
+        let message = self.claim.message;
+        let mut asking = pin!(network.policy_of(&self.claim.domain));
+        let deadline = &mut self.deadline;
+        let soon = deadline.within(OUTBOUND_POLICY_PATIENCE, &mut asking).await;
+        let found = match soon {
+            Some(found) => Some(found),
+            None => {
+                match self.shared.policy_waits.try_acquire() {
+                    Ok(_place) => deadline.within(OUTBOUND_TRANSACTION_TIMEOUT, asking).await,
+                    Err(_) if self.dialed.is_empty() => return Err(Leave::Crowded),
+                    // A server was tried or left, which counts as a try.
+                    Err(_) => None,
+                }
+            }
+        };
+        let found = match found {
+            Some(Ok(found)) => Some(found),
+            Some(Err(error)) => {
+                tracing::error!(%message, %error, "the kept policy of a domain cannot be read");
+                None
+            }
+            None => None,
+        };
+        if let Some(found) = &found {
+            if let Some(error) = &found.unread {
+                tracing::error!(%message, %error, "a kept policy cannot be read and is replaced");
+            }
+            if let Some(error) = &found.not_kept {
+                tracing::error!(%message, %error, "the policy of a domain is not kept");
+                (site.happened)(Event::PolicyNotKept);
+            }
+            if let Some(failure) = &found.failure {
+                let kind = match failure.kind {
+                    FailureKind::Fetch => TlsFailureKind::StsPolicyFetch,
+                    FailureKind::Certificate => TlsFailureKind::StsWebpkiInvalid,
+                    FailureKind::InvalidPolicy => TlsFailureKind::StsPolicyInvalid,
+                    FailureKind::Local => {
+                        // The reason may name the domain.
+                        tracing::error!(
+                            %message,
+                            "the policy of a domain cannot be fetched, for a fault of this server"
+                        );
+                        TlsFailureKind::Local
+                    }
+                };
+                self.policy_failure = Some(TlsFailure::new(kind, &failure.reason));
+            }
+            let in_force = found.policy.as_ref();
+            self.policy = in_force.map_or(AppliedPolicy::None, |kept| self.applied(kept));
+        }
+        if self.policy != AppliedPolicy::None {
+            self.authorities = match network.authorities().await {
+                Ok(authorities) => Some(authorities),
+                Err(error) => {
+                    tracing::error!(%message, %error, "no certificate of a mail server can be checked");
+                    None
+                }
+            };
+        }
+        // The mode is the same for every server.
+        self.is_bound |= asked(found.as_deref(), &self.claim.domain).is_binding();
+        Ok(found)
+    }
+
+    fn applied(&self, kept: &KeptPolicy) -> AppliedPolicy {
+        let mode = match kept.policy.mode() {
+            MtaStsMode::None => return AppliedPolicy::None,
+            MtaStsMode::Testing => PolicyMode::Testing,
+            MtaStsMode::Enforce => PolicyMode::Enforce,
+        };
+        AppliedPolicy::MtaSts {
+            domain: self.claim.domain.to_string(),
+            id: kept.id.as_str().to_owned(),
+            mode,
+        }
+    }
+
+    /// Whether the message may go now to `server`, which has these `records`, and
+    /// how.
+    fn choose(&self, server: &DomainName, records: &Records) -> Choice {
+        decide(Known {
+            requirement: self.claim.tls,
+            has_failed: self.has_failed,
+            is_secure: self.is_secure,
+            tlsa: &records.tlsa,
+            asked: self.asked_of(server),
+            authorities: self.authorities.as_ref(),
+        })
+    }
+
+    fn asked_of(&self, server: &DomainName) -> Option<Asked> {
+        self.asked.as_ref()?.get(server).copied()
+    }
+
+    /// How the message goes to a server with these `records`, by `demands`.
+    fn terms(&self, demands: Demands, records: &Records) -> Terms {
+        Terms {
+            policy: match demands.basis {
+                Basis::Nothing => AppliedPolicy::None,
+                Basis::Dane => records.policy.clone(),
+                Basis::MtaSts(_) => self.policy.clone(),
+            },
+            demands,
+        }
+    }
+
+    /// Notes that `server`, which has these `records`, is not connected to. It
+    /// counts as none that was tried. Each row takes memory for every recipient,
+    /// so the first ones alone have theirs.
+    fn leave(&mut self, server: &Server, records: &Records, unmet: Unmet) {
+        let answer = Answer::Own(unmet.cause());
+        let recipients = self.put_off_all(&answer);
+        self.left += 1;
+        if self.left > OUTBOUND_SERVERS_LEFT_PER_TRY_MAX {
+            return;
+        }
+        let detail = AttemptDetail {
+            mx: server.name.to_string(),
+            address: None,
+            source: None,
+            protection: Protection::Undecided,
+            policy: match unmet.is_of_records() {
+                true => records.policy.clone(),
+                false => self.policy.clone(),
+            },
+            failure: Some(unmet.failure()),
+            policy_failure: self.policy_failure.clone(),
+            answer: Some(answer),
+        };
+        self.push(detail, recipients);
+    }
+
+    /// Notes `answer` for the recipients that are left, and returns them.
+    fn put_off_all(&mut self, answer: &Answer) -> Vec<(usize, Option<Answer>)> {
+        let left = self.standings.iter_mut().enumerate();
+        let left = left.filter(|(_, standing)| standing.ended.is_none());
+        let put_off = left.map(|(index, standing)| {
+            standing.put_off(answer.clone());
+            (index, None)
+        });
+        put_off.collect()
+    }
+
+    fn push(&mut self, detail: AttemptDetail, recipients: Vec<(usize, Option<Answer>)>) {
+        self.dialed.push(Dialed { detail, recipients });
     }
 
     /// Whether another server may be tried, if there is one.
@@ -250,6 +573,37 @@ impl<'a, N: Network> Attempt<'a, N> {
     }
 
     async fn try_server(&mut self, server: &Server, has_next: bool) -> Result<Tried, Leave> {
+        if server.is_unresolved {
+            // There is nowhere to go, whatever its records say, and to ask for
+            // them takes the same questions again.
+            self.is_unanswered = true;
+            return Ok(Tried::Server);
+        }
+        let asked = self.asked_of(&server.name);
+        let records = match asked.and_then(Asked::rules_out) {
+            // Nothing they say would change that.
+            Some(_) if !self.is_secure => Records {
+                tlsa: Tlsa::None,
+                policy: AppliedPolicy::None,
+            },
+            _ => self.look_up_records(&server.name).await,
+        };
+        let mut choice = self.choose(&server.name, &records);
+        if choice == Choice::Ask {
+            let policy = self.find_policy().await?;
+            self.note_asked(policy.as_deref());
+            drop(policy);
+            choice = self.choose(&server.name, &records);
+        }
+        let terms = match choice {
+            Choice::Go(demands) => self.terms(demands, &records),
+            Choice::Leave(unmet) => {
+                self.leave(server, &records, unmet);
+                return Ok(Tried::Server);
+            }
+            // It was asked for.
+            Choice::Ask => return Ok(Tried::Server),
+        };
         self.has_unreachable |= server.has_unreachable;
         let addresses = server.ways((self.shared.site.sources)());
         let mut ways: Vec<Way> = addresses
@@ -258,12 +612,13 @@ impl<'a, N: Network> Attempt<'a, N> {
                 server: server.name.clone(),
                 address,
                 source,
-                transport: self.transport.clone(),
+                transport: terms.demands.transport.clone(),
                 may_be_ourselves: self.is_hosted,
             })
             .collect();
         if ways.is_empty() {
             self.has_unused |= !server.addresses.is_empty();
+            self.is_passed_over = true;
             return Ok(Tried::Server);
         }
         let connections = &self.shared.connections;
@@ -277,7 +632,7 @@ impl<'a, N: Network> Attempt<'a, N> {
             Found::Instead(connection) => connection.end().await,
             Found::Idle(connection) => {
                 let way = connection.way.clone();
-                match self.hand_over(*connection, has_next).await? {
+                match self.hand_over(*connection, &terms, has_next).await? {
                     Used::Well => return Ok(Tried::Server),
                     Used::WasGone(connection) => {
                         // The same address first: it was there a moment ago.
@@ -294,12 +649,17 @@ impl<'a, N: Network> Attempt<'a, N> {
             if !self.may_go_on() {
                 break;
             }
-            self.addresses += 1;
             // What came of the one before may have changed it.
-            let transport = self.transport.clone();
-            match self.open(Way { transport, ..way }, place).await {
+            let Choice::Go(demands) = self.choose(&server.name, &records) else {
+                break;
+            };
+            let terms = self.terms(demands, &records);
+            self.addresses += 1;
+            let transport = terms.demands.transport.clone();
+            let way = Way { transport, ..way };
+            match self.open(way, &terms, place).await {
                 Ok(connection) => {
-                    self.hand_over(connection, has_next).await?;
+                    self.hand_over(connection, &terms, has_next).await?;
                     return Ok(Tried::Server);
                 }
                 Err((Tried::Ourselves, _)) => return Ok(Tried::Ourselves),
@@ -334,11 +694,12 @@ impl<'a, N: Network> Attempt<'a, N> {
         Ok(self.message.clone())
     }
 
-    /// Opens a session by `way`. What fails is noted for the recipients that
-    /// are left, and returned with what the server is.
+    /// Opens a session by `way`, which is as `terms` ask. What fails is noted
+    /// for the recipients that are left, and returned with what the server is.
     async fn open(
         &mut self,
         way: Way,
+        terms: &Terms,
         place: Place<N::Stream>,
     ) -> Result<Connection<N::Stream>, (Tried, Place<N::Stream>)> {
         let Shared {
@@ -349,7 +710,7 @@ impl<'a, N: Network> Attempt<'a, N> {
             .deadline
             .within(OUTBOUND_CONNECT_TIMEOUT, connecting)
             .await;
-        let (answer, failure, protection) = match connected {
+        let (answer, failure, protection, tls) = match connected {
             Some(Ok(stream)) => {
                 self.is_connected = true;
                 let opening = Opening {
@@ -372,8 +733,17 @@ impl<'a, N: Network> Attempt<'a, N> {
                         let NotOpened {
                             failure,
                             protection,
+                            tls,
                         } = *not_opened;
-                        (failure.clone().into_answer(), failure, protection)
+                        let answer = match (&tls, terms.demands.basis.unmet()) {
+                            // The policy has the message wait, whatever words
+                            // the server found for it.
+                            (Some(tls), Some(unmet)) if tls.kind != TlsFailureKind::Local => {
+                                Answer::Own(unmet)
+                            }
+                            _ => failure.clone().into_answer(),
+                        };
+                        (answer, failure, protection, tls)
                     }
                 }
             }
@@ -381,40 +751,66 @@ impl<'a, N: Network> Attempt<'a, N> {
                 Answer::Own(OwnCause::NotReached),
                 Failure::Lost,
                 Protection::Undecided,
+                None,
             ),
         };
         (site.happened)(Event::Connected(&protection));
-        // Whoever can make a handshake fail gains nothing by it: no other server
-        // gets the message in plaintext either.
-        self.transport.allows_plaintext &= !matches!(protection, Protection::Failed { .. });
+        self.has_failed |= matches!(protection, Protection::Failed { .. });
         // What a server calls itself may come from who stands between, and ends
         // no message that is not to be trusted to them.
         let tried = match failure == Failure::Ourselves && way.transport.allows_plaintext {
             true => Tried::Ourselves,
             false => Tried::Server,
         };
-        let mut recipients = Vec::new();
-        for (index, standing) in self.standings.iter_mut().enumerate() {
-            if standing.ended.is_none() {
-                recipients.push((index, None));
-                if matches!(tried, Tried::Server) {
-                    standing.put_off(answer.clone());
-                }
+        let recipients = match tried {
+            Tried::Server => self.put_off_all(&answer),
+            Tried::Ourselves => {
+                let left = self.standings.iter().enumerate();
+                let left = left.filter(|(_, standing)| standing.ended.is_none());
+                left.map(|(index, _)| (index, None)).collect()
             }
-        }
-        self.dialed.push(Dialed {
-            detail: detail(&way, protection, Some(answer)),
-            recipients,
-        });
+        };
+        let detail = self.detail(&way, terms, protection, tls, Some(answer));
+        self.push(detail, recipients);
         Err((tried, place))
     }
 
-    /// Sends the message over `connection` to the recipients that are left, in
-    /// as many transactions as the server wants, and commits the results of each
-    /// before the connection does anything else.
+    /// What is known of an address that was connected to by `way`, as `terms`
+    /// ask, and of `tls`, what failed there.
+    fn detail(
+        &self,
+        way: &Way,
+        terms: &Terms,
+        protection: Protection,
+        tls: Option<TlsFailure>,
+        answer: Option<Answer>,
+    ) -> AttemptDetail {
+        let unmet = terms.demands.unmet;
+        let before = unmet.map(Unmet::failure);
+        let failure = match unmet {
+            // The server may still have no TLS at all.
+            Some(Unmet::NoAuthorities | Unmet::TlsaUnusable) => tls.or(before),
+            _ => before.or(tls),
+        };
+        AttemptDetail {
+            mx: way.server.to_string(),
+            address: Some(way.address),
+            source: way.source,
+            protection,
+            policy: terms.policy.clone(),
+            failure,
+            policy_failure: self.policy_failure.clone(),
+            answer,
+        }
+    }
+
+    /// Sends the message over `connection`, which is as `terms` ask, to the
+    /// recipients that are left, in as many transactions as the server wants, and
+    /// commits the results of each before the connection does anything else.
     async fn hand_over(
         &mut self,
         mut connection: Connection<N::Stream>,
+        terms: &Terms,
         has_next: bool,
     ) -> Result<Used<N::Stream>, Leave> {
         let (is_reused, mut is_first) = (connection.used > 0, true);
@@ -438,6 +834,10 @@ impl<'a, N: Network> Attempt<'a, N> {
             self.is_connected = true;
             connection.used += 1;
             let protection = connection.session.protection().clone();
+            // Without a policy nobody asked for more.
+            let shortfall = connection.session.shortfall();
+            let shortfall = shortfall.filter(|_| terms.demands.basis != Basis::Nothing);
+            let shortfall = shortfall.cloned();
             (self.shared.site.happened)(Event::Connected(&protection));
             let of_each = chosen.iter().copied().zip(sent.verdicts);
             let (mut in_another, mut recipients) = (Vec::new(), Vec::new());
@@ -449,10 +849,8 @@ impl<'a, N: Network> Attempt<'a, N> {
                     false => recipients.push((index, answer)),
                 }
             }
-            self.dialed.push(Dialed {
-                detail: detail(&connection.way, protection, None),
-                recipients,
-            });
+            let detail = self.detail(&connection.way, terms, protection, shortfall, None);
+            self.push(detail, recipients);
             let mut kept = Some(connection);
             let goes_on = has_next && self.may_go_on();
             self.is_unasked |= has_next && !goes_on;
@@ -539,6 +937,8 @@ impl<'a, N: Network> Attempt<'a, N> {
             return AttemptResult::Deferred(answer.clone());
         }
         let is_partial = self.is_unresolved || self.is_full || self.has_unused || self.is_unasked;
+        // That one lacks an extension was said by a server as the policy asks.
+        let is_forgeable = (self.is_ourselves && !self.is_ourselves_proven) || self.is_passed_over;
         let cause = Answer::Own(match standing.lacks {
             Some(cause) => cause,
             None if self.is_unresolved => OwnCause::NoDnsAnswer,
@@ -547,7 +947,7 @@ impl<'a, N: Network> Attempt<'a, N> {
             None if self.is_implicit && !self.has_unreachable => OwnCause::DomainAbsent,
             None => OwnCause::NoAddress,
         });
-        match is_partial {
+        match is_partial || (self.is_bound && is_forgeable) {
             true => AttemptResult::Deferred(cause),
             false => AttemptResult::Refused(cause),
         }
@@ -634,6 +1034,9 @@ impl<'a, N: Network> Attempt<'a, N> {
         if dialed.is_empty() || !standings.iter().any(|standing| standing.is_committed) {
             return;
         }
+        for Dialed { detail, .. } in &dialed {
+            (self.shared.site.happened)(Event::Judged(detail));
+        }
         let message = self.claim.message;
         let wanted = bytes_of(&standings, &dialed);
         let store = &self.shared.store;
@@ -678,6 +1081,12 @@ impl<'a, N: Network> Attempt<'a, N> {
     }
 }
 
+/// What `policy`, that of the domain, asks of `server`. Without one it could not
+/// be told.
+fn asked(policy: Option<&Policy>, server: &DomainName) -> Asked {
+    policy.map_or(Asked::Unknown, |policy| Asked::of(policy, server))
+}
+
 /// About what the rows of an attempt hold until they are written.
 fn bytes_of(standings: &[Standing], dialed: &[Dialed]) -> usize {
     let ended = standings.iter().filter_map(|standing| {
@@ -705,7 +1114,24 @@ fn bytes_of(standings: &[Standing], dialed: &[Dialed]) -> usize {
         last = Some(reply);
     }
     let of_dialed = dialed.iter().map(|one| {
-        size_of::<Dialed>() + one.detail.mx.len() + size_of_val(one.recipients.as_slice())
+        let detail = &one.detail;
+        let of_policy = match &detail.policy {
+            AppliedPolicy::None => 0,
+            AppliedPolicy::MtaSts { domain, id, .. } => domain.len() + id.len(),
+            AppliedPolicy::Dane { base, records } => {
+                let of_each = records
+                    .iter()
+                    .map(|record| size_of::<String>() + record.len());
+                base.len() + of_each.sum::<usize>()
+            }
+        };
+        let failures = detail.failure.iter().chain(&detail.policy_failure);
+        let reasons: usize = failures.map(|failure| failure.reason.len()).sum();
+        size_of::<Dialed>()
+            + detail.mx.len()
+            + of_policy
+            + reasons
+            + size_of_val(one.recipients.as_slice())
     });
     bytes + of_dialed.sum::<usize>()
 }
@@ -734,18 +1160,6 @@ async fn take_room<W: Future<Output = ()>>(
 
 fn next_pause(pause: Duration) -> Duration {
     (pause * 2).min(OUTBOUND_COMMIT_RETRY_MAX)
-}
-
-fn detail(way: &Way, protection: Protection, answer: Option<Answer>) -> AttemptDetail {
-    let address: IpAddr = way.address;
-    AttemptDetail {
-        mx: way.server.to_string(),
-        address,
-        source: way.source,
-        protection,
-        policy: AppliedPolicy::None,
-        answer,
-    }
 }
 
 /// A line with what identifies the recipient in the queue, and no more.

@@ -33,6 +33,8 @@ tabellarius-delivery.workspace = true
 tabellarius-directory.workspace = true
 tabellarius-dns.workspace = true
 tabellarius-dnscheck.workspace = true
+# The MTA-STS policies of the domains mail goes to.
+tabellarius-fetch.workspace = true
 tabellarius-http.workspace = true
 tabellarius-identity.workspace = true
 tabellarius-imap.workspace = true
@@ -59,8 +61,6 @@ zeroize.workspace = true
 [dev-dependencies]
 base64.workspace = true
 rcgen.workspace = true
-# Reads the MTA-STS policy the server publishes.
-tabellarius-fetch.workspace = true
 # What the tests of the IMAP server share reads messages.
 tabellarius-mime.workspace = true
 # The clients of the tests have addresses that are not public.

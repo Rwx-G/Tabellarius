@@ -17,6 +17,8 @@ tabellarius-delivery.workspace = true
 tabellarius-directory.workspace = true
 # The servers of a domain.
 tabellarius-dns.workspace = true
+# Their MTA-STS policies.
+tabellarius-fetch.workspace = true
 # The DKIM keys of the domains.
 tabellarius-identity.workspace = true
 tabellarius-mime.workspace = true

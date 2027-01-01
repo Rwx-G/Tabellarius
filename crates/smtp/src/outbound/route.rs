@@ -3,12 +3,15 @@
 use std::collections::VecDeque;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
 
 use tabellarius_crypto::random_number;
-use tabellarius_dns::{Absence, Answer, Found, HostAddresses, RData};
+use tabellarius_dns::{Absence, Answer, Dane, Found, HostAddresses, RData, Undecided};
+use tabellarius_fetch::KeepError;
 use tabellarius_queue::OwnCause;
+use tabellarius_tls::{TrustAnchors, TrustAnchorsError};
 use tabellarius_types::host::DomainName;
-use tabellarius_types::limits::OUTBOUND_SERVERS_PER_TRY_MAX;
+use tabellarius_types::limits::{OUTBOUND_SERVERS_LEFT_PER_TRY_MAX, OUTBOUND_SERVERS_PER_TRY_MAX};
 use tabellarius_types::reach::unreachable;
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -21,11 +24,26 @@ pub trait Network: Send + Sync + 'static {
     /// its next try, so nothing is claimed before.
     fn ready(&self) -> impl Future<Output = ()> + Send;
 
-    /// The MX records of `domain`.
-    fn servers_of(&self, domain: &DomainName) -> impl Future<Output = Answer> + Send;
+    /// The MX records of `domain`, and the name they are about when there is an
+    /// answer: the domain, or the end of its aliases.
+    fn servers_of(&self, domain: &DomainName) -> impl Future<Output = (Answer, String)> + Send;
 
     /// The addresses of `host`.
     fn addresses_of(&self, host: &DomainName) -> impl Future<Output = HostAddresses> + Send;
+
+    /// Whether DANE applies to the mail server `host`, and with which TLSA
+    /// records. The error is no absence of them.
+    fn dane(&self, host: &DomainName) -> impl Future<Output = Result<Dane, Undecided>> + Send;
+
+    /// The MTA-STS policy of `domain`. The error is that of one that is kept and
+    /// cannot be read, and never stands for none.
+    fn policy_of(
+        &self,
+        domain: &DomainName,
+    ) -> impl Future<Output = Result<Arc<tabellarius_fetch::Found>, KeepError>> + Send;
+
+    /// The certification authorities a policy has the certificates checked by.
+    fn authorities(&self) -> impl Future<Output = Result<TrustAnchors, TrustAnchorsError>> + Send;
 
     /// Whether `address` is one of this host.
     fn is_own(&self, address: IpAddr) -> bool;
@@ -54,6 +72,10 @@ pub struct Route {
     /// Whether what says so, the MX records or that there are none, is proven by
     /// DNSSEC.
     pub is_secure: bool,
+    /// The names of the domain that a certificate may have, where that is
+    /// proven: its own, and that of the end of its aliases (RFC 7672, section
+    /// 3.2.2).
+    pub names: Vec<String>,
     /// Whether the domain has no MX record, and is its own server.
     pub is_implicit: bool,
     /// Whether the domain has servers that are not among them: their names
@@ -63,12 +85,19 @@ pub struct Route {
     groups: VecDeque<Vec<DomainName>>,
 }
 
+/// Why a domain takes no mail anywhere.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Nowhere {
+    /// For now with [`OwnCause::NoDnsAnswer`], for good with the others.
+    pub cause: OwnCause,
+    /// Whether DNSSEC proves it.
+    pub is_secure: bool,
+}
+
 /// The servers of equal preference, with their addresses.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Group {
     pub(super) servers: Vec<Server>,
-    /// Whether one of them is this server.
-    pub(super) has_ourselves: bool,
     /// Whether one has no address to go to, and the DNS did not say all of
     /// them.
     pub(super) is_unresolved: bool,
@@ -78,26 +107,44 @@ pub(super) struct Group {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Server {
     pub(super) name: DomainName,
+    /// Whether an address of it is one of this host.
+    pub(super) is_own: bool,
     pub(super) addresses: Vec<IpAddr>,
     /// Whether it has others.
     pub(super) has_unreachable: bool,
+    /// Whether it has none to go to, and the DNS did not say all of them.
+    pub(super) is_unresolved: bool,
 }
 
 impl Route {
-    /// Where `domain` takes its mail. An error is the reason it takes none:
-    /// for now with [`OwnCause::NoDnsAnswer`], for good with the others.
-    pub async fn find<N: Network>(network: &N, domain: &DomainName) -> Result<Self, OwnCause> {
-        let (is_secure, found) = match network.servers_of(domain).await {
+    /// Where `domain` takes its mail.
+    pub async fn find<N: Network>(network: &N, domain: &DomainName) -> Result<Self, Nowhere> {
+        let (answer, end) = network.servers_of(domain).await;
+        let (is_secure, found) = match answer {
             Answer::Secure(found) => (true, found),
             Answer::Insecure(found) => (false, found),
-            Answer::Bogus | Answer::Unavailable { .. } => return Err(OwnCause::NoDnsAnswer),
+            Answer::Bogus | Answer::Unavailable { .. } => {
+                return Err(Nowhere {
+                    cause: OwnCause::NoDnsAnswer,
+                    is_secure: false,
+                });
+            }
         };
+        let nowhere = |cause| Nowhere { cause, is_secure };
+        let mut names = Vec::new();
+        if is_secure {
+            names.push(domain.to_string());
+            if end != domain.as_str() {
+                names.push(end);
+            }
+        }
         let records = match found {
             Found::Records(records) => records,
-            Found::Absent(Absence::Name) => return Err(OwnCause::DomainAbsent),
+            Found::Absent(Absence::Name) => return Err(nowhere(OwnCause::DomainAbsent)),
             Found::Absent(Absence::Records) => {
                 return Ok(Self {
                     is_secure,
+                    names,
                     is_implicit: true,
                     has_others: false,
                     groups: VecDeque::from([vec![domain.clone()]]),
@@ -114,7 +161,7 @@ impl Route {
         if let [(_, only)] = exchangers.as_slice()
             && only == "."
         {
-            return Err(OwnCause::NoMx);
+            return Err(nowhere(OwnCause::NoMx));
         }
         let count = exchangers.len();
         let named = exchangers.into_iter().filter_map(|(preference, name)| {
@@ -124,11 +171,11 @@ impl Route {
         let mut servers: Vec<_> = named.collect();
         shuffle(&mut servers);
         servers.sort_by_key(|(preference, _)| *preference);
-        servers.truncate(OUTBOUND_SERVERS_PER_TRY_MAX);
         let has_others = servers.is_empty() || servers.len() < count;
         let groups = servers.chunk_by(|(one, _), (other, _)| one == other);
         Ok(Self {
             is_secure,
+            names,
             is_implicit: false,
             has_others,
             groups: groups
@@ -137,30 +184,52 @@ impl Route {
         })
     }
 
+    /// Keeps as many servers as one attempt looks for. Those that are left
+    /// whatever else is known of them, by `is_left`, take no place of the others:
+    /// who names a server that the policy does not would push out those it does.
+    /// `mail_host` stays in any case, since it rules out those after it.
+    pub(super) fn keep(&mut self, mail_host: &DomainName, is_left: impl Fn(&DomainName) -> bool) {
+        let (mut tried, mut left) = (0, 0);
+        for group in &mut self.groups {
+            group.retain(|name| {
+                let (count, most) = match is_left(name) {
+                    true => (&mut left, OUTBOUND_SERVERS_LEFT_PER_TRY_MAX),
+                    false => (&mut tried, OUTBOUND_SERVERS_PER_TRY_MAX),
+                };
+                *count += 1;
+                *count <= most || name == mail_host
+            });
+        }
+        self.groups.retain(|group| !group.is_empty());
+        self.has_others |= tried > OUTBOUND_SERVERS_PER_TRY_MAX;
+    }
+
+    /// The servers that are not tried yet.
+    pub(super) fn servers(&self) -> impl Iterator<Item = &DomainName> {
+        self.groups.iter().flatten()
+    }
+
     /// Whether there is another group.
     pub(super) fn has_next(&self) -> bool {
         !self.groups.is_empty()
     }
 
-    /// The next servers, with the addresses of all of them: one that is
-    /// `mail_host` rules the others of its preference out.
-    pub(super) async fn next_group<N: Network>(
-        &mut self,
-        network: &N,
-        mail_host: &DomainName,
-    ) -> Option<Group> {
+    /// The next servers, with the addresses of all of them: this server among
+    /// them rules the others of its preference out.
+    pub(super) async fn next_group<N: Network>(&mut self, network: &N) -> Option<Group> {
         let mut group = Group::default();
         for name in self.groups.pop_front()? {
-            group.has_ourselves |= name == *mail_host;
             let HostAddresses { found, missing } = network.addresses_of(&name).await;
             let count = found.len();
             let reachable = found.into_iter().filter(|&to| unreachable(to).is_none());
             let addresses: Vec<IpAddr> = reachable.collect();
-            group.is_unresolved |= addresses.is_empty() && missing.is_some();
-            group.has_ourselves |= addresses.iter().any(|&address| network.is_own(address));
+            let is_unresolved = addresses.is_empty() && missing.is_some();
+            group.is_unresolved |= is_unresolved;
             group.servers.push(Server {
                 name,
+                is_own: addresses.iter().any(|&address| network.is_own(address)),
                 has_unreachable: addresses.len() < count,
+                is_unresolved,
                 addresses,
             });
         }

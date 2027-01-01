@@ -40,10 +40,8 @@ use tabellarius_crypto::{sha256, sha512};
 use tabellarius_dns::TlsaRecords;
 use tabellarius_dns::rdata::TLSA;
 use tabellarius_dns::rdata::tlsa::{CertUsage, Matching, Selector};
-use tokio::io::{AsyncRead, AsyncWrite};
-use tokio_rustls::TlsConnector;
 
-use crate::client::{ClientStream, ClientTls, ConnectError, configuration, refusal};
+use crate::client::{ClientTls, ConnectError, configuration, refusal};
 use crate::policy::Policy;
 
 /// Whatever the floor of the settings: a server with TLS 1.2 alone would get
@@ -78,15 +76,36 @@ impl UsableRecords {
                         && other.selector == record.selector
                 })
         };
-        let records: Vec<TLSA> = usable
+        let mut records: Vec<TLSA> = usable
             .iter()
             .filter(|record| !is_outdone(record))
             .map(|&record| record.clone())
             .collect();
+        // The DNS gives them in any order, and the same ones are the same.
+        records.sort_by_cached_key(|record| {
+            (
+                u8::from(record.cert_usage),
+                u8::from(record.selector),
+                u8::from(record.matching),
+                record.cert_data.clone(),
+            )
+        });
         (!records.is_empty()).then(|| Self {
             base: found.base.clone(),
             records,
         })
+    }
+
+    /// The TLSA base domain, which the server is asked for.
+    pub(crate) fn base(&self) -> &str {
+        &self.base
+    }
+
+    /// Whether the certificate may have to carry a name: one of them vouches for
+    /// an authority, and not for the certificate itself.
+    pub fn need_a_name(&self) -> bool {
+        let mut usages = self.records.iter().map(|record| record.cert_usage);
+        usages.any(|usage| usage == CertUsage::DaneTa)
     }
 
     /// Whether a record of `usage` matches `certificate`.
@@ -162,37 +181,21 @@ fn matches(record: &TLSA, certificate: &CertificateDer<'_>) -> bool {
 }
 
 impl ClientTls {
-    /// Makes the handshake with the server `records` are about over `stream`,
-    /// asking for their base domain. One of them must vouch for its
-    /// certificate; under DANE-TA it must also carry one of `names`. The
-    /// caller bounds the time.
-    pub async fn connect_with_dane<S>(
-        &self,
-        records: &UsableRecords,
-        names: &[&str],
-        stream: S,
-    ) -> Result<ClientStream<S>, ConnectError>
-    where
-        S: AsyncRead + AsyncWrite + Unpin,
-    {
-        let base = dns_name(&records.base)?;
-        let config = self.configuration_with_dane(records, names)?;
-        TlsConnector::from(Arc::new(config))
-            .connect(base, stream)
-            .await
-            .map_err(refusal_with_dane)
-    }
-
+    /// What makes the handshake with the server `records` are about: one of them
+    /// must vouch for its certificate, and under DANE-TA it must also carry one
+    /// of `names`.
     pub(crate) fn configuration_with_dane(
         &self,
-        records: &UsableRecords,
-        names: &[&str],
+        records: &Arc<UsableRecords>,
+        names: &[String],
     ) -> Result<ClientConfig, ConnectError> {
-        let names = names.iter().map(|name| dns_name(name));
+        // The end of an alias may be no name a certificate can carry, which
+        // takes nothing from the others.
+        let names = names.iter().filter_map(|name| dns_name(name).ok());
         let policy = Policy::read(&(self.policy)())?.for_smtp();
         let verifier = Verifier {
-            records: records.clone(),
-            names: names.collect::<Result<_, _>>()?,
+            records: Arc::clone(records),
+            names: names.collect(),
             algorithms: policy.provider().signature_verification_algorithms,
         };
         let mut config = configuration(&policy, VERSIONS, &self.clock)?
@@ -205,7 +208,7 @@ impl ClientTls {
     }
 }
 
-fn dns_name(text: &str) -> Result<ServerName<'static>, ConnectError> {
+pub(crate) fn dns_name(text: &str) -> Result<ServerName<'static>, ConnectError> {
     DnsName::try_from(text.to_owned())
         .map(ServerName::DnsName)
         .map_err(|_| ConnectError::NotAName)
@@ -213,7 +216,7 @@ fn dns_name(text: &str) -> Result<ServerName<'static>, ConnectError> {
 
 /// As [`refusal`], with [`MatchesNoRecord`] taken out of what rustls wraps it
 /// in, which has no text for it.
-fn refusal_with_dane(error: io::Error) -> ConnectError {
+pub(crate) fn refusal_with_dane(error: io::Error) -> ConnectError {
     let of_rustls = error.get_ref().and_then(|inner| inner.downcast_ref());
     match of_rustls {
         Some(rustls::Error::InvalidCertificate(CertificateError::Other(OtherError(cause))))
@@ -228,7 +231,7 @@ fn refusal_with_dane(error: io::Error) -> ConnectError {
 /// Checks the certificate of a server against its TLSA records.
 #[derive(Debug)]
 pub(crate) struct Verifier {
-    pub(crate) records: UsableRecords,
+    pub(crate) records: Arc<UsableRecords>,
     /// The names of which the certificate must carry one, under DANE-TA.
     pub(crate) names: Vec<ServerName<'static>>,
     pub(crate) algorithms: WebPkiSupportedAlgorithms,
@@ -305,5 +308,36 @@ impl ServerCertVerifier for Verifier {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.algorithms.supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tabellarius_types::limits::{
+        DNS_ANSWER_MAX_BYTES, DNS_ANSWER_RECORDS_MAX, OUTBOUND_TLSA_RECORDS_BYTES,
+    };
+
+    use super::*;
+
+    #[test]
+    fn the_largest_answer_takes_what_is_reserved_for_it() {
+        // What an allocator adds to one piece of memory, at most.
+        const OF_A_PIECE: usize = 24;
+        for count in [1, DNS_ANSWER_RECORDS_MAX / 2 + 1, DNS_ANSWER_RECORDS_MAX] {
+            let data = vec![7; DNS_ANSWER_MAX_BYTES / count];
+            let records = vec![TLSA::new(3.into(), 1.into(), 0.into(), data); count];
+            let base = "mx.example.net".to_owned();
+            let usable = UsableRecords::of(&TlsaRecords { base, records }).expect("usable");
+            assert_eq!(usable.records.len(), count);
+            let of_each = usable.records.iter();
+            let data: usize = of_each
+                .map(|record| record.cert_data.capacity() + OF_A_PIECE)
+                .sum();
+            let held = data + usable.records.capacity() * size_of::<TLSA>();
+            assert!(
+                held as u64 <= OUTBOUND_TLSA_RECORDS_BYTES,
+                "{count}: {held}"
+            );
+        }
     }
 }

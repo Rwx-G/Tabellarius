@@ -8,7 +8,7 @@ use std::time::Duration;
 use tabellarius_alert::Alerts;
 use tabellarius_auth::Auth;
 use tabellarius_identity::{SuppressionPeriod, prune_suppressions, remove_deleted_lists};
-use tabellarius_queue::{AttemptSweep, Outbound, SendingCounts};
+use tabellarius_queue::{AttemptSweep, MtaStsPolicies, Outbound, SendingCounts};
 use tabellarius_store::{
     IntentFailed, IntentId, IntentSweep, MaintenanceReport, Store, StoreError,
 };
@@ -27,6 +27,8 @@ pub(crate) struct Tended {
     pub(crate) auth: Arc<Auth>,
     pub(crate) outbound: Arc<Outbound>,
     pub(crate) sending_counts: Arc<SendingCounts>,
+    /// The MTA-STS policies of other domains.
+    pub(crate) policies: Arc<MtaStsPolicies>,
     /// How long the Delivery history is kept.
     pub(crate) history_retention: Box<dyn Fn() -> Duration + Send + Sync>,
     /// Told how many recipients on other servers ended, their time over.
@@ -119,6 +121,10 @@ pub(crate) async fn run(
                 (
                     "counts of sent mail",
                     tended.sending_counts.prune(&store).await,
+                ),
+                (
+                    "MTA-STS policies of other domains",
+                    tended.policies.prune(&store, now).await,
                 ),
                 (
                     "rows of the rejection log",
@@ -380,6 +386,7 @@ pub(crate) fn tended_by_nobody(clock: &Arc<tabellarius_types::ManualClock>) -> T
         auth: auth_of_nobody(),
         outbound: Arc::new(Outbound::new(Arc::clone(clock) as _)),
         sending_counts: Arc::new(SendingCounts::new(Arc::clone(clock) as _)),
+        policies: Arc::default(),
         history_retention: Box::new(|| tabellarius_types::limits::DELIVERY_HISTORY_RETENTION),
         expired: Box::new(|_| ()),
         suppression_retention: Box::new(|| tabellarius_types::limits::SUPPRESSION_LIST_RETENTION),
@@ -1020,10 +1027,12 @@ pub(crate) mod tests {
         let gone = DeliveryId::from_allocated(gone);
         let detail = AttemptDetail {
             mx: "mx.example.net".to_owned(),
-            address: std::net::Ipv4Addr::new(192, 0, 2, 1).into(),
+            address: Some(std::net::Ipv4Addr::new(192, 0, 2, 1).into()),
             source: None,
             protection: Protection::Undecided,
             policy: AppliedPolicy::None,
+            failure: None,
+            policy_failure: None,
             answer: None,
         };
         let attempt = Attempt {

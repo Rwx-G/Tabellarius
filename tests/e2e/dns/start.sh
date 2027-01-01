@@ -1,6 +1,6 @@
 #!/bin/sh
 # Entry point of the knot service: copies the zones where Knot may write
-# them, publishes the DNSKEY and DS records of `test.` once Knot has
+# them, with the records made for this run, publishes the DNSKEY and DS records of `test.` once Knot has
 # generated its keys (trust anchors; the healthcheck waits for the DS file,
 # written last), and runs Knot in the foreground.
 set -eu
@@ -10,6 +10,8 @@ CONF=/dns/knot.conf
 # run's keys exist.
 rm -f /anchors/test.ds /anchors/test.ds.tmp /anchors/test.dnskey
 cp /dns/*.zone /storage/
+# The TLSA records of the mail server whose certificate this run made.
+cat /certs/tlsa.zone >> /storage/test.zone
 
 has_keys() {
   keymgr -c "$CONF" "$1" ds > /anchors/test.ds.tmp 2>/dev/null && [ -s /anchors/test.ds.tmp ]

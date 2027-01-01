@@ -14,13 +14,15 @@ use hickory_resolver::proto::rr::{Name, RecordType};
 use tabellarius_types::Clock;
 use tabellarius_types::alert::{Alert, AlertKey, AlertSink};
 use tabellarius_types::limits::{
-    DNS_BOGUS_REMEMBERED, DNS_CACHE_BYTES, DNS_CHECK_INTERVAL, DNS_CHECK_RETRY_INTERVAL,
-    DNS_KEY_COUNT_DEADLINE, DNS_LISTS_CACHE_BYTES, DNS_LOOKUP_DEADLINE, DNS_OWN_CACHES_BYTES,
+    DNS_BOGUS_REMEMBERED, DNS_CACHE_BYTES, DNS_CHECK_FIRST_RETRY, DNS_CHECK_INTERVAL,
+    DNS_CHECK_RETRY_INTERVAL, DNS_KEY_COUNT_DEADLINE, DNS_LISTS_CACHE_BYTES, DNS_LOOKUP_DEADLINE,
+    DNS_OWN_CACHES_BYTES, DNS_SECOND_CHECK_PATIENCE,
 };
 use tokio::sync::watch;
 
 use crate::answer::{Absence, Answer, Found};
 use crate::cache::{Absent, Usage};
+use crate::dane::text;
 use crate::inquiry::Inquiry;
 use crate::resolver::{Host, ShortResolver, TrustAnchor, build, validated};
 
@@ -71,8 +73,8 @@ pub struct Dns {
     /// Per blocklist, since when it gave documented answers only.
     quiet_lists: Mutex<HashMap<String, Duration>>,
     lists: Mutex<Lists>,
-    /// Whether the first check ended.
-    is_checked: watch::Sender<bool>,
+    /// How many checks ended.
+    checks: watch::Sender<u64>,
 }
 
 /// What is kept of the answers of blocklists.
@@ -228,7 +230,7 @@ impl Dns {
             }),
             quiet_lists: Mutex::new(HashMap::new()),
             lists: Mutex::default(),
-            is_checked: watch::Sender::new(false),
+            checks: watch::Sender::new(0),
         }
     }
 
@@ -236,7 +238,21 @@ impl Dns {
     /// nameserver to ask, which says nothing of what it is about.
     pub async fn first_check(&self) {
         // The sender lives as long as `self`.
-        let _ = self.is_checked.subscribe().wait_for(|ended| *ended).await;
+        let _ = self.checks.subscribe().wait_for(|ended| *ended > 0).await;
+    }
+
+    /// The same, and when that check failed, until the second one ended too, for
+    /// at most [`DNS_SECOND_CHECK_PATIENCE`]: for who does without validation
+    /// once it is unavailable, as it is for a moment where the network comes up
+    /// after the server.
+    pub async fn checks_at_start(&self) {
+        self.first_check().await;
+        if self.status().validation == Validation::Available {
+            return;
+        }
+        let mut checks = self.checks.subscribe();
+        let second = checks.wait_for(|ended| *ended > 1);
+        let _ = tokio::time::timeout(DNS_SECOND_CHECK_PATIENCE, second).await;
     }
 
     /// The state of validation.
@@ -246,11 +262,13 @@ impl Dns {
 
     /// Checks validation again and again, for as long as it is polled.
     pub async fn watch(&self) {
+        let mut after_failure = DNS_CHECK_FIRST_RETRY;
         loop {
             let interval = match self.check().await {
                 Validation::Available => DNS_CHECK_INTERVAL,
-                Validation::Unavailable { .. } => DNS_CHECK_RETRY_INTERVAL,
+                Validation::Unavailable { .. } => after_failure,
             };
+            after_failure = DNS_CHECK_RETRY_INTERVAL;
             tokio::time::sleep(interval).await;
         }
     }
@@ -275,7 +293,7 @@ impl Dns {
                 checked_at_unix_ms: Some(self.clock.now_unix_ms()),
             },
         );
-        self.is_checked.send_replace(true);
+        self.checks.send_modify(|ended| *ended += 1);
         match &validation {
             Validation::Available => self.alerts.clear(&AlertKey::dns_validation()),
             Validation::Unavailable { reason } => {
@@ -375,6 +393,19 @@ impl Dns {
         match complete(name) {
             Ok(name) => self.lookup_name(&name, record_type).await,
             Err(reason) => Answer::unavailable(reason),
+        }
+    }
+
+    /// The MX records of `domain`, a complete name in ASCII form, and the name
+    /// they are about when there is an answer: the domain, or the end of its
+    /// aliases, in ASCII and lowercase, without a final dot.
+    pub async fn mail_servers(&self, domain: &str) -> (Answer, String) {
+        match complete(domain) {
+            Ok(name) => {
+                let (answer, end) = self.lookup_to_end(&name, RecordType::MX).await;
+                (answer, text(&end))
+            }
+            Err(reason) => (Answer::unavailable(reason), domain.to_owned()),
         }
     }
 

@@ -563,13 +563,16 @@ pub const WRITER_TASK_BYTES: u64 = 32 * KIB;
 /// configuration, and what the skeleton lacks (logging, metrics registry,
 /// settings handles, directory and spam tables). S4 measured the skeleton
 /// at 0.4 MiB; the rest is a share for the real binary, less what
-/// [`FETCHES_BYTES`], [`SENDING_IDENTITIES_BYTES`], [`SENDING_COUNTS_BYTES`] and
-/// [`DKIM_OPEN_KEYS_BYTES`] took of it.
+/// [`FETCHES_BYTES`], [`SENDING_IDENTITIES_BYTES`], [`SENDING_COUNTS_BYTES`],
+/// [`DKIM_OPEN_KEYS_BYTES`], [`MTA_STS_UNWRITTEN_BYTES`] and
+/// [`TRUST_ANCHORS_BYTES`] took of it.
 pub const PROCESS_BASELINE_BYTES: u64 = 8 * MIB
     - FETCHES_BYTES
     - SENDING_IDENTITIES_BYTES
     - SENDING_COUNTS_BYTES
-    - DKIM_OPEN_KEYS_BYTES;
+    - DKIM_OPEN_KEYS_BYTES
+    - MTA_STS_UNWRITTEN_BYTES as u64
+    - TRUST_ANCHORS_BYTES;
 
 /// All `moka` caches together, but the resolver's
 /// ([`DNS_CACHE_BYTES`]). A share, not measured by S4 (none): whoever brings the
@@ -633,6 +636,20 @@ pub const DNS_CHECK_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// [`DNS_CHECK_INTERVAL`] while validation is unavailable: a host whose
 /// network comes up after the server gets DANE soon after.
 pub const DNS_CHECK_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+
+/// The same after the first check of all: mail waits for the second one, and the
+/// network of a host is often up a moment after the server.
+pub const DNS_CHECK_FIRST_RETRY: Duration = Duration::from_secs(10);
+
+/// How long what needs validation waits after a first check that failed. Past it
+/// validation counts as unavailable, whether the second one ended or not.
+pub const DNS_SECOND_CHECK_PATIENCE: Duration = Duration::from_secs(35);
+
+const _: () = assert!(
+    DNS_CHECK_FIRST_RETRY.as_secs() + DNS_LOOKUP_DEADLINE.as_secs()
+        < DNS_SECOND_CHECK_PATIENCE.as_secs(),
+    "a second check that takes its time is not waited for"
+);
 
 /// How long one DNS lookup may take, every query it makes to authenticate
 /// its answer included; past it the answer is unavailable. An initial value,
@@ -1581,6 +1598,48 @@ pub const MTA_STS_FAILURE_MAX_CHARS: usize = 200;
 pub const MTA_STS_FAILURES_BYTES: u64 = MTA_STS_FAILURES_MAX as u64
     * (DOMAIN_NAME_MAX_BYTES + 4 * MTA_STS_FAILURE_MAX_CHARS + 256) as u64;
 
+/// The TLSA records of a server that the record of an attempt has, out of those
+/// the DNS gave. A server has one or two for each of its keys.
+pub const DANE_RECORDS_RECORDED_MAX: usize = 4;
+
+/// The characters of each there: its three numbers, and a SHA-512 digest in
+/// hexadecimal. A whole certificate is cut.
+pub const DANE_RECORD_TEXT_MAX_CHARS: usize = "3 1 2 ".len() + 2 * 64;
+
+/// The hosts one policy names. A real one has a handful, and each takes more
+/// memory than room in the document. An initial value.
+pub const MTA_STS_MX_MAX: usize = 256;
+
+/// The policies that were fetched and wait for the journal that keeps them,
+/// which is a second at most while the disk takes them: one that finds no room
+/// is applied and not kept. An initial value, taken from
+/// [`PROCESS_BASELINE_BYTES`].
+pub const MTA_STS_UNWRITTEN_BYTES: usize = 192 * KIB as usize;
+
+/// What one of them takes beside its text and its domain.
+pub const MTA_STS_UNWRITTEN_ENTRY_BYTES: usize = 256;
+
+/// How long the delivery waits for room there.
+pub const MTA_STS_UNWRITTEN_PATIENCE: Duration = Duration::from_secs(5);
+
+const _: () = assert!(
+    // As it is kept, each field ends with two bytes and has a space.
+    2 * (FETCH_BODY_MAX_BYTES
+        + 2 * MTA_STS_MX_MAX
+        + DOMAIN_NAME_MAX_BYTES
+        + MTA_STS_UNWRITTEN_ENTRY_BYTES)
+        <= MTA_STS_UNWRITTEN_BYTES,
+    "the largest policy leaves no room to another"
+);
+
+/// The policies one round of maintenance deletes once they expired: many are of
+/// domains nobody writes to any more.
+pub const MTA_STS_POLICIES_PER_PRUNE: u32 = 1_000;
+
+/// How old the certification authorities of the system may get in memory while
+/// connections use them.
+pub const TRUST_ANCHORS_AGE_MAX: Duration = Duration::from_secs(5 * 60);
+
 /// How long one request to a URL from outside may take, from the first lookup
 /// to the last byte, its redirects included (AD-14).
 pub const FETCH_TIME_MAX: Duration = Duration::from_secs(60);
@@ -1613,12 +1672,23 @@ const _: () = assert!(
 /// their time begins with their turn. An initial value.
 pub const FETCHES_AT_ONCE: usize = 8;
 
-/// The certification authorities the requests under way share, with the file
-/// they are read from. An estimate: a system has some 150, in 220 KB.
-pub const FETCH_ANCHORS_BYTES: u64 = 512 * KIB;
+/// Those of [`FETCHES_AT_ONCE`] that fetch a policy again while the one in force
+/// is applied. The others are for the domains that have none yet, whose mail
+/// waits.
+pub const MTA_STS_REFRESHES_AT_ONCE: usize = FETCHES_AT_ONCE / 2;
 
-/// What the requests hold together: each a TLS session, a header and a body.
-pub const FETCHES_BYTES: u64 = FETCH_ANCHORS_BYTES
+/// How long the mail waits for such a fetch. It has the policy the domain has now
+/// then, and that before a message is given up (RFC 8461, section 5.1); a host
+/// that takes longer has the one in force applied.
+pub const MTA_STS_REFRESH_PATIENCE: Duration = Duration::from_secs(1);
+
+/// The certification authorities of the system, with the file they are read
+/// from. An estimate: a system has some 150, in 220 KB.
+pub const TRUST_ANCHORS_BYTES: u64 = 512 * KIB;
+
+/// What the requests hold together: the authorities they share, and each a TLS
+/// session, a header and a body.
+pub const FETCHES_BYTES: u64 = TRUST_ANCHORS_BYTES
     + FETCHES_AT_ONCE as u64
         * (TLS_SESSION_IDLE_BYTES
             + 2 * TLS_RECORD_BUFFER_BYTES
@@ -2794,6 +2864,17 @@ pub const OUTBOUND_ATTEMPTS_PER_PRUNE: u32 = 5_000;
 /// the limits after it.
 pub const OUTBOUND_TRANSACTIONS_MAX: usize = 32;
 
+/// How long an attempt waits for the policy of its domain before it takes one
+/// of [`OUTBOUND_POLICY_WAITS_MAX`].
+pub const OUTBOUND_POLICY_PATIENCE: Duration = Duration::from_secs(2);
+
+const _: () = assert!(MTA_STS_REFRESH_PATIENCE.as_millis() < OUTBOUND_POLICY_PATIENCE.as_millis());
+
+/// The attempts that may wait for longer. The mail of the others goes back to
+/// the queue without a try: domains whose policy takes its time leave room to
+/// those that have none.
+pub const OUTBOUND_POLICY_WAITS_MAX: usize = OUTBOUND_TRANSACTIONS_MAX / 4;
+
 /// Those of one domain, so that a slow one leaves room to the others.
 pub const OUTBOUND_TRANSACTIONS_PER_DOMAIN_MAX: usize = 4;
 
@@ -2825,6 +2906,11 @@ pub const OUTBOUND_ADDRESSES_PER_TRY_MAX: usize = 10;
 /// The servers of a domain one attempt looks for the addresses of: who has the
 /// domain chooses how many it names.
 pub const OUTBOUND_SERVERS_PER_TRY_MAX: usize = 16;
+
+/// The servers of a domain that its policy leaves without a connection and that
+/// one attempt records. The next ones are passed over: each has a row for each
+/// recipient.
+pub const OUTBOUND_SERVERS_LEFT_PER_TRY_MAX: usize = 4;
 
 /// The servers that took a session in one attempt (RFC 5321, section 5.1, asks
 /// for two at least).
@@ -2901,9 +2987,10 @@ pub const OUTBOUND_PIECE_BYTES: usize = 16 * KIB as usize;
 
 /// The memory of one attempt, its part of [`OUTBOUND_SPOOL_MEMORY_BYTES`]
 /// excluded: the envelope with its results, the command lines, the pieces of the
-/// message and of the spool file, the TLS session, and the commit of the results.
+/// message and of the spool file, the TLS session with the TLSA records it is
+/// checked by, and the commit of the results.
 /// `crates/smtp/tests` measures it, and about a quarter more is reserved.
-pub const OUTBOUND_TRANSACTION_BYTES: u64 = 360 * KIB;
+pub const OUTBOUND_TRANSACTION_BYTES: u64 = 408 * KIB;
 
 /// The rows that say where the attempts went, while they wait for their turn of
 /// the journal. An attempt whose rows find no room keeps its place.
@@ -2931,7 +3018,9 @@ pub const OUTBOUND_TRANSACTIONS_BYTES: u64 = OUTBOUND_TRANSACTIONS_MAX as u64
         + (crate::dkim::DkimKeyType::ALL.len() * DKIM_SIGNATURE_MAX_BYTES) as u64)
     + OUTBOUND_SPOOL_MEMORY_BYTES as u64
     + OUTBOUND_ATTEMPT_ROWS_BYTES as u64
-    + OUTBOUND_SIGNINGS_MAX as u64 * OUTBOUND_SIGNING_BYTES;
+    + OUTBOUND_SIGNINGS_MAX as u64 * OUTBOUND_SIGNING_BYTES
+    // Those that are read while the last ones are in use.
+    + TRUST_ANCHORS_BYTES;
 
 /// The domains of which is remembered what the Administrator was last told of
 /// their DKIM keys, so that the alerts are not asked about at each message. Past
@@ -2946,9 +3035,15 @@ pub const DKIM_TOLD_AGAIN: Duration = Duration::from_secs(60);
 /// are counted in one more.
 pub const DKIM_ALERTS_MAX: usize = 64;
 
-/// What the connections that wait for a message hold.
-pub const OUTBOUND_IDLE_CONNECTIONS_BYTES: u64 =
-    OUTBOUND_IDLE_CONNECTIONS_MAX as u64 * (TLS_SESSION_IDLE_BYTES + 2 * TLS_RECORD_BUFFER_BYTES);
+/// The TLSA records of one server, as many and as long as an answer has them,
+/// with what each takes beside its data. `tls` holds the largest set to it.
+pub const OUTBOUND_TLSA_RECORDS_BYTES: u64 =
+    DNS_ANSWER_MAX_BYTES as u64 + DNS_ANSWER_RECORDS_MAX as u64 * 64;
+
+/// What the connections that wait for a message hold, each with the records its
+/// certificate was checked by.
+pub const OUTBOUND_IDLE_CONNECTIONS_BYTES: u64 = OUTBOUND_IDLE_CONNECTIONS_MAX as u64
+    * (TLS_SESSION_IDLE_BYTES + 2 * TLS_RECORD_BUFFER_BYTES + OUTBOUND_TLSA_RECORDS_BYTES);
 
 /// The intent rows one transaction prunes, and the open intents one read
 /// of the startup sweep loads, so neither holds a writer or memory for
@@ -5108,10 +5203,14 @@ pub const MEMORY_BUDGET: &[BudgetLine] = &[
         DNS_LISTS_CACHE_BYTES + DNS_ABSENT_FROM_LISTS_BYTES,
     ),
     line("MTA-STS policies not had", MTA_STS_FAILURES_BYTES),
+    line(
+        "MTA-STS policies not written yet",
+        MTA_STS_UNWRITTEN_BYTES as u64,
+    ),
     line("requests to URLs from outside", FETCHES_BYTES),
     line(
-        "idle connections to mail servers, and the pauses of domains",
-        OUTBOUND_IDLE_CONNECTIONS_BYTES + OUTBOUND_PAUSES_BYTES,
+        "idle connections to mail servers with their authorities, and the pauses of domains",
+        OUTBOUND_IDLE_CONNECTIONS_BYTES + TRUST_ANCHORS_BYTES + OUTBOUND_PAUSES_BYTES,
     ),
     line("in-flight message bytes", IN_FLIGHT_BYTES),
     BudgetLine {

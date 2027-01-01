@@ -17,10 +17,10 @@ tabellarius-dns.workspace = true
 tabellarius-tls.workspace = true
 tabellarius-types.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["macros", "net", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
 
 [dev-dependencies]
 # The web servers of the tests and their certificates.
 rcgen.workspace = true
 tabellarius-tls = { workspace = true, features = ["test-verifier"] }
-tokio = { workspace = true, features = ["io-util", "rt", "test-util"] }
+tokio = { workspace = true, features = ["io-util", "test-util"] }

@@ -168,6 +168,22 @@ statements! {
          GROUP BY delivery ORDER BY delivery LIMIT ?2";
     PRUNE_ATTEMPTS = "DELETE FROM outbound_attempts WHERE delivery = ?1";
 
+    /// The policy kept for a domain.
+    KEPT_POLICY = "SELECT id, policy, fetched_at, expires_at FROM mta_sts_policies
+         WHERE domain = ?1";
+    POLICY_ROW = "SELECT rowid FROM mta_sts_policies WHERE domain = ?1";
+    KEEP_POLICY = "INSERT OR REPLACE INTO mta_sts_policies
+                (domain, id, policy, fetched_at, expires_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)";
+    /// Whether a policy expired, or is to for longer than one can be valid.
+    POLICIES_TO_PRUNE = "SELECT EXISTS (SELECT 1 FROM mta_sts_policies WHERE expires_at <= ?1)
+                OR EXISTS (SELECT 1 FROM mta_sts_policies WHERE expires_at > ?2)";
+    PRUNE_POLICIES = "DELETE FROM mta_sts_policies WHERE domain IN
+         (SELECT domain FROM mta_sts_policies WHERE expires_at <= ?1
+          ORDER BY expires_at LIMIT ?2)";
+    SHORTEN_POLICIES = "UPDATE mta_sts_policies
+         SET fetched_at = ?1, expires_at = ?1 + expires_at - fetched_at WHERE expires_at > ?2";
+
     /// The messages closed before a time, in the order they closed, each with
     /// the number of its events, counted as its row is read.
     MESSAGES_CLOSED_BEFORE = "SELECT closed_at, position,

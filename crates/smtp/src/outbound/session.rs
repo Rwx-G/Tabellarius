@@ -12,10 +12,14 @@ use smtp_proto_tab::{
     Error, Response,
 };
 use tabellarius_queue::{
-    Answer, AnsweredCommand, Downgrade, EnhancedCode, OwnCause, Protection, Reply,
+    Answer, AnsweredCommand, Downgrade, EnhancedCode, OwnCause, Protection, Reply, TlsFailure,
+    TlsFailureKind,
 };
 use tabellarius_store::StoreError;
-use tabellarius_tls::{ClientStream, ClientTls, Negotiated, versions_offered_to_mail_servers};
+use tabellarius_tls::{
+    CertificateFault, ClientStream, ClientTls, ConnectError, MailStream, Negotiated,
+    versions_offered_to_mail_servers,
+};
 use tabellarius_types::host::DomainName;
 use tabellarius_types::limits::{
     OUTBOUND_ANSWER_TEXT_MAX_BYTES, OUTBOUND_BLOCK_TIMEOUT, OUTBOUND_DATA_TIMEOUT,
@@ -235,6 +239,9 @@ pub struct NotOpened {
     pub failure: Failure,
     /// How far the protection of the connection came.
     pub protection: Protection,
+    /// What of TLS the session ended for, or what would have ended it under a
+    /// policy that is not enforced.
+    pub tls: Option<TlsFailure>,
 }
 
 impl NotOpened {
@@ -242,8 +249,39 @@ impl NotOpened {
         Box::new(Self {
             failure,
             protection,
+            tls: None,
         })
     }
+
+    /// One whose handshake came to nothing, or was not begun.
+    fn without_tls(failure: Failure, protection: Protection, tls: TlsFailure) -> Box<Self> {
+        Box::new(Self {
+            failure,
+            protection,
+            tls: Some(tls),
+        })
+    }
+}
+
+/// What is recorded of a handshake that ended with `error`, or would have.
+fn tls_failure(error: &ConnectError) -> TlsFailure {
+    let kind = match (error, error.certificate_fault()) {
+        (_, Some(CertificateFault::Name)) => TlsFailureKind::CertificateHostMismatch,
+        (_, Some(CertificateFault::Expired)) => TlsFailureKind::CertificateExpired,
+        (_, Some(CertificateFault::Untrusted)) => TlsFailureKind::CertificateNotTrusted,
+        (_, Some(CertificateFault::Other)) => TlsFailureKind::ValidationFailure,
+        (ConnectError::Policy(_), None) => TlsFailureKind::Local,
+        (
+            ConnectError::NotAName | ConnectError::Certificate(_) | ConnectError::Handshake(_),
+            None,
+        ) => TlsFailureKind::ValidationFailure,
+    };
+    TlsFailure::new(kind, &error.to_string())
+}
+
+fn no_starttls() -> TlsFailure {
+    let reason = "the server does not offer STARTTLS";
+    TlsFailure::new(TlsFailureKind::StartTlsNotSupported, reason)
 }
 
 /// A session, past its greeting and, where there is one, its handshake.
@@ -254,6 +292,8 @@ pub struct ClientSession<S> {
     capabilities: u32,
     size_max: usize,
     protection: Protection,
+    /// What a policy that is not enforced would have ended the session for.
+    shortfall: Option<TlsFailure>,
     /// Whether the server has a transaction open that came to nothing.
     is_dirty: bool,
 }
@@ -285,6 +325,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientSession<S> {
             capabilities: 0,
             size_max: 0,
             protection: Protection::Undecided,
+            shortfall: None,
             is_dirty: false,
         };
         if let Err(failure) = session.greet(opening, deadline).await {
@@ -294,8 +335,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientSession<S> {
             return session.encrypt(opening, deadline).await;
         }
         if !opening.transport.allows_plaintext {
-            return Err(NotOpened::new(Failure::Tls, session.protection));
+            let (failure, protection) = (Failure::Tls, session.protection);
+            return Err(NotOpened::without_tls(failure, protection, no_starttls()));
         }
+        session.shortfall = Some(no_starttls());
         Ok(session)
     }
 
@@ -355,6 +398,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientSession<S> {
             Ok(reply) => self.expect(2, AnsweredCommand::StartTls, reply),
             Err(failure) => Err(failure),
         };
+        if let Err(Failure::Refused(reply)) = &asked {
+            let reason = format!("STARTTLS is answered {} {}", reply.code, reply.text);
+            let tls = TlsFailure::new(TlsFailureKind::StartTlsNotSupported, &reason);
+            let failure = Failure::Refused(Arc::clone(reply));
+            return Err(NotOpened::without_tls(failure, self.protection, tls));
+        }
         // What came with the reply would be taken for replies over TLS.
         if let Err(failure) = asked.and_then(|_| match self.replies.is_empty() {
             true => Ok(()),
@@ -365,21 +414,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientSession<S> {
         let Wire::Plain(stream) = self.wire else {
             return Err(NotOpened::new(Failure::Malformed, self.protection));
         };
-        let failed = || {
+        let failed = |tls| {
             let offered = versions_offered_to_mail_servers();
             let offered = offered.into_iter().map(str::to_owned).collect();
-            NotOpened::new(Failure::Tls, Protection::Failed { offered })
+            NotOpened::without_tls(Failure::Tls, Protection::Failed { offered }, tls)
         };
+        let invalid = |reason| TlsFailure::new(TlsFailureKind::ValidationFailure, reason);
         let check = &opening.transport.certificate;
         let connecting = opening
             .tls
             .connect_to_mail_server(check, opening.server.as_str(), stream);
-        let stream = match deadline.within(OUTBOUND_REPLY_TIMEOUT, connecting).await {
-            Some(Ok(stream)) => stream,
-            Some(Err(_)) | None => return Err(failed()),
+        let connected = deadline.within(OUTBOUND_REPLY_TIMEOUT, connecting).await;
+        let MailStream { stream, refused } = match connected {
+            Some(Ok(connected)) => connected,
+            Some(Err(error)) => return Err(failed(tls_failure(&error))),
+            None => return Err(failed(invalid("the handshake took too long"))),
         };
         let Some(negotiated) = Negotiated::of_client(&stream) else {
-            return Err(failed());
+            return Err(failed(invalid("the handshake is not over")));
         };
         let mut session = Self {
             wire: Wire::Tls(Box::new(stream)),
@@ -388,17 +440,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientSession<S> {
                 version: negotiated.version.to_owned(),
                 group: negotiated.group.map(str::to_owned),
             },
+            shortfall: refused.as_ref().map(tls_failure),
             ..self
         };
         match session.hello(opening, deadline).await {
             Ok(_) => Ok(session),
-            Err(failure) => Err(NotOpened::new(failure, session.protection)),
+            Err(failure) => Err(Box::new(NotOpened {
+                failure,
+                protection: session.protection,
+                tls: session.shortfall,
+            })),
         }
     }
 
     /// How the connection is protected.
     pub fn protection(&self) -> &Protection {
         &self.protection
+    }
+
+    /// What a policy in the mode `testing` has recorded of it.
+    pub(super) fn shortfall(&self) -> Option<&TlsFailure> {
+        self.shortfall.as_ref()
     }
 
     fn offers(&self, extension: u32) -> bool {

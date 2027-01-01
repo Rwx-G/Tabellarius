@@ -2638,6 +2638,7 @@ dependencies = [
  "tabellarius-delivery",
  "tabellarius-directory",
  "tabellarius-dns",
+ "tabellarius-fetch",
  "tabellarius-identity",
  "tabellarius-mime",
  "tabellarius-queue",

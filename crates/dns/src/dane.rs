@@ -124,7 +124,8 @@ fn tlsa_owner(base: &Name, port: u16) -> Result<Name, ProtoError> {
         .prepend_label(format!("_{port}"))
 }
 
-fn text(name: &Name) -> String {
+/// `name` in ASCII and lowercase, without a final dot.
+pub(crate) fn text(name: &Name) -> String {
     let mut name = name.to_lowercase();
     name.set_fqdn(false);
     name.to_ascii()

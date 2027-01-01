@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 #[path = "support/certificate.rs"]
+#[expect(dead_code, reason = "the tests of the server use the rest")]
 mod certificate;
 #[path = "../../types/tests/support/memory.rs"]
 mod memory;
@@ -22,22 +23,29 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use memory::private_memory;
-use peers::{END, Gate, MAIL_HOST, Net, Peer, Say, message, name, nobody_signs, registry, works};
-use tabellarius_dns::rdata::MX;
-use tabellarius_dns::{Answer, Found, HostAddresses, RData};
+use peers::{
+    END, Gate, MAIL_HOST, Net, Peer, Say, der, message, name, nobody_signs, registry, shows,
+};
+use tabellarius_crypto::sha256;
+use tabellarius_dns::rdata::{MX, TLSA};
+use tabellarius_dns::{Answer, Dane, Found, HostAddresses, RData, TlsaRecords, Undecided};
+use tabellarius_fetch::{
+    Failure, FailureKind, Found as Policy, KeepError, KeptPolicy, Policy as Document, PolicyId,
+};
 use tabellarius_queue::{OriginalRecipient, Outbound, TlsRequirement, submit};
 use tabellarius_smtp::outbound::{Delivery, Event, Network, Site, Sources};
 use tabellarius_store::test_families::test_master_keys;
 use tabellarius_store::{DatabaseName, PausePoint, Store};
-use tabellarius_tls::{ClientTls, PolicyText};
+use tabellarius_tls::{ClientTls, PolicyText, TrustAnchors, TrustAnchorsError};
 use tabellarius_types::actor::{Actor, Principal};
 use tabellarius_types::dkim::DkimKeyType;
 use tabellarius_types::host::DomainName;
 use tabellarius_types::limits::{
-    DKIM_SIGNATURE_MAX_BYTES, GLIBC_MALLOC_ARENAS, OUTBOUND_ANSWER_TEXT_MAX_BYTES,
-    OUTBOUND_ATTEMPT_ROWS_BYTES, OUTBOUND_RECIPIENTS_MAX, OUTBOUND_SIGNING_BYTES,
-    OUTBOUND_SIGNINGS_MAX, OUTBOUND_SPOOL_MEMORY_PER_MESSAGE_BYTES, OUTBOUND_TRANSACTION_BYTES,
-    OUTBOUND_TRANSACTIONS_BYTES, OUTBOUND_TRANSACTIONS_MAX,
+    DKIM_SIGNATURE_MAX_BYTES, DNS_ANSWER_MAX_BYTES, DNS_ANSWER_RECORDS_MAX, GLIBC_MALLOC_ARENAS,
+    MTA_STS_FAILURE_MAX_CHARS, OUTBOUND_ANSWER_TEXT_MAX_BYTES, OUTBOUND_ATTEMPT_ROWS_BYTES,
+    OUTBOUND_RECIPIENTS_MAX, OUTBOUND_SIGNING_BYTES, OUTBOUND_SIGNINGS_MAX,
+    OUTBOUND_SPOOL_MEMORY_PER_MESSAGE_BYTES, OUTBOUND_TRANSACTION_BYTES,
+    OUTBOUND_TRANSACTIONS_BYTES, OUTBOUND_TRANSACTIONS_MAX, TRUST_ANCHORS_BYTES,
 };
 use tabellarius_types::{Clock, SystemClock};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
@@ -51,7 +59,8 @@ const TAKES_ALL: &str = "TABELLARIUS_OUTBOUND_MEMORY_TAKES_ALL";
 const QUEUES: &str = "queues";
 const SERVES: &str = "serves";
 const MEASURES: &str = "measures";
-/// What the servers print before their ports, and for each message that waits
+/// What the servers print before their ports and the digest of their certificate,
+/// and for each message that waits
 /// for its last reply.
 const PORTS: &str = "ports ";
 const HELD: &str = "a message is held";
@@ -76,19 +85,45 @@ const SERVERS: [(u16, IpAddr); 2] = [
 /// Reads at once, more than the store has connections for.
 const READS: usize = 64;
 
-struct ToTheServers([SocketAddr; 2]);
+/// Where the servers are, and the TLSA records of each.
+struct ToTheServers([SocketAddr; 2], Vec<TLSA>);
+
+/// As many records as an answer has, and as long: the last one vouches for the
+/// certificate with this `digest`, and the others could vouch for another.
+fn largest_records(digest: Vec<u8>) -> Vec<TLSA> {
+    // The name, which points at another one, the fixed fields of a record, and
+    // those of this type.
+    const BESIDE_THE_DATA: usize = 2 + 10 + 3;
+    let long = DNS_ANSWER_MAX_BYTES / DNS_ANSWER_RECORDS_MAX - BESIDE_THE_DATA;
+    let others = (1..DNS_ANSWER_RECORDS_MAX).map(|number| {
+        let data = vec![u8::try_from(number).expect("few"); long];
+        TLSA::new(2.into(), 1.into(), 0.into(), data)
+    });
+    let matching = TLSA::new(3.into(), 0.into(), 1.into(), digest);
+    others.chain([matching]).collect()
+}
 
 impl Network for ToTheServers {
     type Stream = TcpStream;
 
     async fn ready(&self) {}
 
-    async fn servers_of(&self, domain: &DomainName) -> Answer {
+    async fn servers_of(&self, domain: &DomainName) -> (Answer, String) {
         let records = SERVERS.map(|(preference, _)| {
             let server = format!("mx{preference}.{domain}.");
             RData::MX(MX::new(preference, server.parse().expect("a name")))
         });
-        Answer::Insecure(Found::Records(records.into_iter().collect()))
+        let found = Found::Records(records.into_iter().collect());
+        (Answer::Insecure(found), domain.to_string())
+    }
+
+    async fn dane(&self, host: &DomainName) -> Result<Dane, Undecided> {
+        // Each row has the longest text there is of them, and each connection
+        // holds them all.
+        Ok(Dane::Applies(TlsaRecords {
+            base: host.to_string(),
+            records: self.1.clone(),
+        }))
     }
 
     async fn addresses_of(&self, host: &DomainName) -> HostAddresses {
@@ -100,6 +135,30 @@ impl Network for ToTheServers {
             found: vec![server.1],
             missing: None,
         }
+    }
+
+    async fn policy_of(&self, _: &DomainName) -> Result<Arc<Policy>, KeepError> {
+        // One that is tested, so that the records are applied, and has a reason
+        // as long as it gets in each row.
+        let text = b"version: STSv1\nmode: testing\nmx: mx.example.org\nmax_age: 86400\n";
+        let reason = "\u{1f980}".repeat(MTA_STS_FAILURE_MAX_CHARS);
+        Ok(Arc::new(Policy {
+            policy: Some(KeptPolicy {
+                id: PolicyId::parse(&"a".repeat(32)).expect("an id"),
+                policy: Document::parse(text).expect("a policy"),
+                fetched_at_unix_ms: SystemClock.now_unix_ms(),
+            }),
+            failure: Some(Failure {
+                kind: FailureKind::Fetch,
+                reason,
+            }),
+            not_kept: None,
+            unread: None,
+        }))
+    }
+
+    async fn authorities(&self) -> Result<TrustAnchors, TrustAnchorsError> {
+        Err(TrustAnchorsError::NoBundle(Vec::new()))
     }
 
     fn is_own(&self, _: IpAddr) -> bool {
@@ -153,25 +212,24 @@ async fn serve_mail(root: &Path) {
     let long = "a".repeat(OUTBOUND_ANSWER_TEXT_MAX_BYTES);
     let (later, never) = (format!("451 4.2.1 {long}"), format!("550 5.1.1 {long}"));
     let offers = ["PIPELINING", "SIZE", "8BITMIME", "DSN"];
+    let (tls, pem) = shows("mx.example.org", |_| ());
     let puts_off = Peer::new(&offers)
-        .with(works())
+        .with(tls.clone())
         .but(move |line| match line {
             "RSET" => Some(Say::Close),
             line if line.starts_with("RCPT") => Some(Say::Reply(later.clone())),
             _ => None,
         });
-    let holds = Peer::new(&offers)
-        .with(works())
-        .but(move |line| match line {
-            END => {
-                println!("{HELD}");
-                Some(Say::Once(gate.clone(), last.clone()))
-            }
-            line if line.starts_with("RCPT") && !takes_all && !line.contains("<0r") => {
-                Some(Say::Reply(never.clone()))
-            }
-            _ => None,
-        });
+    let holds = Peer::new(&offers).with(tls).but(move |line| match line {
+        END => {
+            println!("{HELD}");
+            Some(Say::Once(gate.clone(), last.clone()))
+        }
+        line if line.starts_with("RCPT") && !takes_all && !line.contains("<0r") => {
+            Some(Say::Reply(never.clone()))
+        }
+        _ => None,
+    });
     let net = Net::default();
     let mut ports = Vec::new();
     for peer in [puts_off, holds] {
@@ -192,7 +250,8 @@ async fn serve_mail(root: &Path) {
             }
         });
     }
-    println!("\n{PORTS}{}", ports.join(" "));
+    let digest = sha256(&der(&pem)).map(|byte| byte.to_string());
+    println!("\n{PORTS}{} {}", ports.join(" "), digest.join(" "));
     std::future::pending::<()>().await;
 }
 
@@ -311,8 +370,11 @@ async fn measure(root: &Path) {
         .expect("the ports");
     let ports: Vec<u16> = ports
         .split(' ')
-        .map(|port| port.parse().expect("a port"))
+        .map(|number| number.parse().expect("a number"))
         .collect();
+    let digest = ports[2..].iter().map(|&byte| byte.try_into());
+    let digest: Result<Vec<u8>, _> = digest.collect();
+    let records = largest_records(digest.expect("bytes"));
     let servers_at = [ports[0], ports[1]].map(|port| (Ipv4Addr::LOCALHOST, port).into());
 
     let store = open(root).await;
@@ -328,7 +390,7 @@ async fn measure(root: &Path) {
         Arc::clone(&outbound),
         Arc::clone(&clock_of_all),
         ClientTls::new(Arc::new(PolicyText::default), clock_of_all),
-        ToTheServers(servers_at),
+        ToTheServers(servers_at, records),
         Site {
             mail_host: name(MAIL_HOST),
             is_on: Box::new(|| true),
@@ -387,6 +449,7 @@ async fn measure(root: &Path) {
             * (OUTBOUND_TRANSACTION_BYTES + of_the_signatures + of_the_spool)
             + OUTBOUND_ATTEMPT_ROWS_BYTES as u64
             + OUTBOUND_SIGNINGS_MAX as u64 * OUTBOUND_SIGNING_BYTES
+            + TRUST_ANCHORS_BYTES
     );
     store.release_pause(PausePoint::WriterCommit).expect("open");
     while results.load(Ordering::Relaxed) != OUTBOUND_TRANSACTIONS_MAX * OUTBOUND_RECIPIENTS_MAX {

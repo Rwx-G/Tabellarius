@@ -7,6 +7,7 @@ mod bodies;
 mod failure_classes;
 mod outbound;
 mod outcomes;
+mod policies;
 mod sending_counts;
 
 use std::io::Cursor;

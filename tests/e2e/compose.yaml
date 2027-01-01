@@ -45,13 +45,24 @@ networks:
     ipam:
       config:
         - subnet: 198.51.100.0/24
+  # Where the MTA-STS policies are: the server asks for a URL at an address of
+  # the Internet alone, and takes none of a range of the documentation. Nobody
+  # was given this part of it.
+  policies:
+    internal: true
+    enable_ipv6: true
+    ipam:
+      config:
+        - subnet: 3000:0:0:1::/64
 
 volumes:
   # The DS and DNSKEY records of the signed `test.` zone, written by knot:
   # the trust anchors of the resolver and of the signed-zone tests.
   anchors: {}
   # The certificate of the directory of pebble and the certification
-  # authority it comes from, made by the service `certificates`.
+  # authority it comes from, made by the service `certificates`, and those of
+  # the hosts of the MTA-STS policies and of the mail server they ask for, with
+  # its TLSA records, which knot reads.
   certs: {}
   # The log of the peer MTA, for the tests of the mail.
   peer-log: {}
@@ -71,6 +82,8 @@ services:
     volumes:
       - ./dns:/dns:ro
       - anchors:/anchors
+      # With the TLSA records of the certificates.
+      - certs:/certs:ro
     networks:
       e2e:
         ipv4_address: 10.253.53.53
@@ -193,6 +206,66 @@ services:
       abroad:
         ipv4_address: 198.51.100.126
 
+  # The same with a certificate of the authority of the harness, as a policy
+  # asks.
+  peer-mta-checked:
+    build: ./peer-mta
+    hostname: checked
+    profiles: ["mail", "runner"]
+    environment:
+      PEER_LOG: /var/log/peer/checked.log
+      PEER_CERT: /certs/mx.crt
+      PEER_KEY: /certs/mx.key
+    volumes:
+      - ./dns/resolv.conf:/etc/resolv.conf:ro
+      - peer-log:/var/log/peer
+      - certs:/certs:ro
+    networks:
+      e2e: {}
+      abroad:
+        ipv4_address: 198.51.100.127
+
+  # The hosts of the MTA-STS policies, each with one document for all its
+  # domains. `-HTTP` sends the file as it is, which has the header too.
+  policy-enforce: &policy-host
+    build:
+      context: ../..
+      dockerfile: tests/e2e/sut/Dockerfile
+      args:
+        CI_IMAGE: ${TABELLARIUS_CI_IMAGE:?start the harness through tests/e2e/run.sh}
+    init: true
+    profiles: ["mail", "runner"]
+    user: "0"
+    working_dir: /policies/enforce
+    command:
+      - openssl
+      - s_server
+      - -HTTP
+      - -accept
+      - "[::]:443"
+      - -cert
+      - /certs/policies.crt
+      - -key
+      - /certs/policies.key
+    volumes:
+      - ./policies:/policies:ro
+      - certs:/certs:ro
+    healthcheck:
+      test: ["CMD", "grep", "-q", ":01BB ", "/proc/net/tcp6"]
+      interval: 1s
+      timeout: 2s
+      retries: 60
+    networks:
+      policies:
+        ipv6_address: 3000:0:0:1::11
+
+  policy-testing:
+    <<: *policy-host
+    working_dir: /policies/testing
+    networks:
+      policies:
+        ipv6_address: 3000:0:0:1::12
+
   # Server under test: the release binary on the CI image. Until a
   # test needs it to serve, it prints its version and stays up idle.
   sut:
@@ -205,7 +278,8 @@ services:
     networks:
       - e2e
 
-  # The tests of the crates `dns` and `dnscheck` that ask the knot service.
+  # The tests of the crates `dns`, `dnscheck` and `smtp` that ask the knot
+  # service. Those of `smtp` send mail to a Postfix.
   signed-zone:
     build:
       context: ../..
@@ -220,11 +294,20 @@ services:
     volumes:
       - ./dns:/dns:ro
       - anchors:/anchors:ro
+      - certs:/etc/ssl/certs:ro
     depends_on:
       knot:
         condition: service_healthy
+      peer-mta-checked:
+        condition: service_healthy
+      policy-enforce:
+        condition: service_healthy
     networks:
-      - e2e
+      e2e: {}
+      abroad:
+        ipv4_address: 198.51.100.82
+      policies:
+        ipv6_address: 3000:0:0:1::82
 
   # The server under test at the address its names have in `test.`, trusting
   # the certification authority of the harness as that of its host.
@@ -294,7 +377,7 @@ services:
 
   # The tests that have the peer MTA relay mail to the server under test, at the
   # address of the mail exchanger of `letters.test`, where the server gets a
-  # certificate too, and those that have the server send mail to the two peers.
+  # certificate too, and those that have the server send mail to the three peers.
   # They start the server as another user, so they run as root.
   mail:
     build:
@@ -310,6 +393,7 @@ services:
       TABELLARIUS_E2E_PEER: 10.253.53.125:25
       TABELLARIUS_E2E_PEER_LOG: /var/log/peer/mail.log
       TABELLARIUS_E2E_PLAIN_LOG: /var/log/peer/plain.log
+      TABELLARIUS_E2E_CHECKED_LOG: /var/log/peer/checked.log
       TABELLARIUS_E2E_DKIM_LOG: /var/log/peer/dkim.log
     volumes:
       # What publishes a record.
@@ -324,6 +408,12 @@ services:
         condition: service_started
       peer-mta-plain:
         condition: service_healthy
+      peer-mta-checked:
+        condition: service_healthy
+      policy-enforce:
+        condition: service_healthy
+      policy-testing:
+        condition: service_healthy
     networks:
       e2e:
         ipv4_address: 10.253.53.81
@@ -335,6 +425,8 @@ services:
         ipv6_address: 2002:c000:200:2::81
       listed:
         ipv6_address: 2002:c000:200:3::81
+      policies:
+        ipv6_address: 3000:0:0:1::81
 
   # The Content origin the browsers open, with the messages of the tests of
   # `mime`, and how they get its URLs. It starts the server as another user, so

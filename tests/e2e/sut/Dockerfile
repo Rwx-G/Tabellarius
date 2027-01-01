@@ -1,6 +1,6 @@
 # Server under test of the e2e harness: the release binary on the CI image.
 # CI_IMAGE is the tag scripts/ci-image.sh prints; run.sh passes it. The
-# target `signed-zone` holds the tests of the crates `dns` and `dnscheck`
+# target `signed-zone` holds the tests of the crates `dns`, `dnscheck` and `smtp`
 # against the zones of the harness instead, and `mail` the server with the
 # tests of the binary that have the peer MTA send to it, and take its mail. The target
 # `host-files` is what docs/operations/interim-host.md copies to a host, and
@@ -39,7 +39,7 @@ FROM build AS build-signed-zone
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/work/target,sharing=locked \
     find . -path ./target -prune -o -type f -exec touch {} +; \
-    for package in dns dnscheck; do \
+    for package in dns dnscheck smtp; do \
       cargo test --release --locked -p "tabellarius-$package" --test signed_zone --no-run \
         --message-format=json > /tmp/messages.json \
       && cp "$(sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' /tmp/messages.json)" \
@@ -160,8 +160,8 @@ USER 10001
 
 FROM ${CI_IMAGE} AS signed-zone
 COPY --from=build-signed-zone /usr/local/bin/signed-zone-dns \
-    /usr/local/bin/signed-zone-dnscheck /usr/local/bin/
-CMD ["sh", "-c", "signed-zone-dns --ignored --nocapture && signed-zone-dnscheck --ignored --nocapture"]
+    /usr/local/bin/signed-zone-dnscheck /usr/local/bin/signed-zone-smtp /usr/local/bin/
+CMD ["sh", "-c", "signed-zone-dns --ignored --nocapture && signed-zone-dnscheck --ignored --nocapture && signed-zone-smtp --ignored --nocapture"]
 
 FROM ${CI_IMAGE}
 COPY --from=build /usr/local/bin/tabellarius /usr/local/bin/tabellarius

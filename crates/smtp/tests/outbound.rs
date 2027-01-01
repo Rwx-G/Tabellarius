@@ -4,8 +4,10 @@
 #![forbid(unsafe_code)]
 
 #[path = "support/certificate.rs"]
+#[expect(dead_code, reason = "the tests of the server use the rest")]
 mod certificate;
 mod logs;
+#[expect(dead_code, reason = "the tests of the policies use the rest")]
 mod peers;
 #[expect(dead_code, reason = "the tests of the server use the rest")]
 mod scratch;
@@ -27,11 +29,11 @@ use tabellarius_queue::{
     OwnCause, Protection, Returned, TlsRequirement,
 };
 use tabellarius_smtp::outbound::{
-    ClientSession, Deadline, Failure, Opening, Outgoing, Receiver, Sources, Transaction, Unsigned,
-    Verdict, decide,
+    ClientSession, Deadline, Failure, Opening, Outgoing, Receiver, Sources, Transaction, Transport,
+    Unsigned, Verdict,
 };
 use tabellarius_store::DatabaseName;
-use tabellarius_tls::{ClientTls, PolicyText, versions_offered_to_mail_servers};
+use tabellarius_tls::{CertificateCheck, ClientTls, PolicyText, versions_offered_to_mail_servers};
 use tabellarius_types::alert::NoAlerts;
 use tabellarius_types::limits::{
     OUTBOUND_ADDRESSES_PER_TRY_MAX, OUTBOUND_CONNECTIONS_PER_HOST_MAX, OUTBOUND_DOMAIN_PAUSE,
@@ -46,6 +48,12 @@ use tabellarius_types::{Clock, SystemClock};
 const TEXT: &str = "Subject: hello\r\n\r\nhello\r\n";
 /// What a server of today offers, but for TLS.
 const MODERN: &[&str] = &["PIPELINING", "SIZE 50000000", "8BITMIME", "SMTPUTF8", "DSN"];
+
+/// What a connection has to be when nobody asks for anything.
+const OPPORTUNISTIC: Transport = Transport {
+    allows_plaintext: true,
+    certificate: CertificateCheck::Nothing,
+};
 
 /// `message` as it leaves, when it is passed on for somebody else.
 async fn passed_on<'a>(stage: &Stage, message: Unsigned<'a>) -> Outgoing<'a> {
@@ -413,7 +421,8 @@ async fn a_server_that_turns_us_away_has_the_next_one_tried() {
                 Some(Answer::Reply(reply)) => (reply.command, reply.code),
                 other => panic!("{other:?}"),
             };
-            (attempt.tried, attempt.detail.address, code)
+            let address = attempt.detail.address.expect("it was connected to");
+            (attempt.tried, address, code)
         })
         .collect();
     assert_eq!(
@@ -1508,7 +1517,7 @@ async fn a_server_that_cannot_get_rid_of_its_replies_has_the_commands_in_parts()
     tokio::time::pause();
     let (ours, theirs) = tokio::io::duplex(OUTBOUND_PIECE_BYTES + 4_096);
     Net::default().answer(peer, None, None, theirs);
-    let transport = decide(TlsRequirement::Opportunistic);
+    let transport = OPPORTUNISTIC;
     let opening = Opening {
         mail_host: &name(MAIL_HOST),
         server: &name("mx.example.net"),
@@ -1537,7 +1546,7 @@ async fn session_with(
 ) -> Result<Transaction, Failure> {
     let peer = Peer::new(offers).but(move |line| line.starts_with(at).then(|| how.say()));
     let stream = Net::default().connect_to(peer, None, None);
-    let transport = decide(TlsRequirement::Opportunistic);
+    let transport = OPPORTUNISTIC;
     let tls = ClientTls::new(Arc::new(PolicyText::default), Arc::new(SystemClock));
     let opening = Opening {
         mail_host: &name(MAIL_HOST),
@@ -1619,7 +1628,7 @@ async fn a_server_that_goes_on_for_ever_is_left_after_an_hour() {
     tokio::time::pause();
     let begun = tokio::time::sleep(Duration::ZERO).deadline();
     let mut deadline = Deadline::start();
-    let transport = decide(TlsRequirement::Opportunistic);
+    let transport = OPPORTUNISTIC;
     let tls = ClientTls::new(Arc::new(PolicyText::default), Arc::new(SystemClock));
     let mut sessions = 0;
     // Each session alone is within its own times.
