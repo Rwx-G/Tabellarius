@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::num::NonZeroU64;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use serde::{Deserialize, Serialize};
 use tabellarius_audit::{Action, AuditFamily, Target};
@@ -11,6 +11,7 @@ use tabellarius_auth::{
     Admission, Auth, AuthFamily, AuthOp, CreateSendingCredentialError, NewSecret, OnIdentityStop,
     RevokeSendingCredentialError, RevokeSendingCredentials, SendingCredential, SendingIdentities,
 };
+use tabellarius_crypto::CryptoError;
 use tabellarius_directory::Changed;
 use tabellarius_store::{Batch, DatabaseName, OpFailure, Store, StoreError};
 use tabellarius_types::actor::{Actor, Origin};
@@ -18,9 +19,8 @@ use tabellarius_types::id::{AllocatedId, SendingCredentialId, SendingIdentityId}
 use tabellarius_types::sending::{
     AllowedSender, SendingIdentityName, SendingIdentityType, SendingLimits, SourceNetwork,
 };
-use tokio::sync::oneshot;
-use tokio::task::JoinSet;
 
+use crate::changes::Changes;
 use crate::load::{self, LoadError};
 use crate::ops::IDENTITIES;
 use crate::{
@@ -85,7 +85,7 @@ pub struct Replacement {
     pub limits: LimitsAsked,
 }
 
-/// Why no Sending identity was changed.
+/// Why nothing was changed.
 #[derive(Debug, thiserror::Error)]
 pub enum ChangeError {
     /// The change is refused.
@@ -98,6 +98,12 @@ pub enum ChangeError {
     /// What it stops is stopped until then.
     #[error("it is not known whether the change was stored: {0}")]
     Unknown(#[source] Box<StoreError>),
+    /// A stored row is refused by this build.
+    #[error("a stored DKIM key is refused: {0}")]
+    Row(String),
+    /// A DKIM key could not be made, or not be used.
+    #[error("the cryptographic library failed: {0}")]
+    Crypto(#[from] CryptoError),
     /// The task making the change died; whether it was committed is not known
     /// here.
     #[error("the change did not come to its end")]
@@ -132,8 +138,7 @@ pub enum CredentialError<E> {
 /// The Sending identities of a running server.
 pub struct Identities {
     state: Arc<State>,
-    /// The changes under way, each in a task of its own.
-    changes: Mutex<JoinSet<()>>,
+    changes: Changes,
 }
 
 struct State {
@@ -160,7 +165,7 @@ impl Identities {
                 turn: tokio::sync::Mutex::new(()),
                 on_stop: RwLock::default(),
             }),
-            changes: Mutex::default(),
+            changes: Changes::default(),
         })
     }
 
@@ -183,38 +188,39 @@ impl Identities {
         new: NewIdentity,
     ) -> Result<Arc<SendingIdentity>, ChangeError> {
         let (state, store) = (Arc::clone(&self.state), Arc::clone(store));
-        self.to_its_end(async move {
-            let _turn = state.turn.lock().await;
-            let id = next_id(&store).await?;
-            let identity = Arc::new(SendingIdentity {
-                name: new.name,
-                kind: new.kind,
-                is_suspended: false,
-                attributes: Attributes {
-                    senders: new.senders,
-                    sources: new.sources,
-                    limits: new.limits.over(SendingLimits::default()),
-                },
-                created_at_unix_ms: at_unix_ms,
-            });
-            let op = IdentityOp::Create(CreateIdentity {
-                id,
-                name: identity.name.clone(),
-                kind: identity.kind,
-                attributes: identity.attributes.clone(),
-                created_at_unix_ms: at_unix_ms,
-            });
-            let batch = Batch::new(actor, Origin::Administrator, at_unix_ms);
-            let action = Action::SendingIdentityCreate {
-                new: identity.described(),
-            };
-            let target = target(id, &identity);
-            let committed = commit(&store, batch, op, action, target).await;
-            state.settle(id, Some(Arc::clone(&identity)), committed)?;
-            Ok(identity)
-        })
-        .await
-        .unwrap_or(Err(ChangeError::Died))
+        self.changes
+            .to_its_end(async move {
+                let _turn = state.turn.lock().await;
+                let id = next_id(&store).await?;
+                let identity = Arc::new(SendingIdentity {
+                    name: new.name,
+                    kind: new.kind,
+                    is_suspended: false,
+                    attributes: Attributes {
+                        senders: new.senders,
+                        sources: new.sources,
+                        limits: new.limits.over(SendingLimits::default()),
+                    },
+                    created_at_unix_ms: at_unix_ms,
+                });
+                let op = IdentityOp::Create(CreateIdentity {
+                    id,
+                    name: identity.name.clone(),
+                    kind: identity.kind,
+                    attributes: identity.attributes.clone(),
+                    created_at_unix_ms: at_unix_ms,
+                });
+                let batch = Batch::new(actor, Origin::Administrator, at_unix_ms);
+                let action = Action::SendingIdentityCreate {
+                    new: identity.described(),
+                };
+                let target = target(id, &identity);
+                let committed = commit(&store, batch, op, action, target).await;
+                state.settle(id, Some(Arc::clone(&identity)), committed)?;
+                Ok(identity)
+            })
+            .await
+            .unwrap_or(Err(ChangeError::Died))
     }
 
     /// Replaces of the identity `name` what `replacement` has. Gives it as it
@@ -318,21 +324,22 @@ impl Identities {
         + 'static,
     ) -> Result<(Arc<SendingIdentity>, Changed), ChangeError> {
         let (state, store) = (Arc::clone(&self.state), Arc::clone(store));
-        self.to_its_end(async move {
-            let _turn = state.turn.lock().await;
-            let (id, before) = state.named(&name)?;
-            let (after, op, action) = decide(id, &before);
-            if after == *before {
-                return Ok((before, Changed::AsItWas));
-            }
-            let after = Arc::new(after);
-            let batch = Batch::new(by.actor, Origin::Administrator, by.at_unix_ms);
-            let committed = commit(&store, batch, op, action, target(id, &after)).await;
-            state.settle(id, Some(Arc::clone(&after)), committed)?;
-            Ok((after, Changed::Made))
-        })
-        .await
-        .unwrap_or(Err(ChangeError::Died))
+        self.changes
+            .to_its_end(async move {
+                let _turn = state.turn.lock().await;
+                let (id, before) = state.named(&name)?;
+                let (after, op, action) = decide(id, &before);
+                if after == *before {
+                    return Ok((before, Changed::AsItWas));
+                }
+                let after = Arc::new(after);
+                let batch = Batch::new(by.actor, Origin::Administrator, by.at_unix_ms);
+                let committed = commit(&store, batch, op, action, target(id, &after)).await;
+                state.settle(id, Some(Arc::clone(&after)), committed)?;
+                Ok((after, Changed::Made))
+            })
+            .await
+            .unwrap_or(Err(ChangeError::Died))
     }
 
     /// Deletes the identity `name` with all its credentials, in one batch. Its
@@ -345,21 +352,22 @@ impl Identities {
         name: SendingIdentityName,
     ) -> Result<(), ChangeError> {
         let (state, store) = (Arc::clone(&self.state), Arc::clone(store));
-        self.to_its_end(async move {
-            let _turn = state.turn.lock().await;
-            let (id, before) = state.named(&name)?;
-            let mut batch = Batch::new(actor, Origin::Administrator, at_unix_ms);
-            let credentials = RevokeSendingCredentials { identity: id };
-            batch.push::<AuthFamily>(AuthOp::RevokeSendingCredentials(credentials));
-            let action = Action::SendingIdentityDelete {
-                old: before.described(),
-            };
-            let op = IdentityOp::Delete(OfIdentity { id });
-            let committed = commit(&store, batch, op, action, target(id, &before)).await;
-            state.settle(id, None, committed)
-        })
-        .await
-        .unwrap_or(Err(ChangeError::Died))
+        self.changes
+            .to_its_end(async move {
+                let _turn = state.turn.lock().await;
+                let (id, before) = state.named(&name)?;
+                let mut batch = Batch::new(actor, Origin::Administrator, at_unix_ms);
+                let credentials = RevokeSendingCredentials { identity: id };
+                batch.push::<AuthFamily>(AuthOp::RevokeSendingCredentials(credentials));
+                let action = Action::SendingIdentityDelete {
+                    old: before.described(),
+                };
+                let op = IdentityOp::Delete(OfIdentity { id });
+                let committed = commit(&store, batch, op, action, target(id, &before)).await;
+                state.settle(id, None, committed)
+            })
+            .await
+            .unwrap_or(Err(ChangeError::Died))
     }
 
     /// Creates a credential of the identity `name`, which `auth` signs in with
@@ -374,16 +382,17 @@ impl Identities {
     ) -> Result<NewSecret<SendingCredentialId>, CredentialError<CreateSendingCredentialError>> {
         let (state, store) = (Arc::clone(&self.state), Arc::clone(store));
         let auth = Arc::clone(auth);
-        self.to_its_end(async move {
-            let _turn = state.turn.lock().await;
-            let (id, _) = state.named(&name).map_err(ChangeError::from)?;
-            let origin = Origin::Administrator;
-            auth.create_sending_credential(&store, id, name, &label, actor, origin)
-                .await
-                .map_err(CredentialError::Auth)
-        })
-        .await
-        .unwrap_or(Err(ChangeError::Died.into()))
+        self.changes
+            .to_its_end(async move {
+                let _turn = state.turn.lock().await;
+                let (id, _) = state.named(&name).map_err(ChangeError::from)?;
+                let origin = Origin::Administrator;
+                auth.create_sending_credential(&store, id, name, &label, actor, origin)
+                    .await
+                    .map_err(CredentialError::Auth)
+            })
+            .await
+            .unwrap_or(Err(ChangeError::Died.into()))
     }
 
     /// Revokes the credential `credential` of the identity `name`: the sessions
@@ -398,16 +407,17 @@ impl Identities {
     ) -> Result<(), CredentialError<RevokeSendingCredentialError>> {
         let (state, store) = (Arc::clone(&self.state), Arc::clone(store));
         let auth = Arc::clone(auth);
-        self.to_its_end(async move {
-            let _turn = state.turn.lock().await;
-            let (id, _) = state.named(&name).map_err(ChangeError::from)?;
-            let origin = Origin::Administrator;
-            auth.revoke_sending_credential(&store, id, name, credential, actor, origin)
-                .await
-                .map_err(CredentialError::Auth)
-        })
-        .await
-        .unwrap_or(Err(ChangeError::Died.into()))
+        self.changes
+            .to_its_end(async move {
+                let _turn = state.turn.lock().await;
+                let (id, _) = state.named(&name).map_err(ChangeError::from)?;
+                let origin = Origin::Administrator;
+                auth.revoke_sending_credential(&store, id, name, credential, actor, origin)
+                    .await
+                    .map_err(CredentialError::Auth)
+            })
+            .await
+            .unwrap_or(Err(ChangeError::Died.into()))
     }
 
     /// The credentials of the identity `name`, in the order they were created
@@ -422,34 +432,11 @@ impl Identities {
         Ok(auth.sending_credentials(store, id).await?)
     }
 
-    /// Runs `change` in a task, so that it goes on without its caller; none
-    /// when that task died.
-    async fn to_its_end<T: Send + 'static>(
-        &self,
-        change: impl Future<Output = T> + Send + 'static,
-    ) -> Option<T> {
-        let (answer, outcome) = oneshot::channel();
-        {
-            let mut changes = self.changes();
-            while changes.try_join_next().is_some() {}
-            changes.spawn(async move {
-                // The caller may be gone.
-                let _ = answer.send(change.await);
-            });
-        }
-        outcome.await.ok()
-    }
-
-    fn changes(&self) -> MutexGuard<'_, JoinSet<()>> {
-        self.changes.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     /// Waits for the changes whose caller went away. Afterwards nothing here
     /// holds the store, provided no caller is left to start another. The
     /// changes of credentials go on in [`Auth`], which is to finish after this.
     pub async fn finish(&self) {
-        let mut changes = std::mem::take(&mut *self.changes());
-        while changes.join_next().await.is_some() {}
+        self.changes.finish().await;
     }
 }
 

@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::num::NonZeroU64;
 
 use serde::{Deserialize, Serialize};
+use tabellarius_crypto::CryptoError;
 use tabellarius_directory::{Uses, is_hosted};
 use tabellarius_store::{
     CodecError, DatabaseKind, OpFamily, Prepare, StorageEffect, Table, TableLifecycle, Tx, TxError,
@@ -23,6 +24,12 @@ use tabellarius_types::limits::{
 use tabellarius_types::sending::{
     AllowedSender, InvalidSendingLimits, SendingIdentityName, SendingIdentityType, SendingLimits,
     SourceNetwork,
+};
+
+use crate::dkim_ops;
+use crate::dkim_ops::{
+    AddDkimKeys, ConfirmDkimKeys, DKIM_KEYS, DiscardDkimKeys, DkimKeyState, DkimRefusal, OfDomain,
+    PruneDkimKeys, SealDkimKey,
 };
 
 /// The Sending identities.
@@ -97,6 +104,9 @@ pub enum Refusal {
         /// The domain.
         domain: DomainName,
     },
+    /// A change of DKIM keys is refused.
+    #[error(transparent)]
+    Dkim(#[from] DkimRefusal),
 }
 
 /// Why an op of the family failed.
@@ -109,8 +119,11 @@ pub enum IdentityError {
     #[error(transparent)]
     Refused(#[from] Refusal),
     /// The change was decided on what is no longer so.
-    #[error("the Sending identities changed since this change was decided")]
+    #[error("what this change is about changed since it was decided")]
     Outdated,
+    /// The key generation an op names cannot exist.
+    #[error(transparent)]
+    Generation(#[from] CryptoError),
 }
 
 /// Creates a Sending identity.
@@ -157,9 +170,23 @@ pub enum IdentityOp {
     Resume(OfIdentity),
     /// Variant 5.
     Delete(OfIdentity),
+    /// Variant 6: keys that wait.
+    CreateDkimKeys(AddDkimKeys),
+    /// Variant 7: a key that signs at once.
+    ImportDkimKey(AddDkimKeys),
+    /// Variant 8.
+    ConfirmDkimKeys(ConfirmDkimKeys),
+    /// Variant 9.
+    DiscardDkimKeys(DiscardDkimKeys),
+    /// Variant 10.
+    SealDkimKey(SealDkimKey),
+    /// Variant 11.
+    PruneDkimKeys(PruneDkimKeys),
+    /// Variant 12.
+    DeleteDkimKeys(OfDomain),
 }
 
-/// The family owning the Sending identities (AD-4).
+/// The family owning the Sending identities and the DKIM keys (AD-4).
 pub struct IdentityFamily;
 
 const fn variant(number: u16, name: &'static str, storage: StorageEffect) -> Variant {
@@ -198,6 +225,13 @@ impl OpFamily for IdentityFamily {
         variant(3, "SuspendSendingIdentity", StorageEffect::DoesNotGrow),
         variant(4, "ResumeSendingIdentity", StorageEffect::DoesNotGrow),
         variant(5, "DeleteSendingIdentity", StorageEffect::DoesNotGrow),
+        variant(6, "CreateDkimKeys", StorageEffect::Grows),
+        variant(7, "ImportDkimKey", StorageEffect::Grows),
+        variant(8, "ConfirmDkimKeys", StorageEffect::DoesNotGrow),
+        variant(9, "DiscardDkimKeys", StorageEffect::DoesNotGrow),
+        variant(10, "SealDkimKey", StorageEffect::DoesNotGrow),
+        variant(11, "PruneDkimKeys", StorageEffect::DoesNotGrow),
+        variant(12, "DeleteDkimKeys", StorageEffect::DoesNotGrow),
     ];
     const TABLES: &'static [Table] = &[
         Table {
@@ -241,6 +275,7 @@ impl OpFamily for IdentityFamily {
                      ) STRICT, WITHOUT ROWID;",
             keyed_hash: None,
         },
+        DKIM_KEYS,
     ];
     const LIFECYCLE: &'static [TableLifecycle] = &[
         lifecycle(
@@ -255,6 +290,7 @@ impl OpFamily for IdentityFamily {
             SOURCES,
             "the ops that created or changed a Sending identity, with each address and network it could sign in from",
         ),
+        dkim_ops::LIFECYCLE,
     ];
 
     type Op = IdentityOp;
@@ -267,6 +303,13 @@ impl OpFamily for IdentityFamily {
             IdentityOp::Suspend(_) => 3,
             IdentityOp::Resume(_) => 4,
             IdentityOp::Delete(_) => 5,
+            IdentityOp::CreateDkimKeys(_) => 6,
+            IdentityOp::ImportDkimKey(_) => 7,
+            IdentityOp::ConfirmDkimKeys(_) => 8,
+            IdentityOp::DiscardDkimKeys(_) => 9,
+            IdentityOp::SealDkimKey(_) => 10,
+            IdentityOp::PruneDkimKeys(_) => 11,
+            IdentityOp::DeleteDkimKeys(_) => 12,
         }
     }
 
@@ -277,6 +320,14 @@ impl OpFamily for IdentityFamily {
             IdentityOp::Suspend(payload)
             | IdentityOp::Resume(payload)
             | IdentityOp::Delete(payload) => encode_payload(payload),
+            IdentityOp::CreateDkimKeys(payload) | IdentityOp::ImportDkimKey(payload) => {
+                encode_payload(payload)
+            }
+            IdentityOp::ConfirmDkimKeys(payload) => encode_payload(payload),
+            IdentityOp::DiscardDkimKeys(payload) => encode_payload(payload),
+            IdentityOp::SealDkimKey(payload) => encode_payload(payload),
+            IdentityOp::PruneDkimKeys(payload) => encode_payload(payload),
+            IdentityOp::DeleteDkimKeys(payload) => encode_payload(payload),
         }
     }
 
@@ -287,6 +338,13 @@ impl OpFamily for IdentityFamily {
             (3, 1) => decode_payload(payload).map(IdentityOp::Suspend),
             (4, 1) => decode_payload(payload).map(IdentityOp::Resume),
             (5, 1) => decode_payload(payload).map(IdentityOp::Delete),
+            (6, 1) => decode_payload(payload).map(IdentityOp::CreateDkimKeys),
+            (7, 1) => decode_payload(payload).map(IdentityOp::ImportDkimKey),
+            (8, 1) => decode_payload(payload).map(IdentityOp::ConfirmDkimKeys),
+            (9, 1) => decode_payload(payload).map(IdentityOp::DiscardDkimKeys),
+            (10, 1) => decode_payload(payload).map(IdentityOp::SealDkimKey),
+            (11, 1) => decode_payload(payload).map(IdentityOp::PruneDkimKeys),
+            (12, 1) => decode_payload(payload).map(IdentityOp::DeleteDkimKeys),
             _ => Err(CodecError::UnknownVariant { variant, version }),
         }
     }
@@ -323,6 +381,12 @@ impl OpFamily for IdentityFamily {
             IdentityOp::Suspend(of) | IdentityOp::Resume(of) | IdentityOp::Delete(of) => {
                 check_is_there(prepare, of.id)?;
             }
+            IdentityOp::CreateDkimKeys(add) => add.check(prepare, DkimKeyState::Waiting)?,
+            IdentityOp::ImportDkimKey(add) => add.check(prepare, DkimKeyState::Signing)?,
+            IdentityOp::ConfirmDkimKeys(confirm) => confirm.check(prepare)?,
+            IdentityOp::DiscardDkimKeys(discard) => discard.check(prepare)?,
+            IdentityOp::SealDkimKey(seal) => seal.check(prepare)?,
+            IdentityOp::PruneDkimKeys(_) | IdentityOp::DeleteDkimKeys(_) => {}
         }
         Ok(op)
     }
@@ -378,6 +442,13 @@ impl OpFamily for IdentityFamily {
                     [number(of.id)],
                 )?;
             }
+            IdentityOp::CreateDkimKeys(add) => add.apply(tx, DkimKeyState::Waiting)?,
+            IdentityOp::ImportDkimKey(add) => add.apply(tx, DkimKeyState::Signing)?,
+            IdentityOp::ConfirmDkimKeys(confirm) => confirm.apply(tx)?,
+            IdentityOp::DiscardDkimKeys(discard) => discard.apply(tx)?,
+            IdentityOp::SealDkimKey(seal) => seal.apply(tx)?,
+            IdentityOp::PruneDkimKeys(prune) => prune.apply(tx)?,
+            IdentityOp::DeleteDkimKeys(of) => of.apply(tx)?,
         }
         Ok(())
     }
@@ -418,6 +489,7 @@ impl OpFamily for IdentityFamily {
             IdentityOp::Resume(of),
             IdentityOp::Delete(of),
         ]);
+        samples.extend(dkim_ops::golden_samples());
         samples
     }
 }

@@ -18,6 +18,7 @@ use tabellarius_types::mta_sts::MtaStsMode;
 
 use crate::accounts::{self, ACCOUNT_SUMMARY_MAX_BYTES, AccountSummary};
 use crate::aliases;
+use crate::dkim;
 use crate::failure::{Refused, store_failure};
 use crate::page::page_start;
 use crate::principal::actor;
@@ -273,7 +274,7 @@ fn verification(domain: &DomainName, report: Report) -> DomainVerification {
 
 /// The name `text` spells, or the answer that says why it is none; `what`
 /// tells it from the other names of the request.
-fn typed(what: &str, text: &str) -> Result<DomainName, Refused> {
+pub(crate) fn typed(what: &str, text: &str) -> Result<DomainName, Refused> {
     DomainName::parse_typed(text).map_err(|rule| {
         Refused::because(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -406,6 +407,9 @@ pub(crate) async fn remove(
             domain.clone(),
         )
         .await;
+    if changed.is_ok() {
+        dkim::forget_removed(&admin).await;
+    }
     Ok(answer(changed, &domain))
 }
 

@@ -2521,11 +2521,13 @@ dependencies = [
  "serde",
  "tabellarius-audit",
  "tabellarius-auth",
+ "tabellarius-crypto",
  "tabellarius-directory",
  "tabellarius-store",
  "tabellarius-types",
  "thiserror",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

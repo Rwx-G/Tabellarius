@@ -537,8 +537,10 @@ pub const WRITER_TASK_BYTES: u64 = 32 * KIB;
 /// configuration, and what the skeleton lacks (logging, metrics registry,
 /// settings handles, directory and spam tables). S4 measured the skeleton
 /// at 0.4 MiB; the rest is a share for the real binary, less what
-/// [`FETCHES_BYTES`] and [`SENDING_IDENTITIES_BYTES`] took of it.
-pub const PROCESS_BASELINE_BYTES: u64 = 8 * MIB - FETCHES_BYTES - SENDING_IDENTITIES_BYTES;
+/// [`FETCHES_BYTES`], [`SENDING_IDENTITIES_BYTES`] and [`DKIM_OPEN_KEYS_BYTES`]
+/// took of it.
+pub const PROCESS_BASELINE_BYTES: u64 =
+    8 * MIB - FETCHES_BYTES - SENDING_IDENTITIES_BYTES - DKIM_OPEN_KEYS_BYTES;
 
 /// All `moka` caches together, but the resolver's
 /// ([`DNS_CACHE_BYTES`]). A share, not measured by S4 (none): whoever brings the
@@ -752,6 +754,42 @@ pub const DKIM_RECORD_TOLD_MAX_CHARS: usize = 400;
 /// The nameservers told one by one about the record of a DKIM key they lack:
 /// all that are asked, when their addresses agree.
 pub const DKIM_RECORD_SERVERS_TOLD_MAX: usize = DNS_AUTHORITATIVE_SERVERS_MAX;
+
+/// How long the record of a retired DKIM key stays published: a message the key
+/// signed may wait that long in the queue of a relay before its receiver looks
+/// the record up.
+pub const DKIM_RETIRED_RECORD_KEPT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// The retired DKIM keys of one domain. An initial value: a rotation retires
+/// one of each type, and nobody rotates every day.
+pub const DKIM_RETIRED_KEYS_MAX: usize = 8;
+
+/// The DKIM keys of one domain: each type has one that waits and one that signs
+/// at most.
+pub const DKIM_KEYS_PER_DOMAIN_MAX: usize =
+    DKIM_RETIRED_KEYS_MAX + 2 * crate::dkim::DkimKeyType::ALL.len();
+
+/// The Hosted domains in one page of the list of their DKIM keys. A page fits
+/// in [`ADMIN_REPLY_MAX_BYTES`] whatever the keys, which the crate `admin`
+/// checks where it writes one.
+pub const DKIM_DOMAINS_PER_PAGE_MAX: usize = 16;
+
+/// The domains whose signing keys stay open in memory, those that sent last;
+/// the keys of another are read from the store and opened when it sends. An
+/// initial value, not measured.
+pub const DKIM_OPEN_DOMAINS_MAX: usize = 8;
+
+/// What one open DKIM key takes, one of [`DKIM_RSA_BITS_MAX`] bits that has
+/// signed: a test of `crypto` holds it to that.
+pub const DKIM_OPEN_KEY_BYTES: u64 = 16 * KIB;
+
+/// The DKIM keys open in memory, those of the domain that is opened next
+/// included. Taken from [`PROCESS_BASELINE_BYTES`]. Keys that have to make room
+/// while a message is signed with them last until then: whoever signs counts
+/// them, those of one domain for each message signed at once.
+pub const DKIM_OPEN_KEYS_BYTES: u64 = ((DKIM_OPEN_DOMAINS_MAX + 1)
+    * crate::dkim::DkimKeyType::ALL.len()) as u64
+    * DKIM_OPEN_KEY_BYTES;
 
 /// The ARC sets of one message (RFC 8617, section 4.2.1). A chain of more
 /// does not verify.
@@ -4710,6 +4748,7 @@ pub const MEMORY_BUDGET: &[BudgetLine] = &[
     ),
     line("limiter of the sign-ins", SIGN_IN_LIMITER_BYTES as u64),
     line("Sending identities", SENDING_IDENTITIES_BYTES),
+    line("open DKIM keys", DKIM_OPEN_KEYS_BYTES),
     line("certificates in use", CERTIFICATES_BYTES),
     line(
         "selected mailboxes",

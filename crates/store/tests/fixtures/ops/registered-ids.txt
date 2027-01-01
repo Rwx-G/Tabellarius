@@ -116,3 +116,10 @@
 14 identity 3 SuspendSendingIdentity does-not-grow
 14 identity 4 ResumeSendingIdentity does-not-grow
 14 identity 5 DeleteSendingIdentity does-not-grow
+14 identity 6 CreateDkimKeys grows
+14 identity 7 ImportDkimKey grows
+14 identity 8 ConfirmDkimKeys does-not-grow
+14 identity 9 DiscardDkimKeys does-not-grow
+14 identity 10 SealDkimKey does-not-grow
+14 identity 11 PruneDkimKeys does-not-grow
+14 identity 12 DeleteDkimKeys does-not-grow

@@ -3145,6 +3145,141 @@ fn a_sending_identity_outlives_a_restart_and_its_secrets_are_nowhere() {
     }
 }
 
+/// The states `show` has, and the value of each record.
+fn dkim_keys(site: &Site) -> Vec<(String, String)> {
+    let shown = site.administer(&["dkim", "show", DOMAIN]);
+    let lines = |name: &str| {
+        let lines = shown.lines().filter_map(|line| line.strip_prefix(name));
+        lines.map(str::to_owned).collect::<Vec<_>>()
+    };
+    let (states, values) = (lines("  state    "), lines("  value    "));
+    assert_eq!(states.len(), values.len(), "{shown}");
+    states.into_iter().zip(values).collect()
+}
+
+/// The server is killed at one moment after another of a confirmation: the old
+/// keys sign or the new ones, and no private key is in clear anywhere.
+#[test]
+fn a_domain_signs_whenever_a_confirmation_is_cut_short() {
+    let site = Site::new();
+    let mut server = site.serve();
+    server.wait_ready();
+    site.administer(&["domain", "add", DOMAIN]);
+    assert!(
+        site.administer(&["dkim", "show"])
+            .contains("has no DKIM key")
+    );
+    let made = site.administer(&["dkim", "create", DOMAIN]);
+    assert!(
+        made.contains(&format!("admin dkim confirm {DOMAIN}`")),
+        "{made}"
+    );
+    let waiting = dkim_keys(&site);
+    assert_eq!(waiting.len(), 2);
+    for (state, value) in &waiting {
+        assert_eq!(state, "waiting");
+        // The strings of the line to paste join into the value.
+        let line = made.lines().find_map(|line| {
+            let (_, text) = line.split_once("IN TXT \"")?;
+            let joined = text.strip_suffix('"')?.replace("\" \"", "");
+            (joined == *value).then_some(line)
+        });
+        assert!(line.is_some(), "{made}");
+    }
+    let again = site.administer(&["dkim", "create", DOMAIN]);
+    assert!(
+        again.contains(&format!("admin dkim rotate {DOMAIN}`")),
+        "{again}"
+    );
+    let confirm = ["dkim", "confirm", DOMAIN];
+    let refused = site.administer_refused(&confirm);
+    assert!(
+        refused.contains("the DKIM keys were not changed"),
+        "{refused}"
+    );
+    assert_eq!(dkim_keys(&site), waiting, "no nameserver answers");
+    let unchecked = [&confirm[..], &["--unchecked", "--reason", "split DNS"]].concat();
+    site.administer(&unchecked);
+
+    let signing = |site: &Site| {
+        let keys = dkim_keys(site).into_iter();
+        keys.filter_map(|(state, value)| (state == "signing").then_some(value))
+            .collect::<Vec<_>>()
+    };
+    let mut log = String::new();
+    let mut changed = Vec::new();
+    let cuts = [None].into_iter().chain((0..60).step_by(20).map(Some));
+    for cut in cuts {
+        let old = signing(&site);
+        site.administer(&["dkim", "rotate", DOMAIN]);
+        if cut.is_none() {
+            server.signal(Signal::STOP);
+        }
+        let mut confirming = site
+            .command(harness::server_binary(), SERVICE_UID)
+            .args(["admin", "dkim"])
+            .args(&unchecked[1..])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("started");
+        std::thread::sleep(Duration::from_millis(cut.unwrap_or(0)));
+        server.signal(Signal::KILL);
+        log.push_str(&server.wait_exit().1);
+        confirming.wait().expect("ended");
+        server = site.serve();
+        server.wait_ready();
+        let now = signing(&site);
+        assert_eq!(now.len(), 2, "{cut:?}");
+        let kept = now.iter().filter(|value| old.contains(value)).count();
+        assert!(kept == 0 || kept == 2, "{cut:?}: one of each");
+        changed.push(kept == 0);
+        if kept == 2 {
+            site.administer(&["dkim", "discard", DOMAIN]);
+        }
+    }
+    assert_eq!(changed.first(), Some(&false), "it did not happen");
+
+    let shown = site.administer(&["dkim", "show"]);
+    site.administer(&["domain", "remove", DOMAIN]);
+    site.administer(&["domain", "add", DOMAIN]);
+    assert!(
+        site.administer(&["dkim", "show"])
+            .contains("has no DKIM key")
+    );
+    log.push_str(&server.stop());
+    let entries = stored(
+        &site,
+        "SELECT group_concat(concat_ws(' ', action, target, reason, new_value), ';')
+         FROM audit_entries",
+    );
+    assert!(entries.contains("split DNS"), "{entries}");
+    assert!(entries.contains("(rsa), records not checked"), "{entries}");
+    let rows = "SELECT CAST(count(*) AS TEXT) FROM dkim_keys";
+    assert_eq!(stored(&site, rows), "0");
+
+    // How the PKCS#8 form of a key goes on after its algorithm: a private key as
+    // an OCTET STRING, a public one as a BIT STRING.
+    const RSA: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01\x05\x00";
+    const ED25519: &[u8] = b"\x06\x03\x2b\x65\x70\x04\x22\x04\x20";
+    let global = decrypted(&site, DatabaseName::Global);
+    let holds = |bytes: &[u8], what: &[u8]| bytes.windows(what.len()).any(|found| found == what);
+    assert!(
+        holds(&global, &[RSA, b"\x03"].concat()),
+        "the search finds nothing"
+    );
+    for private in [&[RSA, b"\x04"].concat()[..], ED25519, b"PRIVATE KEY"] {
+        for searched in [
+            &global[..],
+            log.as_bytes(),
+            shown.as_bytes(),
+            entries.as_bytes(),
+        ] {
+            assert!(!holds(searched, private), "a private key is in clear");
+        }
+    }
+}
+
 /// When the server ends, beside a redemption.
 #[derive(Clone, Copy, Debug)]
 enum Cut {

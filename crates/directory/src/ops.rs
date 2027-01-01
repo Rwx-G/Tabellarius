@@ -478,10 +478,24 @@ fn hosted(prepare: &Prepare<'_>, domain: &DomainName) -> Result<Option<DomainId>
         [domain.as_str()],
         |row| row.get::<_, i64>(0),
     )?;
-    Ok(id
-        .and_then(|id| u64::try_from(id).ok())
-        .and_then(std::num::NonZeroU64::new)
-        .map(DomainId::from_allocated))
+    Ok(id.and_then(id_of))
+}
+
+/// The id a row has as `number`.
+pub(crate) fn id_of(number: i64) -> Option<DomainId> {
+    let number = std::num::NonZeroU64::new(u64::try_from(number).ok()?)?;
+    Some(DomainId::from_allocated(number))
+}
+
+/// Whether `id` is that of a Hosted domain, for the `prepare` of an op of
+/// another crate about what belongs to it: a domain that is added again has
+/// another id. No other op removes it before that one commits.
+pub fn is_hosted_still(prepare: &Prepare<'_>, id: DomainId) -> Result<bool, TxError> {
+    let found =
+        prepare.query_optional("SELECT 1 FROM domains WHERE id = ?1", [number(id)], |_| {
+            Ok(())
+        })?;
+    Ok(found.is_some())
 }
 
 /// Whether `domain` is a Hosted domain, for the `prepare` of an op of another

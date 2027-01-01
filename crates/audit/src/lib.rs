@@ -100,6 +100,7 @@ use std::fmt;
 use tabellarius_store::{Batch, DatabaseName, OpFailure, Store, StoreError};
 use tabellarius_types::actor::{Actor, Origin};
 use tabellarius_types::address::Address;
+use tabellarius_types::dkim::{DkimKeyType, Selector};
 use tabellarius_types::id::{
     AccountId, AliasId, AppPasswordId, SendingCredentialId, SendingIdentityId,
 };
@@ -132,6 +133,23 @@ pub struct AppPasswordNamed {
 impl fmt::Display for AppPasswordNamed {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "{} {}", self.id, self.scopes.join(", "))
+    }
+}
+
+/// A DKIM key as an entry names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DkimKeyNamed {
+    /// Its selector, which another key of the domain may have once it is
+    /// deleted.
+    pub selector: Selector,
+    /// Its type.
+    pub key_type: DkimKeyType,
+}
+
+/// `<selector> (<type>)`.
+impl fmt::Display for DkimKeyNamed {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{} ({})", self.selector, self.key_type)
     }
 }
 
@@ -379,6 +397,37 @@ pub enum Action {
         /// Which one.
         credential: SendingCredentialId,
     },
+    /// DKIM keys were made for a domain, which wait for their records.
+    DkimKeysCreate {
+        /// Which ones.
+        keys: Vec<DkimKeyNamed>,
+    },
+    /// DKIM keys were made to take the place of those of a domain, and wait for
+    /// their records.
+    DkimKeysRotate {
+        /// Which ones.
+        keys: Vec<DkimKeyNamed>,
+    },
+    /// The DKIM keys of a domain that waited sign from now on.
+    DkimKeysConfirm {
+        /// Those that signed before.
+        retired: Vec<DkimKeyNamed>,
+        /// Which ones.
+        keys: Vec<DkimKeyNamed>,
+        /// Whether their records were found right on every nameserver; else
+        /// nobody looked.
+        is_checked: bool,
+    },
+    /// The DKIM keys of a domain that waited were deleted.
+    DkimKeysDiscard {
+        /// Which ones.
+        keys: Vec<DkimKeyNamed>,
+    },
+    /// A DKIM key made elsewhere signs for a domain.
+    DkimKeyImport {
+        /// Which one.
+        key: DkimKeyNamed,
+    },
 }
 
 impl Action {
@@ -430,6 +479,11 @@ impl Action {
             Action::SendingIdentityDelete { .. } => "sending_identity.delete",
             Action::SendingCredentialCreate { .. } => "sending_identity.credential.create",
             Action::SendingCredentialRevoke { .. } => "sending_identity.credential.revoke",
+            Action::DkimKeysCreate { .. } => "domain.dkim.create",
+            Action::DkimKeysRotate { .. } => "domain.dkim.rotate",
+            Action::DkimKeysConfirm { .. } => "domain.dkim.confirm",
+            Action::DkimKeysDiscard { .. } => "domain.dkim.discard",
+            Action::DkimKeyImport { .. } => "domain.dkim.import",
         }
     }
 }

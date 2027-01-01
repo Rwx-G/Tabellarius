@@ -52,7 +52,10 @@ use tokio::task::JoinSet;
 pub use dkim::{DkimRecordLacking, PublishedDkim, dkim_records_lacking, published_dkim_through};
 pub use report::{Check, Dnssec, Outcome, RECORDS_NOT_VERIFIED, Report, Subject};
 /// What a [`Lookup`] answers with.
-pub use tabellarius_dns::{Absence, Answer, Found, RData, RecordType, rdata};
+pub use tabellarius_dns::{
+    Absence, Answer, DkimProbe, DkimRecordFound, Found, PublishedText, RData, RecordType,
+    ServerSays, ServerText, rdata,
+};
 
 /// The future of an [`Answer`].
 pub type Answering<'a> = Pin<Box<dyn Future<Output = Answer> + Send + 'a>>;

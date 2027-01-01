@@ -982,6 +982,54 @@ async fn an_entry_of_a_sending_identity_names_it_and_tells_when_it_opens_to_all(
 }
 
 #[tokio::test]
+async fn an_entry_of_dkim_keys_names_each_and_says_when_nobody_looked_for_the_records() {
+    let (_site, store) = Site::new("dkim").await;
+    let key = |selector, key_type| DkimKeyNamed {
+        selector: Selector::parse(selector).expect("a selector"),
+        key_type,
+    };
+    let old = || vec![key("old", DkimKeyType::Rsa)];
+    let new = || vec![key("e1", DkimKeyType::Ed25519), key("r1", DkimKeyType::Rsa)];
+    let confirm = |retired, is_checked| Action::DkimKeysConfirm {
+        retired,
+        keys: new(),
+        is_checked,
+    };
+    let both = "e1 (ed25519), r1 (rsa)";
+    let cases = [
+        (Action::DkimKeysCreate { keys: new() }, None, Some(both)),
+        (Action::DkimKeysRotate { keys: new() }, None, Some(both)),
+        (confirm(Vec::new(), true), None, Some(both)),
+        (
+            confirm(old(), false),
+            Some("old (rsa)"),
+            Some("e1 (ed25519), r1 (rsa), records not checked"),
+        ),
+        (Action::DkimKeysDiscard { keys: new() }, Some(both), None),
+        (
+            Action::DkimKeyImport {
+                key: key("Modoboa", DkimKeyType::Rsa),
+            },
+            None,
+            Some("Modoboa (rsa)"),
+        ),
+    ];
+    let mut expected = [Vec::new(), Vec::new()];
+    for (action, old, new) in cases {
+        for (told, value) in expected.iter_mut().zip([old, new]) {
+            told.push(value.map(str::to_owned));
+        }
+        let target = Target::Domain("example.org".to_owned());
+        let mut batch = Batch::new(Actor::new(Principal::System), Origin::System, 1);
+        batch.push::<AuditFamily>(entry(action, target));
+        let committed = store.submit(DatabaseName::Global, batch).await;
+        committed.expect("committed");
+    }
+    assert_eq!(column(&store, "old_value").await, expected[0]);
+    assert_eq!(column(&store, "new_value").await, expected[1]);
+}
+
+#[tokio::test]
 async fn a_rotation_of_the_server_key_leaves_the_chain_whole_and_the_old_key_live() {
     let (_site, store) = Site::new("rotation").await;
     record_settings(&store, 2).await;

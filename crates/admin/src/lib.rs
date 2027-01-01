@@ -19,6 +19,7 @@ mod app_passwords;
 mod audit;
 mod certificates;
 mod clock;
+mod dkim;
 mod domains;
 mod failure;
 mod labeling;
@@ -44,9 +45,9 @@ use axum::routing::{delete, get, post, put};
 use tabellarius_auth::Auth;
 use tabellarius_config::Settings;
 use tabellarius_directory::Directory;
-use tabellarius_dnscheck::Verifier;
+use tabellarius_dnscheck::{PublishedDkim, Verifier};
 use tabellarius_http::problem;
-use tabellarius_identity::Identities;
+use tabellarius_identity::{DkimKeys, Identities};
 use tabellarius_spam::learning::{Forget, LearningError};
 use tabellarius_spam::reputation::Reputation;
 use tabellarius_store::Store;
@@ -79,6 +80,9 @@ pub use certificates::{
     IssuanceState, NameLeftOut,
 };
 pub use clock::{ClockReset, ClockStatus};
+pub use dkim::{
+    DkimConfirmation, DkimKeyChange, DkimKeyList, DkimKeyPage, DkimKeyView, DkimRecordView,
+};
 pub use domains::{
     CheckOutcome, CheckSubject, DnssecState, DomainAddition, DomainCheck, DomainPage,
     DomainVerification, DomainView, MtaStsModeChange, MtaStsModeSet, NameAddition, NameView,
@@ -166,6 +170,27 @@ pub const POSTMASTER_SEGMENT: &str = "postmaster-account";
 /// The segment below a Hosted domain where a [`CatchAllChoice`] is put, and
 /// which a [`Removal`] deletes.
 pub const CATCH_ALL_SEGMENT: &str = "catch-all";
+
+/// The segment below a Hosted domain with its [`DkimKeyList`], where a
+/// [`DkimKeyChange`] that makes the keys it lacks is posted. Every change of its
+/// keys gives a [`DkimKeyList`] with those it was about.
+pub const DKIM_SEGMENT: &str = "dkim";
+
+/// The segment below the DKIM keys of a domain where a [`DkimKeyChange`] that
+/// makes new ones beside those that sign is posted.
+pub const DKIM_ROTATE_SEGMENT: &str = "rotate";
+
+/// The segment below the DKIM keys of a domain where a [`DkimConfirmation`] is
+/// posted, which has those that wait sign.
+pub const DKIM_CONFIRM_SEGMENT: &str = "confirm";
+
+/// The segment below the DKIM keys of a domain where a [`DkimKeyChange`] that
+/// deletes those that wait is posted.
+pub const DKIM_DISCARD_SEGMENT: &str = "discard";
+
+/// The path of the DKIM keys of every Hosted domain, one [`DkimKeyPage`] at a
+/// time, under [`API_PREFIX`].
+pub const DKIM_PATH: &str = "/dkim";
 
 /// The path of the Aliases, one [`AliasPage`] at a time, under
 /// [`API_PREFIX`], where an [`AliasAddition`] is posted. An Alias is one
@@ -289,6 +314,10 @@ pub struct Admin {
     pub directory: Arc<Directory>,
     /// The Sending identities `store` holds.
     pub identities: Arc<Identities>,
+    /// The DKIM keys of the Hosted domains `store` holds.
+    pub dkim: Arc<DkimKeys>,
+    /// Finds what each nameserver has where the record of a DKIM key belongs.
+    pub published_dkim: PublishedDkim,
     /// The credentials of these accounts and identities.
     pub auth: Arc<Auth>,
     /// Verifies the DNS records of a Hosted domain.
@@ -340,6 +369,7 @@ pub type ReputationServices =
 pub fn router(admin: Admin) -> Router {
     let domain = format!("{DOMAINS_PATH}/{{domain}}");
     let host_names = format!("{domain}/{HOST_NAMES_SEGMENT}");
+    let dkim = format!("{domain}/{DKIM_SEGMENT}");
     let account = format!("{ACCOUNTS_PATH}/{{address}}");
     let app_passwords = format!("{account}/{APP_PASSWORDS_SEGMENT}");
     let identity = format!("{SENDING_IDENTITIES_PATH}/{{name}}");
@@ -376,6 +406,17 @@ pub fn router(admin: Admin) -> Router {
             &format!("{domain}/{CATCH_ALL_SEGMENT}"),
             put(aliases::set_catch_all).delete(aliases::clear_catch_all),
         )
+        .route(&dkim, get(dkim::show).post(dkim::create))
+        .route(&format!("{dkim}/{DKIM_ROTATE_SEGMENT}"), post(dkim::rotate))
+        .route(
+            &format!("{dkim}/{DKIM_CONFIRM_SEGMENT}"),
+            post(dkim::confirm),
+        )
+        .route(
+            &format!("{dkim}/{DKIM_DISCARD_SEGMENT}"),
+            post(dkim::discard),
+        )
+        .route(DKIM_PATH, get(dkim::list))
         .route(ALIASES_PATH, get(aliases::list).post(aliases::create))
         .route(&alias, get(aliases::show).delete(aliases::delete))
         .route(&targets, post(aliases::add_target))

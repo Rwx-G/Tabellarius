@@ -89,6 +89,7 @@
 mod account_store;
 mod accounts;
 mod aliases;
+mod ids;
 mod load;
 mod ops;
 mod service;
@@ -100,8 +101,12 @@ mod tests;
 pub use account_store::{CreateAccountStore, NewAccountStore};
 pub use accounts::{AccountChange, AccountState};
 pub use aliases::AliasChange;
+pub use ids::{hosted_ids, still_hosted};
 pub use load::{LoadError, RowProblem};
-pub use ops::{DirectoryError, DirectoryFamily, DirectoryOp, Refusal, UsageHook, Uses, is_hosted};
+pub use ops::{
+    DirectoryError, DirectoryFamily, DirectoryOp, Refusal, UsageHook, Uses, is_hosted,
+    is_hosted_still,
+};
 pub use service::{ChangeError, Changed, ChangedAccount, Directory, JoinError, NewAccount};
 pub use snapshot::{
     Account, Alias, RESERVED_LOCAL_PARTS, Recipient, Recipients, Resolution, Snapshot, Step,

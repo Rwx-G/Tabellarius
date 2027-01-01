@@ -2,7 +2,7 @@
 title: 'Story 5.5a: Manage the DKIM keys of a domain'
 type: 'feature'
 created: '2026-12-31'
-status: 'ready-for-dev'
+status: done
 baseline_commit: 'c4bf4a1e'
 route: 'dispatch'
 review_loop_iteration: 0
@@ -88,17 +88,17 @@ context:
 ## Tasks & Acceptance
 
 **Execution:**
-- [ ] `crates/types` -- limits, selector type
+- [x] `crates/types` -- limits, selector type
 - [x] `crates/crypto` -- `DkimKey`: generate, seal, open, sign a digest, public key; reading of a PEM key with its size, also under 2048 bits
 - [x] `crates/store` -- seal and open a `DkimKey`
-- [ ] `crates/audit` -- actions
-- [ ] `crates/identity` -- table, ops, service, record text, import, sealing again, deletion after a domain
+- [x] `crates/audit` -- actions
+- [x] `crates/identity` -- table, ops, service, record text, import, sealing again, deletion after a domain
 - [x] `crates/dns` -- whether the record each nameserver has verifies a probe, judged before the text is cut
 - [x] `crates/dnscheck` -- the check of `confirm`
-- [ ] `crates/admin`, `crates/tabellarius` -- routes, commands, wiring
-- [ ] tests -- each row of the matrix; races of `confirm`, `rotate` and a domain removal; DEK rotation and retirement; replay, op fixtures; signatures against RFC 8463, appendix A, and OpenSSL; fuzz target of the PEM reader
-- [ ] e2e -- create, publish in the zone of the harness, confirm
-- [ ] `docs/operations/interim-host.md`, `docs/security/threat-model.md`, `CHANGELOG.md`
+- [x] `crates/admin`, `crates/tabellarius` -- routes, commands, wiring
+- [x] tests -- each row of the matrix; races of `confirm`, `rotate` and a domain removal; DEK rotation and retirement; replay, op fixtures; signatures against RFC 8463, appendix A, and OpenSSL; fuzz target of the PEM reader
+- [x] e2e -- create, publish in the zone of the harness, confirm
+- [x] `docs/operations/interim-host.md`, `docs/security/threat-model.md`, `CHANGELOG.md`
 
 **Acceptance Criteria:**
 - Given a printed record in a zone file, when the nameserver of the harness serves it, then its strings join into the value shown
@@ -117,9 +117,47 @@ Part one, which needs nothing of story 5.1:
 - `crypto` names `base64`, which the workspace has already.
 - **Test keys.** `crates/crypto/tests/fixtures/dkim-keys.txt` has private keys OpenSSL made for the tests alone.
 
+Part two:
+
+- **`identity::DkimKeys` reads the store at each look** and keeps no copy of the table, unlike the Sending identities: a mail server with a thousand domains has no thousand open keys, and a commit whose outcome is not known needs no repair, for what the store says is so. Only the keys of the domains that sent last stay open, `DKIM_OPEN_DOMAINS_MAX` of them; every change of keys empties that, and what was read before a change is not put there after it. The Design Note for 5.5b that says "the snapshot gives" reads: `DkimKeys::signing` gives.
+- **Ops of a family that exists.** They join those of the Sending identities. A change is decided under a turn of its own and the `prepare` of its op looks again, by the id of the domain, so a removal in between refuses it.
+- **Room for retired keys** is asked for when keys are made or imported, not when they are confirmed: a confirmation is never refused for it.
+- **A key that waits and does not open** refuses `confirm`, and `discard` takes it away.
+- **Keys of a removed domain** are deleted by the command that removes it, and by a job that runs at the start and after each change of the domains, which also seals the keys again under a new server DEK, one at a time, since a server may have any number of them.
+- **The API** gives the line of the zone file too, beside name, strings and value.
+- **The e2e scripts** publish over TCP, since the record of an RSA key may not fit in a datagram.
+
 ## Spec Change Log
 
 ## Review Triage Log
+
+Independent review of part one: nine findings, none high, all fixed.
+
+| Finding | Resolution |
+|---------|------------|
+| A record that receivers ignore is judged right: `h=` without sha256, `s=` without `*` or `email`, `t=y` | The fork says whether a record allows SHA-256 and mail, and its parser notes a tag that names nothing it knows; `t=y` has a text of its own |
+| The check may take longer than the request that waits for it | The nameservers are resolved and asked at once, within `DKIM_RECORD_DEADLINE`, held under `ADMIN_REQUEST_TIMEOUT` by the compiler; those that did not answer by then are named |
+| The start of a record tells no RSA key from another | The start and the end of the text are shown |
+| A cut loses the reason | The reason comes before what somebody else wrote |
+| A key of composite factors is accepted and cannot sign | `from_pem` signs a probe; the fuzz target expects a signature of every key it accepts |
+| A byte order mark, or UTF-16, is told as "no PEM" | The mark is skipped, and UTF-16 has its reason |
+| One address of a nameserver that answers hides a refusal at another | Only timeouts and failed connections are dropped beside an answer; the check of the certificates, which shares this, has the same rule and its tests |
+| An alias is told as missing from some nameserver, which is not known | The text says what is known |
+| A `p=` that is not padded base64 is judged right | It is refused |
+
+Independent review of part two, all fixed:
+
+| Finding | Resolution |
+|---------|------------|
+| The job that deletes the keys of removed domains closes the open ones each time it runs | It does so when a domain went, and the job that seals again never does |
+| The line "open DKIM keys" does not hold | A list opens, tests and drops one key after the other; one domain at a time is opened to sign, once for all who ask meanwhile, and the line counts it. Keys that have to make room while a message is signed with them are counted by whoever signs, in 5.5b |
+| A domain removed and added again on the same day has new keys under the old selectors | The help of `domain remove` and the operations guide say to replace the old records and to wait for their TTL; selectors stay as they are |
+| A row that does not parse stops the sealing of all after it | It is logged and passed over |
+| A waiting key that does not open is said to be replaced by a rotation | It is discarded and made again |
+| The help of `--unchecked` calls a signature without a record wrong | It counts as none |
+| The threat model speaks of an import nobody can run, and of control characters that are stripped | No command reaches the import yet; control characters are escaped |
+| A doc line of the audit log went to another function | It is back |
+| The search of the e2e run for private keys has a positive control for Ed25519 alone | RSA has one too |
 
 ## Design Notes
 

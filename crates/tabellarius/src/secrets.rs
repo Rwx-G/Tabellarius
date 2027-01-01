@@ -5,8 +5,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tabellarius_config::Settings;
+use tabellarius_identity::DkimKeys;
 use tabellarius_store::Store;
 use tabellarius_types::Clock;
+use tabellarius_types::host::HostSet;
+use tokio::sync::watch;
 use tokio::time::sleep;
 
 use crate::logging::describe;
@@ -36,5 +39,33 @@ pub(crate) async fn keep_sealed(
             }
         }
         sleep(interval).await;
+    }
+}
+
+/// Deletes the DKIM keys of the domains that are hosted no longer, now and after
+/// each change of `hosts`, and seals the others again, every `interval` at the
+/// latest, so that an earlier server DEK can retire.
+pub(crate) async fn keep_dkim_keys(
+    keys: Arc<DkimKeys>,
+    store: Arc<Store>,
+    mut hosts: watch::Receiver<Arc<HostSet>>,
+    clock: Arc<dyn Clock>,
+    interval: Duration,
+) {
+    loop {
+        hosts.borrow_and_update();
+        if let Err(error) = keys.forget_removed(&store, clock.now_unix_ms()).await {
+            tracing::error!(
+                "the DKIM keys of a removed domain are still there: {}",
+                describe(&error)
+            );
+        }
+        if let Err(error) = keys.seal_again(&store, clock.now_unix_ms()).await {
+            tracing::error!("the DKIM keys cannot be sealed again: {}", describe(&error));
+        }
+        tokio::select! {
+            Ok(()) = hosts.changed() => {}
+            () = sleep(interval) => {}
+        }
     }
 }
