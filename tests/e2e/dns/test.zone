@@ -20,6 +20,10 @@
 ; Under `enforce`: `enforced` has a server as it asks, `unnamed` one it does not
 ; name before that one, `mistaken` one whose certificate nobody vouches for, and
 ; `untls` one without TLS. Under `testing`: `tested` has one without TLS.
+; `old-tls` and `old-enforced` have a server with TLS 1.1 alone, the second under
+; `enforce`, and `boxed` has that of `over-tls`, behind a middlebox.
+; `hybrid` and `tls12` are for `run.sh tls`, each also behind a middlebox, as
+; tls-ways.tsv tells.
 ; `dane` is an alias of a host with TLSA records, which are behind an alias
 ; too. Those of `dane-bogus` are in the zone that does not validate, those of
 ; `dane-lost` below a delegation nobody answers for.
@@ -88,6 +92,21 @@ mta-sts.untls     AAAA 3000:0:0:1::11
 tested    MX   10 mx.plain
 _mta-sts.tested   TXT  "v=STSv1; id=1;"
 mta-sts.tested    AAAA 3000:0:0:1::12
+boxed     MX   10 mx.boxed
+mx.boxed  A    198.51.100.128
+old-tls   MX   10 mx.old-tls
+mx.old-tls A   198.51.100.129
+old-enforced MX 10 mx.old-tls
+_mta-sts.old-enforced TXT "v=STSv1; id=1;"
+mta-sts.old-enforced AAAA 3000:0:0:1::11
+hybrid    MX   10 mx.hybrid
+mx.hybrid A    198.51.100.130
+hybrid-boxed MX 10 mx.hybrid-boxed
+mx.hybrid-boxed A 198.51.100.131
+tls12     MX   10 mx.tls12
+mx.tls12  A    198.51.100.132
+tls12-boxed MX 10 mx.tls12-boxed
+mx.tls12-boxed A 198.51.100.133
 dane      CNAME dane-host
 dane-host A    192.0.2.60
 _25._tcp.dane-host  CNAME _dane

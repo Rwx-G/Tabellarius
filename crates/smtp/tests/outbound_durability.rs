@@ -223,7 +223,16 @@ fn delivery(store: &Arc<Store>, outbound: &Arc<Outbound>, to: SocketAddr) -> Del
     };
     let tls = ClientTls::new(Arc::new(PolicyText::default), Arc::clone(&clock));
     let (store, outbound) = (Arc::clone(store), Arc::clone(outbound));
-    Delivery::new(store, outbound, clock, tls, ToTheParent(to), site)
+    let fallbacks = Arc::default();
+    Delivery::new(
+        store,
+        outbound,
+        fallbacks,
+        clock,
+        tls,
+        ToTheParent(to),
+        site,
+    )
 }
 
 /// The seeds of the messages whose delivery is committed.

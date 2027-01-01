@@ -62,7 +62,7 @@ const TLS_FLOOR: Setting<String> = Setting {
 
 const TLS_GROUPS: Setting<String> = Setting {
     key: "tls.groups",
-    reason: "the key exchange groups accepted; a client that connects chooses among them; SMTP always accepts a classical one too",
+    reason: "the key exchange groups accepted; a client that connects chooses among them; SMTP always accepts a classical one too, and a mail server is offered the default classical ones after these where its mail would leave in plaintext otherwise",
     default: tabellarius_tls::DEFAULT_GROUPS,
     bounds: TextBounds::rule(
         tabellarius_tls::allows_groups,
@@ -76,7 +76,7 @@ const TLS_GROUPS: Setting<String> = Setting {
 
 const TLS_SUITES: Setting<String> = Setting {
     key: "tls.suites",
-    reason: "the cipher suites accepted, the preferred first: the server chooses the first one the client knows too",
+    reason: "the cipher suites accepted, the preferred first: the server chooses the first one the client knows too; a mail server is offered the default ones of TLS 1.2 after these, and every default one where its mail would leave in plaintext otherwise",
     default: tabellarius_tls::DEFAULT_SUITES,
     bounds: TextBounds::rule(
         tabellarius_tls::allows_suites,

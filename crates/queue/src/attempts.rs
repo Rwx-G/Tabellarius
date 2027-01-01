@@ -60,7 +60,7 @@ pub(crate) const ATTEMPTS_LIFECYCLE: TableLifecycle = TableLifecycle {
     residue: None,
 };
 
-const DETAIL_VERSION: u8 = 2;
+const DETAIL_VERSION: u8 = 3;
 
 coded! {
     /// Why a connection went on without TLS.
@@ -69,6 +69,30 @@ coded! {
     NotOffered = 1,
     /// The server knows no `EHLO`, and thus no extension.
     NoExtensions = 2,
+    /// No TLS was tried: [`AttemptDetail::way`] says why.
+    Fallback = 3,
+}
+
+coded! {
+    /// Why a connection was not made as TLS is offered first.
+    FallbackCause, "cause of a fallback":
+    /// A handshake with the server failed in the same attempt.
+    Failure = 1,
+    /// One did in an earlier attempt, and the server is remembered by what
+    /// reached it then ([`TlsFallbacks`](crate::TlsFallbacks)).
+    Memory = 2,
+}
+
+/// What a connection was made with. It may come to less where the server offers
+/// no `STARTTLS`, which its [`Protection`] says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TlsWay {
+    /// TLS with every group of the settings.
+    Offered,
+    /// TLS with classical groups alone.
+    Classical(FallbackCause),
+    /// No TLS.
+    Plaintext(FallbackCause),
 }
 
 coded! {
@@ -227,7 +251,7 @@ pub enum Protection {
         /// The group of the key exchange.
         group: Option<String>,
     },
-    /// The handshake failed, and nothing was sent in its place.
+    /// The handshake failed, and this connection took nothing else.
     Failed {
         /// The versions this server offered.
         offered: Vec<String>,
@@ -246,6 +270,8 @@ pub struct AttemptDetail {
     /// The address of this server the connection left from, where it was bound
     /// to one.
     pub source: Option<IpAddr>,
+    /// What the connection was made with.
+    pub way: TlsWay,
     /// How the connection was protected.
     pub protection: Protection,
     /// The policy that held.
@@ -266,6 +292,7 @@ impl fmt::Debug for AttemptDetail {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("AttemptDetail")
+            .field("way", &self.way)
             .field("protection", &self.protection)
             .field("policy", &self.policy)
             .field("failure", &self.failure)
@@ -284,6 +311,7 @@ impl AttemptDetail {
         match row.split_first() {
             None => Err(EnvelopeError::Empty),
             Some((&1, value)) => Ok(decode_payload::<AttemptDetailV1>(value)?.into()),
+            Some((&2, value)) => Ok(decode_payload::<AttemptDetailV2>(value)?.into()),
             Some((&DETAIL_VERSION, value)) => Ok(decode_payload(value)?),
             Some((&other, _)) => Err(EnvelopeError::UnknownVersion(other)),
         }
@@ -309,10 +337,41 @@ impl From<AttemptDetailV1> for AttemptDetail {
             mx: old.mx,
             address: Some(old.address),
             source: old.source,
+            way: TlsWay::Offered,
             protection: old.protection,
             policy: AppliedPolicy::None,
             failure: None,
             policy_failure: None,
+            answer: old.answer,
+        }
+    }
+}
+
+/// The detail of version 2, from before a handshake that failed was followed by
+/// anything. It never changes.
+#[derive(Deserialize)]
+struct AttemptDetailV2 {
+    mx: String,
+    address: Option<IpAddr>,
+    source: Option<IpAddr>,
+    protection: Protection,
+    policy: AppliedPolicy,
+    failure: Option<TlsFailure>,
+    policy_failure: Option<TlsFailure>,
+    answer: Option<Answer>,
+}
+
+impl From<AttemptDetailV2> for AttemptDetail {
+    fn from(old: AttemptDetailV2) -> Self {
+        Self {
+            mx: old.mx,
+            address: old.address,
+            source: old.source,
+            way: TlsWay::Offered,
+            protection: old.protection,
+            policy: old.policy,
+            failure: old.failure,
+            policy_failure: old.policy_failure,
             answer: old.answer,
         }
     }

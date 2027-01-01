@@ -14,8 +14,8 @@ use tabellarius_auth::{LimitedBy, Protocol};
 use tabellarius_delivery::Reception;
 use tabellarius_imap::Event as ImapEvent;
 use tabellarius_queue::{
-    Answer as DeliveryAnswer, AppliedPolicy, AttemptDetail, AttemptResult, Downgrade, OwnCause,
-    PolicyMode, Protection,
+    Answer as DeliveryAnswer, AppliedPolicy, AttemptDetail, AttemptResult, Downgrade,
+    FallbackCause, OwnCause, PolicyMode, Protection, TlsWay,
 };
 use tabellarius_sandbox::Answer;
 use tabellarius_smtp::BounceOutcome;
@@ -182,9 +182,25 @@ const fn protection_name(protection: &Protection) -> &'static str {
         Protection::Undecided => "undecided",
         Protection::Plaintext(Downgrade::NotOffered) => "plaintext_not_offered",
         Protection::Plaintext(Downgrade::NoExtensions) => "plaintext_no_extensions",
+        Protection::Plaintext(Downgrade::Fallback) => "plaintext_fallback",
         Protection::Tls { .. } => "tls",
         Protection::Failed { .. } => "tls_failed",
     }
+}
+
+/// The names of `way`, what a connection to a mail server was made with and why,
+/// in the metrics. None for what is offered first.
+const fn fallback_names(way: TlsWay) -> Option<(&'static str, &'static str)> {
+    let (way, cause) = match way {
+        TlsWay::Offered => return None,
+        TlsWay::Classical(cause) => ("classical", cause),
+        TlsWay::Plaintext(cause) => ("plaintext", cause),
+    };
+    let cause = match cause {
+        FallbackCause::Failure => "failure",
+        FallbackCause::Memory => "memory",
+    };
+    Some((way, cause))
 }
 
 /// The name of `policy`, which held for a mail server, in the metrics.
@@ -359,11 +375,16 @@ pub(crate) struct Metrics {
     outbound_recipients: Family<[(&'static str, &'static str); 1], Counter>,
     /// Why those that did not deliver did not.
     outbound_failures: Family<[(&'static str, &'static str); 1], Counter>,
-    /// The addresses the attempts went to, by how the connection was protected.
+    /// The connections of the attempts, by how each was protected: up to three to
+    /// one address, and one that is used again counts for each message.
     outbound_attempts: Family<[(&'static str, &'static str); 1], Counter>,
+    /// Those of them that were connected to with less than what is offered first,
+    /// never by server.
+    outbound_fallbacks: Family<[(&'static str, &'static str); 2], Counter>,
     /// The messages that left, by how many DKIM signatures they had.
     outbound_signatures: Family<[(&'static str, &'static str); 1], Counter>,
-    /// The servers, by the policy that held for them and what failed of TLS.
+    /// The servers, by the policy that held for them and what failed of TLS in the
+    /// last connection to an address.
     outbound_tls_results: Family<[(&'static str, &'static str); 2], Counter>,
     /// The policies that are applied and not kept.
     outbound_policies_not_kept: Counter,
@@ -552,8 +573,14 @@ impl Metrics {
         let outbound_attempts = Family::default();
         registry.register(
             "outbound_attempts",
-            "Addresses of mail servers the attempts went to, by how the connection was protected",
+            "Connections the attempts made to mail servers or used again, by how each was protected: after a handshake that failed there are up to three to one address",
             outbound_attempts.clone(),
+        );
+        let outbound_fallbacks = Family::default();
+        registry.register(
+            "outbound_fallbacks",
+            "Connections to mail servers made with classical groups alone or without TLS, because a handshake failed in the same attempt or is remembered: up to two for one address",
+            outbound_fallbacks.clone(),
         );
         let outbound_signatures = Family::default();
         registry.register(
@@ -564,7 +591,7 @@ impl Metrics {
         let outbound_tls_results = Family::default();
         registry.register(
             "outbound_tls_results",
-            "Mail servers the attempts went to or were kept from, by the policy of the domain and what of TLS failed",
+            "Mail servers the attempts went to or were kept from, by the policy of the domain and what of TLS failed in the last connection to each address",
             outbound_tls_results.clone(),
         );
         let outbound_policies_not_kept = Counter::default();
@@ -629,6 +656,7 @@ impl Metrics {
             outbound_recipients,
             outbound_failures,
             outbound_attempts,
+            outbound_fallbacks,
             outbound_signatures,
             outbound_tls_results,
             outbound_policies_not_kept,
@@ -789,9 +817,14 @@ impl Metrics {
                 let outcome = ("outcome", "suppressed");
                 self.outbound_recipients.get_or_create(&[outcome]).inc();
             }
-            OutboundEvent::Connected(protection) => {
+            OutboundEvent::Connected(protection, way) => {
                 let protection = ("protection", protection_name(protection));
                 self.outbound_attempts.get_or_create(&[protection]).inc();
+                if let Some((way, cause)) = fallback_names(way) {
+                    self.outbound_fallbacks
+                        .get_or_create(&[("way", way), ("cause", cause)])
+                        .inc();
+                }
             }
             OutboundEvent::Signed(signatures) => {
                 let outcome = ("outcome", signatures_name(signatures));
@@ -1065,6 +1098,7 @@ mod tests {
                     mx: "mx.example.net".to_owned(),
                     address: None,
                     source: None,
+                    way: TlsWay::Offered,
                     protection: Protection::Undecided,
                     policy: policy.clone(),
                     failure: failure.clone(),
@@ -1124,7 +1158,12 @@ mod tests {
         let mut protections: Vec<_> = plaintext.collect();
         protections.extend([tls, failed, Protection::Undecided]);
         for protection in &protections {
-            metrics.count_outbound(OutboundEvent::Connected(protection));
+            metrics.count_outbound(OutboundEvent::Connected(protection, TlsWay::Offered));
+        }
+        for &cause in FallbackCause::ALL {
+            for way in [TlsWay::Classical(cause), TlsWay::Plaintext(cause)] {
+                metrics.count_outbound(OutboundEvent::Connected(&Protection::Undecided, way));
+            }
         }
         metrics.count_outbound(OutboundEvent::Panicked);
         metrics.count_outbound(OutboundEvent::Open(3));
@@ -1138,6 +1177,10 @@ mod tests {
             "tabellarius_outbound_recipients_total{outcome=\"expired\"} 3",
             "tabellarius_outbound_recipients_total{outcome=\"suppressed\"} 1",
             "tabellarius_outbound_failures_total{cause=\"reply\"} 3",
+            "tabellarius_outbound_fallbacks_total{way=\"classical\",cause=\"failure\"} 1",
+            "tabellarius_outbound_fallbacks_total{way=\"classical\",cause=\"memory\"} 1",
+            "tabellarius_outbound_fallbacks_total{way=\"plaintext\",cause=\"failure\"} 1",
+            "tabellarius_outbound_fallbacks_total{way=\"plaintext\",cause=\"memory\"} 1",
             "tabellarius_outbound_panics_total 1",
             "tabellarius_outbound_connections 3",
             "tabellarius_outbound_waiting_recipients 5",

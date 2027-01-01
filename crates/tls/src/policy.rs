@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use rustls::crypto::aws_lc_rs::{
-    ALL_CIPHER_SUITES, ALL_KX_GROUPS, DEFAULT_KX_GROUPS, default_provider,
+    ALL_CIPHER_SUITES, ALL_KX_GROUPS, DEFAULT_CIPHER_SUITES, DEFAULT_KX_GROUPS, default_provider,
 };
 use rustls::crypto::{CryptoProvider, SupportedKxGroup};
 use rustls::version::{TLS12, TLS13};
@@ -113,6 +113,50 @@ impl Policy {
             self.groups.extend(classical);
         }
         self
+    }
+
+    /// The same policy for the mail servers of others, which are offered TLS 1.2
+    /// whatever the settings say: with each default suite of it, after its own.
+    /// rustls offers no version it has no suite for, and a server with a
+    /// certificate of RSA can use none that is for ECDSA.
+    pub(crate) fn for_mail_servers(self) -> Self {
+        let mut policy = self.for_smtp();
+        policy.add_suites(|suite| suite.tls13().is_none());
+        policy
+    }
+
+    /// The same policy for the last handshake before a message goes in plaintext:
+    /// with every default suite and classical group, after its own. Any of them
+    /// protects it better than nothing.
+    pub(crate) fn before_plaintext(mut self) -> Self {
+        self.add_suites(|_| true);
+        for group in DEFAULT_KX_GROUPS.iter().copied() {
+            let is_there = self.groups.iter().any(|one| one.name() == group.name());
+            if is_classical(group) && !is_there {
+                self.groups.push(group);
+            }
+        }
+        self
+    }
+
+    /// Adds the default suites that are `wanted` and not there yet.
+    fn add_suites(&mut self, wanted: impl Fn(&SupportedCipherSuite) -> bool) {
+        for suite in DEFAULT_CIPHER_SUITES {
+            if wanted(suite) && !self.suites.contains(suite) {
+                self.suites.push(*suite);
+            }
+        }
+    }
+
+    /// The same policy with its classical groups alone, for a peer that the
+    /// length of the others keeps from answering. One for SMTP has some.
+    pub(crate) fn with_classical_groups_alone(mut self) -> Self {
+        self.groups.retain(|group| is_classical(*group));
+        self
+    }
+
+    pub(crate) fn has_post_quantum(&self) -> bool {
+        !self.groups.iter().copied().all(is_classical)
     }
 
     pub(crate) fn versions(&self) -> &'static [&'static SupportedProtocolVersion] {
@@ -229,7 +273,6 @@ pub fn describe_suites() -> String {
 #[cfg(test)]
 mod tests {
     use rustls::NamedGroup;
-    use rustls::crypto::aws_lc_rs::DEFAULT_CIPHER_SUITES;
 
     use super::*;
 
@@ -326,6 +369,65 @@ mod tests {
                 assert!(after.contains(&NamedGroup::X25519), "{after:?}");
             }
         }
+    }
+
+    fn adds(all: &[SupportedCipherSuite], own: &[SupportedCipherSuite], version: ProtocolVersion) {
+        let defaults = DEFAULT_CIPHER_SUITES.iter();
+        for suite in defaults.filter(|suite| suite.version().version == version) {
+            let there = all.iter().filter(|one| *one == suite).count();
+            assert_eq!(there, 1, "{suite:?} {own:?}");
+        }
+        assert_eq!(all[..own.len()], *own, "its own come first");
+    }
+
+    /// A server that refuses the version is had in plaintext, and so is one that can
+    /// use none of the suites: it must have been offered each one.
+    #[test]
+    fn a_mail_server_is_offered_every_version_and_suite_of_tls_1_2_whatever_the_settings() {
+        let of_tls12 = |suite: &&SupportedCipherSuite| suite.tls13().is_none();
+        let second = ALL_CIPHER_SUITES.iter().filter(of_tls12).map(Some);
+        for (first, second) in ALL_CIPHER_SUITES
+            .iter()
+            .filter(|suite| !of_tls12(suite))
+            .flat_map(|first| {
+                second
+                    .clone()
+                    .chain([None])
+                    .map(move |second| (first, second))
+            })
+        {
+            for group in ALL_KX_GROUPS {
+                let own: Vec<_> = [Some(first), second]
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .collect();
+                let text = PolicyText {
+                    floor: "1.3".to_owned(),
+                    groups: group_name(*group),
+                    suites: joined(&own, suite_name),
+                };
+                let policy = Policy::read(&text).expect("allowed").for_mail_servers();
+                adds(&policy.suites, &own, ProtocolVersion::TLSv1_2);
+                let others = &policy.suites[own.len()..];
+                assert!(others.iter().all(|suite| of_tls12(&suite)), "{text:?}");
+                let last = policy.clone().before_plaintext();
+                adds(&last.suites, &own, ProtocolVersion::TLSv1_2);
+                adds(&last.suites, &own, ProtocolVersion::TLSv1_3);
+                let classical = policy.clone().with_classical_groups_alone();
+                for policy in [policy, classical] {
+                    for version in crate::dane::VERSIONS {
+                        let has = |one: &SupportedCipherSuite| one.version() == *version;
+                        assert!(policy.suites.iter().any(has), "{text:?} {version:?}");
+                        let has =
+                            |one: &&dyn SupportedKxGroup| one.usable_for_version(version.version);
+                        assert!(policy.groups.iter().any(has), "{text:?} {version:?}");
+                    }
+                }
+            }
+        }
+        let own = with(|_| ()).expect("the default").for_mail_servers();
+        assert_eq!(own.suites, DEFAULT_CIPHER_SUITES);
     }
 
     #[test]

@@ -116,7 +116,7 @@ development_status:
   5-5-sign-outgoing-mail-with-ed25519-and-rsa-dkim-keys: done
   5-6-enforce-mta-sts-through-the-one-fetcher: done
   5-7-authenticate-receivers-with-dane: done
-  5-8-offer-post-quantum-tls-with-a-classical-fallback-and-an-oppo: ready-for-dev
+  5-8-offer-post-quantum-tls-with-a-classical-fallback-and-an-oppo: done
   5-9-attribute-every-bounce-to-its-message-and-recipient: done
   5-10-classify-bounces-and-keep-a-suppression-list-per-identity: done
   5-11-search-the-delivery-history-and-read-a-decoded-delivery-reco: done

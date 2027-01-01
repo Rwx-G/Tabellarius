@@ -1,9 +1,9 @@
 # Release tier (architecture spine, Test tiers), started by hand: the PR
-# gates, then the release build, and the power cuts through LazyFS
-# (NFR-12). The other release suites (soak, scale, client matrix,
-# differential tests, accessibility audit) join with the stories that
-# create their subjects; packaging, signing and tags arrive with the
-# release workflow of the packaging epic.
+# gates, then the release build, the power cuts through LazyFS (NFR-12),
+# and the ways of TLS to other mail servers. The other release suites
+# (soak, scale, client matrix, differential tests, accessibility audit)
+# join with the stories that create their subjects; packaging, signing and
+# tags arrive with the release workflow of the packaging epic.
 name: Release
 
 on:
@@ -43,3 +43,16 @@ jobs:
         env:
           TABELLARIUS_POWER_CUTS: "100"
         run: sh scripts/check.sh powerloss
+
+  tls-ways:
+    name: TLS to the Postfix of two Debian releases
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: tests/e2e/run.sh tls
+        run: sh tests/e2e/run.sh tls

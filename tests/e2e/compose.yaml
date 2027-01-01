@@ -55,6 +55,12 @@ networks:
       config:
         - subnet: 3000:0:0:1::/64
 
+# The peer MTA on the release of Debian that most of its services have.
+x-peer-mta: &peer-mta
+  context: ./peer-mta
+  args:
+    RELEASE: bookworm
+
 volumes:
   # The DS and DNSKEY records of the signed `test.` zone, written by knot:
   # the trust anchors of the resolver and of the signed-zone tests.
@@ -176,7 +182,7 @@ services:
 
   # Peer MTA: Postfix, the other side of SMTP tests.
   peer-mta:
-    build: ./peer-mta
+    build: *peer-mta
     hostname: peer
     volumes:
       # It relays mail by the MX records of `test.`.
@@ -191,9 +197,9 @@ services:
 
   # The same without TLS, for mail of the server under test alone.
   peer-mta-plain:
-    build: ./peer-mta
+    build: *peer-mta
     hostname: plain
-    profiles: ["mail"]
+    profiles: ["mail", "tls"]
     environment:
       PEER_LOG: /var/log/peer/plain.log
       PEER_TLS: none
@@ -209,7 +215,7 @@ services:
   # The same with a certificate of the authority of the harness, as a policy
   # asks.
   peer-mta-checked:
-    build: ./peer-mta
+    build: *peer-mta
     hostname: checked
     profiles: ["mail", "runner"]
     environment:
@@ -224,6 +230,90 @@ services:
       e2e: {}
       abroad:
         ipv4_address: 198.51.100.127
+
+  # The same with the certificate of the package, and TLS 1.1 alone.
+  peer-mta-old:
+    build: *peer-mta
+    hostname: old
+    profiles: ["mail"]
+    environment:
+      PEER_LOG: /var/log/peer/old.log
+      PEER_VERSIONS: ">=TLSv1.1, <=TLSv1.1"
+      PEER_CIPHERS: "DEFAULT:@SECLEVEL=0"
+    volumes:
+      - ./dns/resolv.conf:/etc/resolv.conf:ro
+      - peer-log:/var/log/peer
+    networks:
+      e2e: {}
+      abroad:
+        ipv4_address: 198.51.100.129
+
+  # A middlebox before the peer MTA, which drops a long first message of TLS.
+  middlebox: &middlebox
+    build: *peer-mta
+    init: true
+    profiles: ["mail"]
+    command: ["middlebox.py", "198.51.100.125"]
+    healthcheck:
+      test: ["CMD", "grep", "-q", ":0019 ", "/proc/net/tcp"]
+      interval: 1s
+      timeout: 2s
+      retries: 60
+    networks:
+      abroad:
+        ipv4_address: 198.51.100.128
+
+  # The peers of `run.sh tls`: the Postfix of the next release of Debian, with
+  # the groups of its OpenSSL, and that of the first one with TLS 1.2 alone, each
+  # with a middlebox before it. `peer-mta-plain` is the third.
+  peer-mta-hybrid:
+    build:
+      context: ./peer-mta
+      args:
+        RELEASE: trixie
+    hostname: hybrid
+    profiles: ["tls"]
+    environment:
+      PEER_LOG: /var/log/peer/hybrid.log
+      PEER_GROUPS: openssl
+    volumes:
+      - ./dns/resolv.conf:/etc/resolv.conf:ro
+      - peer-log:/var/log/peer
+    networks:
+      e2e: {}
+      abroad:
+        ipv4_address: 198.51.100.130
+
+  middlebox-hybrid:
+    <<: *middlebox
+    profiles: ["tls"]
+    command: ["middlebox.py", "198.51.100.130"]
+    networks:
+      abroad:
+        ipv4_address: 198.51.100.131
+
+  peer-mta-tls12:
+    build: *peer-mta
+    hostname: tls12
+    profiles: ["tls"]
+    environment:
+      PEER_LOG: /var/log/peer/tls12.log
+      PEER_VERSIONS: ">=TLSv1.2, <=TLSv1.2"
+    volumes:
+      - ./dns/resolv.conf:/etc/resolv.conf:ro
+      - peer-log:/var/log/peer
+    networks:
+      e2e: {}
+      abroad:
+        ipv4_address: 198.51.100.132
+
+  middlebox-tls12:
+    <<: *middlebox
+    profiles: ["tls"]
+    command: ["middlebox.py", "198.51.100.132"]
+    networks:
+      abroad:
+        ipv4_address: 198.51.100.133
 
   # The hosts of the MTA-STS policies, each with one document for all its
   # domains. `-HTTP` sends the file as it is, which has the header too.
@@ -377,7 +467,7 @@ services:
 
   # The tests that have the peer MTA relay mail to the server under test, at the
   # address of the mail exchanger of `letters.test`, where the server gets a
-  # certificate too, and those that have the server send mail to the three peers.
+  # certificate too, and those that have the server send mail to the peers.
   # They start the server as another user, so they run as root.
   mail:
     build:
@@ -394,6 +484,7 @@ services:
       TABELLARIUS_E2E_PEER_LOG: /var/log/peer/mail.log
       TABELLARIUS_E2E_PLAIN_LOG: /var/log/peer/plain.log
       TABELLARIUS_E2E_CHECKED_LOG: /var/log/peer/checked.log
+      TABELLARIUS_E2E_OLD_LOG: /var/log/peer/old.log
       TABELLARIUS_E2E_DKIM_LOG: /var/log/peer/dkim.log
     volumes:
       # What publishes a record.
@@ -409,6 +500,10 @@ services:
       peer-mta-plain:
         condition: service_healthy
       peer-mta-checked:
+        condition: service_healthy
+      peer-mta-old:
+        condition: service_healthy
+      middlebox:
         condition: service_healthy
       policy-enforce:
         condition: service_healthy
@@ -427,6 +522,44 @@ services:
         ipv6_address: 2002:c000:200:3::81
       policies:
         ipv6_address: 3000:0:0:1::81
+
+  # The test that compares how the server reaches each peer of `run.sh tls` with
+  # tls-ways.tsv.
+  tls-ways:
+    build:
+      context: ../..
+      dockerfile: tests/e2e/sut/Dockerfile
+      target: mail
+      args:
+        CI_IMAGE: ${TABELLARIUS_CI_IMAGE:?start the harness through tests/e2e/run.sh}
+    init: true
+    profiles: ["tls"]
+    user: "0"
+    command: ["tabellarius-tests", "--ignored", "--nocapture", "process_tests::outbound::tls_ways::"]
+    environment:
+      # Its servers are those of the harness, as for `mail`.
+      TABELLARIUS_E2E_PEER: 198.51.100.130:25
+    volumes:
+      - ./dns/resolv.conf:/etc/resolv.conf:ro
+      - certs:/etc/ssl/certs:ro
+    depends_on:
+      knot:
+        condition: service_healthy
+      peer-mta-hybrid:
+        condition: service_healthy
+      peer-mta-tls12:
+        condition: service_healthy
+      peer-mta-plain:
+        condition: service_healthy
+      middlebox-hybrid:
+        condition: service_healthy
+      middlebox-tls12:
+        condition: service_healthy
+    networks:
+      e2e:
+        ipv4_address: 10.253.53.81
+      abroad:
+        ipv4_address: 198.51.100.81
 
   # The Content origin the browsers open, with the messages of the tests of
   # `mime`, and how they get its URLs. It starts the server as another user, so

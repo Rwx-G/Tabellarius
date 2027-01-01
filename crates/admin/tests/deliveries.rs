@@ -25,10 +25,10 @@ use tabellarius_config::SettingsBuilder;
 use tabellarius_identity::{Failure, Identities, SuppressionCause, SuppressionPeriod};
 use tabellarius_queue::{
     Answer, AnsweredCommand, AppliedPolicy, Attempt, AttemptDetail, AttemptResult, BounceReport,
-    DeliveryStatus, Downgrade, EnhancedCode, Envelope, Findings, Outbound, OutboundMessage,
-    OutboundRecipient, OwnCause, PolicyMode, Protection, Recipient, Reply, Route, Source,
-    SuppressedBy, SuppressedRecipient, TlsFailure, TlsFailureKind, TlsRequirement, record_attempts,
-    record_suppressed, submit,
+    DeliveryStatus, Downgrade, EnhancedCode, Envelope, FallbackCause, Findings, Outbound,
+    OutboundMessage, OutboundRecipient, OwnCause, PolicyMode, Protection, Recipient, Reply, Route,
+    Source, SuppressedBy, SuppressedRecipient, TlsFailure, TlsFailureKind, TlsRequirement, TlsWay,
+    record_attempts, record_suppressed, submit,
 };
 use tabellarius_store::{Batch, DatabaseName, JOURNAL_COMMIT_INTERVAL, Store};
 use tabellarius_types::ManualClock;
@@ -218,6 +218,7 @@ fn detail(mx: &str, answer: Option<Answer>) -> AttemptDetail {
         mx: mx.to_owned(),
         address: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
         source: None,
+        way: TlsWay::Offered,
         protection: Protection::Tls {
             version: "TLSv1.3".to_owned(),
             group: Some("X25519".to_owned()),
@@ -667,6 +668,65 @@ async fn an_attempt_says_which_policy_held_and_how_it_was_protected() {
     }
 }
 
+/// A server that needs less than what is offered first: each connection to it says
+/// what it was made with and why.
+#[tokio::test]
+async fn an_attempt_says_why_it_was_made_with_less() {
+    use FallbackCause::{Failure, Memory};
+
+    let api = Api::new("fallbacks").await;
+    api.queue(1, "user01@example.net").await;
+    let host = "mx.example.net";
+    let taken = AttemptResult::Delivered(reply(host, 250, (2, 0, 0), "ok"));
+    api.attempt(taken).await;
+    let over_tls = detail(host, None).protection;
+    let in_plaintext = Protection::Plaintext(Downgrade::Fallback);
+    let cases = [
+        (TlsWay::Offered, &over_tls, None),
+        (
+            TlsWay::Classical(Failure),
+            &over_tls,
+            Some("delivery.tls.classical-after-failure"),
+        ),
+        (
+            TlsWay::Classical(Memory),
+            &over_tls,
+            Some("delivery.tls.classical-remembered"),
+        ),
+        (
+            TlsWay::Plaintext(Failure),
+            &in_plaintext,
+            Some("delivery.tls.plaintext-after-failure"),
+        ),
+        (
+            TlsWay::Plaintext(Memory),
+            &in_plaintext,
+            Some("delivery.tls.plaintext-remembered"),
+        ),
+    ];
+    let details = cases.iter().map(|&(way, protection, _)| AttemptDetail {
+        way,
+        protection: protection.clone(),
+        ..detail(host, None)
+    });
+    api.note(1, details.collect()).await;
+    let record = api.record(1).await;
+    let (_, attempts) = steps(&record);
+    assert_eq!(attempts.len(), cases.len());
+    for (attempt, (way, protection, expected)) in attempts.iter().zip(cases) {
+        assert_eq!(code(&attempt.fallback), expected, "{way:?}");
+        if let Some(fallback) = &attempt.fallback {
+            assert_eq!(fallback.params["host"], host);
+            assert!(!fallback.is_reported);
+        }
+        let without_tls = ProtectionView::Plaintext {
+            reason: PlaintextReason::Fallback,
+        };
+        let is_without = attempt.protection == without_tls;
+        assert_eq!(is_without, *protection == in_plaintext, "{way:?}");
+    }
+}
+
 /// The list as it is now, and that of this identity alone.
 #[tokio::test]
 async fn a_record_says_whether_its_recipient_is_suppressed_now() {
@@ -776,6 +836,7 @@ async fn the_longest_page_and_the_longest_record_fit_an_answer() {
     let failure = Some(TlsFailure::new(TlsFailureKind::Local, &reason));
     let name = "\u{1}".repeat(DOMAIN_NAME_MAX_BYTES);
     let worst = AttemptDetail {
+        way: TlsWay::Classical(FallbackCause::Memory),
         policy: AppliedPolicy::dane(&name, records),
         failure: failure.clone(),
         policy_failure: failure,

@@ -1438,6 +1438,81 @@ fn the_image_of_the_server_under_test_gets_every_member() {
     );
 }
 
+/// What the source `text` in the file `file` compiles in with `include_str!` or
+/// `include_bytes!`, by its path from the same root.
+fn compiled_in(file: &Path, text: &str) -> Vec<PathBuf> {
+    let calls = text.split("include_").skip(1);
+    let named = calls.filter_map(|call| {
+        let named = ["str!(", "bytes!("]
+            .iter()
+            .find_map(|call_of| call.strip_prefix(call_of))?;
+        let (path, _) = named.trim_start().strip_prefix('"')?.split_once('"')?;
+        let mut from_root = file.parent()?.to_path_buf();
+        for part in Path::new(path) {
+            if part == ".." {
+                assert!(from_root.pop(), "{}: {path}", file.display());
+            } else {
+                from_root.push(part);
+            }
+        }
+        Some(from_root)
+    });
+    named.collect()
+}
+
+/// The files among `compiled_in` that the build context leaves out: an image that
+/// builds what names one would not build.
+fn files_outside_the_build_context(compiled_in: &BTreeSet<PathBuf>, ignore: &str) -> Vec<String> {
+    let let_in: Vec<&Path> = ignore
+        .lines()
+        .filter_map(|line| line.strip_prefix('!'))
+        .map(Path::new)
+        .collect();
+    compiled_in
+        .iter()
+        .filter(|file| !let_in.iter().any(|path| file.starts_with(path)))
+        .map(|file| file.to_string_lossy().replace('\\', "/"))
+        .collect()
+}
+
+#[test]
+fn the_image_of_the_server_under_test_gets_every_file_that_is_compiled_in() {
+    let root = workspace_root();
+    let Some(files) = real_files(&root) else {
+        return;
+    };
+    let metadata = real_metadata();
+    let members: Vec<&Path> = metadata
+        .workspace_members
+        .iter()
+        .filter_map(|member| metadata.package(member).manifest_path.parent())
+        .map(|member| {
+            let member = member.strip_prefix(&metadata.workspace_root);
+            member.expect("inside the workspace")
+        })
+        .collect();
+    let compiled_in: BTreeSet<PathBuf> = files
+        .iter()
+        .map(|(file, _)| file)
+        .filter(|file| file.extension().is_some_and(|extension| extension == "rs"))
+        .filter(|file| members.iter().any(|member| file.starts_with(member)))
+        // One that is gone from the work tree has none.
+        .filter_map(|file| Some((file, std::fs::read_to_string(root.join(file)).ok()?)))
+        .flat_map(|(file, text)| compiled_in(file, &text))
+        .collect();
+    let ignore = read(&root.join("tests/e2e/sut/Dockerfile.dockerignore"));
+    assert_eq!(
+        files_outside_the_build_context(&compiled_in, &ignore),
+        [""; 0]
+    );
+    let table = "tests/e2e/tls-ways.tsv";
+    let without = ignore.replace(&format!("!{table}\n"), "");
+    assert_eq!(
+        files_outside_the_build_context(&compiled_in, &without),
+        [table]
+    );
+}
+
 /// What it holds is then what the server holds under the unit of `dist/`.
 #[test]
 fn the_image_of_the_server_under_test_caps_the_arenas_of_the_allocator() {

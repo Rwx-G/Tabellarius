@@ -10,6 +10,7 @@ use std::ops::RangeInclusive;
 use tabellarius_identity::SuppressionCause;
 use tabellarius_types::catalog::CatalogMessage;
 
+use crate::attempts::{AttemptDetail, Downgrade, FallbackCause, Protection, TlsWay};
 use crate::bounces::BounceReport;
 use crate::failure_classes::Judgment;
 use crate::outbound_message::{EnhancedCode, OwnCause, Reply};
@@ -376,6 +377,28 @@ impl OwnCause {
             Self::DaneUnknown => CatalogMessage::DaneUnknown,
             Self::NoTurn => CatalogMessage::NoTurn,
         }
+    }
+}
+
+impl AttemptDetail {
+    /// What people are told of a server that was tried with less than what is
+    /// offered first: why. None for one that was not, or that has no TLS, which had
+    /// nothing to do with it.
+    pub fn fallback(&self) -> Option<CatalogMessage<'_>> {
+        use Downgrade::{NoExtensions, NotOffered};
+        use FallbackCause::{Failure, Memory};
+
+        if let Protection::Plaintext(NotOffered | NoExtensions) = self.protection {
+            return None;
+        }
+        let host = &*self.mx;
+        Some(match self.way {
+            TlsWay::Offered => return None,
+            TlsWay::Classical(Failure) => CatalogMessage::ClassicalAfterFailure { host },
+            TlsWay::Classical(Memory) => CatalogMessage::ClassicalRemembered { host },
+            TlsWay::Plaintext(Failure) => CatalogMessage::PlaintextAfterFailure { host },
+            TlsWay::Plaintext(Memory) => CatalogMessage::PlaintextRemembered { host },
+        })
     }
 }
 

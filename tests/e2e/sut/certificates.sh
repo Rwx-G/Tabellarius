@@ -25,7 +25,8 @@ issue() {
 
 issue pebble pebble.test brief.test
 issue policies mta-sts.enforced.test mta-sts.unnamed.test mta-sts.mistaken.test \
-  mta-sts.untls.test mta-sts.tested.test mta-sts.both.test mta-sts.forged.insecure.test
+  mta-sts.untls.test mta-sts.tested.test mta-sts.both.test mta-sts.forged.insecure.test \
+  mta-sts.old-enforced.test
 issue mx mx.checked.test mx.by-authority.test mx.mismatched.test
 # A TLSA record can name the authority only where the server shows it.
 cat ca-certificates.crt >> mx.crt

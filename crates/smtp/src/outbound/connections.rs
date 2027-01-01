@@ -6,6 +6,7 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use tabellarius_tls::Groups;
 use tabellarius_types::Clock;
 use tabellarius_types::host::DomainName;
 use tabellarius_types::limits::{
@@ -26,6 +27,9 @@ pub(super) struct Way {
     pub(super) address: IpAddr,
     pub(super) source: Option<IpAddr>,
     pub(super) transport: Transport,
+    /// The groups it was offered; none for a connection without TLS after one
+    /// with TLS that failed.
+    pub(super) groups: Option<Groups>,
     /// Whether the server was let be this one.
     pub(super) may_be_ourselves: bool,
 }

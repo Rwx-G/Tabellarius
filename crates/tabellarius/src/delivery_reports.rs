@@ -254,6 +254,7 @@ fn attempted(formatter: &mut fmt::Formatter<'_>, attempt: &DeliveryAttemptView) 
         host,
         address,
         source,
+        fallback,
         protection,
         policy,
         failure,
@@ -276,6 +277,9 @@ fn attempted(formatter: &mut fmt::Formatter<'_>, attempt: &DeliveryAttemptView) 
     }
     writeln!(formatter)?;
     protected(formatter, protection)?;
+    if let Some(why) = fallback {
+        because(formatter, "fallback", why)?;
+    }
     held(formatter, policy)?;
     for (what, failure) in [("TLS", failure), ("policy of the domain", policy_failure)] {
         if let Some(TlsFailureView { kind, reason }) = failure {
@@ -304,6 +308,7 @@ fn protected(formatter: &mut fmt::Formatter<'_>, protection: &ProtectionView) ->
             let reason = match reason {
                 PlaintextReason::NotOffered => "the server does not offer TLS",
                 PlaintextReason::NoExtensions => "the server knows no extension, and so no TLS",
+                PlaintextReason::Fallback => "TLS was not tried",
             };
             writeln!(formatter, "plaintext, for {reason}")
         }
@@ -489,6 +494,7 @@ mod tests {
             host: "mx.example.net".to_owned(),
             address: Some("192.0.2.1".to_owned()),
             source: Some("192.0.2.200".to_owned()),
+            fallback: None,
             protection: ProtectionView::Tls {
                 version: "TLSv1.3".to_owned(),
                 group: Some("X25519".to_owned()),
@@ -792,6 +798,58 @@ mod tests {
         ] {
             let shown = shown(ProtectionView::Undecided, policy);
             assert!(shown.contains(&format!("policy: {says}\n")), "{shown}");
+        }
+    }
+
+    /// Mail that got through over classical TLS or in plaintext, each after a
+    /// handshake that failed: what failed, what it got instead, and why.
+    #[test]
+    fn a_record_says_in_words_why_a_connection_had_less() {
+        let host = "mx.example.net";
+        let failed = || DeliveryAttemptView {
+            protection: ProtectionView::Failed {
+                offered: vec!["TLSv1.3".to_owned(), "TLSv1.2".to_owned()],
+            },
+            failure: Some(TlsFailureView {
+                kind: Some("validation-failure".to_owned()),
+                reason: "the connection was cut".to_owned(),
+            }),
+            answer: None,
+            cause: None,
+            ..attempt()
+        };
+        let in_plaintext = || ProtectionView::Plaintext {
+            reason: PlaintextReason::Fallback,
+        };
+        for (fallback, protection, connection) in [
+            (
+                CatalogMessage::ClassicalAfterFailure { host },
+                attempt().protection,
+                "TLSv1.3, group X25519",
+            ),
+            (
+                CatalogMessage::PlaintextAfterFailure { host },
+                in_plaintext(),
+                "plaintext, for TLS was not tried",
+            ),
+        ] {
+            let second = DeliveryAttemptView {
+                fallback: Some(cause(fallback, false)),
+                protection,
+                ..attempt()
+            };
+            let steps = [failed(), second].map(|one| DeliveryStepView::Attempt(Box::new(one)));
+            let shown = DeliveryRecord(&record(steps.into())).to_string();
+            let expected = format!(
+                "    connection: TLS failed, and nothing was sent; offered: TLSv1.3, TLSv1.2\n    \
+                 policy: none\n    \
+                 failure of the TLS: validation-failure, the connection was cut\n\
+                 2026-12-06 00:00:00 UTC  attempt 1: mx.example.net [192.0.2.1] from 192.0.2.200\n    \
+                 connection: {connection}\n    \
+                 fallback: {fallback}\n    \
+                 policy: none\n"
+            );
+            assert!(shown.contains(&expected), "{expected}{shown}");
         }
     }
 

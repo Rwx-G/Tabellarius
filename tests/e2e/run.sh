@@ -2,7 +2,7 @@
 # Drives the e2e harness of compose.yaml, from a Linux shell or Git Bash on
 # Windows:
 #
-#   sh tests/e2e/run.sh smoke|dns|acme|mail|imap|browser|labeling|host|shadow
+#   sh tests/e2e/run.sh smoke|dns|acme|mail|tls|imap|browser|labeling|host|shadow
 #   sh tests/e2e/run.sh online <nameserver>
 #
 # Builds the CI image (scripts/ci-image.sh) and the harness images, starts
@@ -56,7 +56,15 @@
 #           policy asks; one that is tested changes nothing. The server can
 #           validate nothing there: mail goes out without DANE, and one alert
 #           says so. An address a peer calls dead is refused to the identity
-#           after that, until it is taken off the Suppression list.
+#           after that, until it is taken off the Suppression list. A middlebox
+#           that drops a long first message of TLS, and a fourth peer with TLS 1.1
+#           alone, have the server try another way, and begin with it the next
+#           time; under a policy that is enforced mail for that peer waits.
+#   tls     mail leaves for the Postfix of two releases of Debian: with the
+#           hybrid key exchange, with TLS 1.2 alone and without TLS, directly and
+#           behind a middlebox that drops a long first message. The connections
+#           to each, its version of TLS and its group have to be those of
+#           tests/e2e/tls-ways.tsv.
 #   imap    imaptest, the tester of Dovecot, runs each of its scripts against
 #           the server, then many clients at once: in one Mailbox, as they
 #           are, with QRESYNC, and with stops to compare what they know, then
@@ -100,13 +108,13 @@
 set -eu
 
 usage() {
-  echo "usage: sh tests/e2e/run.sh smoke|dns|acme|mail|imap|browser|labeling|host|shadow|online <nameserver>" >&2
+  echo "usage: sh tests/e2e/run.sh smoke|dns|acme|mail|tls|imap|browser|labeling|host|shadow|online <nameserver>" >&2
   exit 2
 }
 
 COMMAND=${1:-}
 case $COMMAND in
-  smoke | dns | acme | mail | imap | browser | labeling | host | shadow) [ $# -eq 1 ] || usage ;;
+  smoke | dns | acme | mail | tls | imap | browser | labeling | host | shadow) [ $# -eq 1 ] || usage ;;
   online)
     [ $# -eq 2 ] || usage
     export TABELLARIUS_E2E_NAMESERVER="$2"
@@ -135,7 +143,7 @@ teardown() {
   if [ "$status" -ne 0 ]; then
     compose --profile browser --profile labeling logs --no-color --tail 50 >&2 || true
   fi
-  compose --profile runner --profile mail --profile imaptest --profile shadow --profile browser --profile labeling down --volumes --remove-orphans --timeout 5 || true
+  compose --profile runner --profile mail --profile tls --profile imaptest --profile shadow --profile browser --profile labeling down --volumes --remove-orphans --timeout 5 || true
   exit "$status"
 }
 
@@ -146,7 +154,7 @@ trap teardown EXIT
 trap 'exit 130' INT TERM
 
 # A run killed before its trap ran leaves its project behind.
-compose --profile runner --profile mail --profile imaptest --profile shadow --profile browser --profile labeling down --volumes --remove-orphans --timeout 5
+compose --profile runner --profile mail --profile tls --profile imaptest --profile shadow --profile browser --profile labeling down --volumes --remove-orphans --timeout 5
 if [ "$COMMAND" = online ]; then
   compose build --with-dependencies online offline
   compose run --rm offline sh /sut/quiet.sh
@@ -224,6 +232,13 @@ case $COMMAND in
     compose build --with-dependencies mail
     compose run --rm mail | tee /dev/stderr | grep '^test result: ok\. [1-9][0-9]* passed' > /dev/null || {
       echo "FAIL: the tests of the mail failed or did not run" >&2
+      exit 1
+    }
+    ;;
+  tls)
+    compose build --with-dependencies tls-ways
+    compose run --rm tls-ways | tee /dev/stderr | grep '^test result: ok\. 1 passed' > /dev/null || {
+      echo "FAIL: the test of the ways to other servers failed or did not run" >&2
       exit 1
     }
     ;;

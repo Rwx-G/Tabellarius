@@ -7,12 +7,15 @@ use std::num::NonZeroU64;
 use tabellarius_identity::SuppressionCause;
 use tabellarius_types::catalog::CatalogMessage;
 use tabellarius_types::id::{AllocatedId, DeliveryId};
+use tabellarius_types::limits::TLS_FALLBACK_RETENTION;
 
 use crate::{
-    Answer, AnsweredCommand, BounceReport, EnhancedCode, FailureClass, Judgment, KNOWN_ANSWERS,
-    KnownAnswer, KnownCause, OwnCause, Reply, SuppressedBy,
+    Answer, AnsweredCommand, BounceReport, Downgrade, EnhancedCode, FailureClass, FallbackCause,
+    Judgment, KNOWN_ANSWERS, KnownAnswer, KnownCause, OwnCause, Protection, Reply, SuppressedBy,
+    TlsWay,
 };
 
+use super::attempts::attempt;
 use super::failure_classes::strays;
 
 /// The codes at the ends of the range of `known`, in each of its classes.
@@ -401,6 +404,48 @@ fn each_of_our_own_causes_has_a_message_of_its_own() {
     let codes: BTreeSet<_> = OwnCause::ALL.iter().map(|it| it.message().code()).collect();
     assert_eq!(codes.len(), OwnCause::ALL.len());
     assert!(codes.iter().all(|code| code.starts_with("delivery.own.")));
+}
+
+#[test]
+fn each_fallback_has_a_message_that_says_what_it_is_and_why() {
+    let (host, mut codes) = ("mx1.example.net", BTreeSet::new());
+    let made = |way, protection| {
+        let id = DeliveryId::from_allocated(NonZeroU64::MIN);
+        let mut detail = attempt(id, 1, 1, None).detail;
+        (detail.way, detail.protection) = (way, protection);
+        detail
+    };
+    for &cause in FallbackCause::ALL {
+        let why = match cause {
+            FallbackCause::Failure => "-after-failure",
+            FallbackCause::Memory => "-remembered",
+        };
+        for (way, what) in [
+            (TlsWay::Classical(cause), "delivery.tls.classical"),
+            (TlsWay::Plaintext(cause), "delivery.tls.plaintext"),
+        ] {
+            // No connection was made, for all that is known.
+            let detail = made(way, Protection::Undecided);
+            let message = detail.fallback().expect("a message");
+            assert_eq!(message.code(), format!("{what}{why}"));
+            assert!(message.to_string().contains(host));
+            assert!(message.to_string().contains("was tried"), "{message}");
+            codes.insert(message.code());
+            for reason in [Downgrade::NotOffered, Downgrade::NoExtensions] {
+                let detail = made(way, Protection::Plaintext(reason));
+                assert_eq!(detail.fallback(), None, "{way:?}");
+            }
+        }
+    }
+    assert_eq!(codes.len(), 2 * FallbackCause::ALL.len());
+    let offered = made(TlsWay::Offered, Protection::Undecided);
+    assert_eq!(offered.fallback(), None);
+}
+
+#[test]
+fn the_guide_says_how_long_a_fallback_is_remembered() {
+    let days = TLS_FALLBACK_RETENTION.as_secs() / (24 * 3_600);
+    assert!(GUIDE.contains(&format!("remembers that for {days} days")));
 }
 
 const GUIDE: &str = include_str!("../../../../docs/operations/delivery-history.md");

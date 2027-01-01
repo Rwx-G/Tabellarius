@@ -598,6 +598,10 @@ async fn closed_records_slow_no_search() {
             sql::SHORTEN_POLICIES,
             "mta_sts_policies_by_expiry (expires_at>?)",
         ),
+        (sql::FALLBACKS_TO_PRUNE, "tls_fallbacks_by_time (since<?)"),
+        (sql::FALLBACKS_TO_PRUNE, "tls_fallbacks_by_time (since>?)"),
+        (sql::PRUNE_OLD_FALLBACKS, "tls_fallbacks_by_time (since<?)"),
+        (sql::PRUNE_LATE_FALLBACKS, "tls_fallbacks_by_time (since>?)"),
     ];
     for &(name, statement) in sql::ALL.iter().chain(&others) {
         let explain = format!("EXPLAIN QUERY PLAN {statement}");
@@ -619,9 +623,16 @@ async fn closed_records_slow_no_search() {
         for step in &plan {
             // The indexes of the bodies have what is open alone, and so does
             // the table of the recipients that wait.
-            let reads_all = ["inbound_", "outbound_", "delivery_", "sending_", "mta_sts_"]
-                .iter()
-                .any(|table| step.starts_with(&format!("SCAN {table}")))
+            let reads_all = [
+                "inbound_",
+                "outbound_",
+                "delivery_",
+                "sending_",
+                "mta_sts_",
+                "tls_",
+            ]
+            .iter()
+            .any(|table| step.starts_with(&format!("SCAN {table}")))
                 && !step.contains("_by_body")
                 && !step.starts_with("SCAN outbound_recipients");
             assert!(

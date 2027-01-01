@@ -91,7 +91,7 @@ use tokio_util::sync::CancellationToken;
 
 use self::harness::{
     ADDRESS, ADDRESS_VARIABLE, FOREIGN_UID, PANIC_PAYLOAD, RELEASE_FILE, SERVICE_UID, Server, Site,
-    assert_no_personal_data, now, wait_until,
+    assert_no_personal_data, now, wait_for, wait_until,
 };
 use crate::admin_socket::{AdminSocket, Service};
 use crate::bootstrap::{Bootstrap, LogLevel};

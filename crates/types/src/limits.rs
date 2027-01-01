@@ -586,14 +586,15 @@ pub const WRITER_TASK_BYTES: u64 = 32 * KIB;
 /// settings handles, directory and spam tables). S4 measured the skeleton
 /// at 0.4 MiB; the rest is a share for the real binary, less what
 /// [`FETCHES_BYTES`], [`SENDING_IDENTITIES_BYTES`], [`SENDING_COUNTS_BYTES`],
-/// [`DKIM_OPEN_KEYS_BYTES`], [`MTA_STS_UNWRITTEN_BYTES`] and
-/// [`TRUST_ANCHORS_BYTES`] took of it.
+/// [`DKIM_OPEN_KEYS_BYTES`], [`MTA_STS_UNWRITTEN_BYTES`],
+/// [`TLS_FALLBACKS_UNWRITTEN_BYTES`] and [`TRUST_ANCHORS_BYTES`] took of it.
 pub const PROCESS_BASELINE_BYTES: u64 = 8 * MIB
     - FETCHES_BYTES
     - SENDING_IDENTITIES_BYTES
     - SENDING_COUNTS_BYTES
     - DKIM_OPEN_KEYS_BYTES
     - MTA_STS_UNWRITTEN_BYTES as u64
+    - TLS_FALLBACKS_UNWRITTEN_BYTES
     - TRUST_ANCHORS_BYTES;
 
 /// All `moka` caches together, but the resolver's
@@ -1653,6 +1654,20 @@ const _: () = assert!(
         <= MTA_STS_UNWRITTEN_BYTES,
     "the largest policy leaves no room to another"
 );
+
+/// How long a mail server that TLS as it is offered did not reach is remembered
+/// by what reached it (FR-41), counted from the failure.
+pub const TLS_FALLBACK_RETENTION: Duration = Duration::from_secs(7 * DAY_SECONDS);
+
+/// The mail servers whose change waits for the journal, a second at most while
+/// the disk takes it. One that finds no place is not remembered, which costs the
+/// next message its failed connections again. An initial value.
+pub const TLS_FALLBACKS_UNWRITTEN_MAX: usize = 64;
+
+/// What they take, in memory and in the journal: a name in each, and the
+/// entries themselves. Taken from [`PROCESS_BASELINE_BYTES`].
+pub const TLS_FALLBACKS_UNWRITTEN_BYTES: u64 =
+    TLS_FALLBACKS_UNWRITTEN_MAX as u64 * 2 * (DOMAIN_NAME_MAX_BYTES + 256) as u64;
 
 /// The policies one round of maintenance deletes once they expired: many are of
 /// domains nobody writes to any more.
@@ -3001,8 +3016,13 @@ pub const OUTBOUND_IDLE_CONNECTIONS_MAX: usize = 8;
 pub const OUTBOUND_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long it may take to greet, and to reply to a command (RFC 5321, sections
-/// 4.5.3.2.1 to 4.5.3.2.3), a TLS handshake included.
+/// 4.5.3.2.1 to 4.5.3.2.3).
 pub const OUTBOUND_REPLY_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// How long the handshake with a mail server may take. Much longer than any
+/// needs: past it another connection is made with less, maybe without TLS. Two
+/// that come to nothing still leave the attempt most of its time.
+pub const OUTBOUND_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How long it may take to reply to `DATA` (RFC 5321, section 4.5.3.2.4).
 pub const OUTBOUND_DATA_TIMEOUT: Duration = Duration::from_secs(2 * 60);
@@ -3060,8 +3080,8 @@ pub const OUTBOUND_PIECE_BYTES: usize = 16 * KIB as usize;
 /// The memory of one attempt, its part of [`OUTBOUND_SPOOL_MEMORY_BYTES`]
 /// excluded: the envelope with its results, the command lines, the pieces of the
 /// message and of the spool file, the TLS session with the TLSA records it is
-/// checked by, and the commit of the results.
-/// `crates/smtp/tests` measures it, and about a quarter more is reserved.
+/// checked by, the addresses that failed before, and the commit of the results.
+/// `crates/smtp/tests` measures it, and about a thirteenth more is reserved.
 pub const OUTBOUND_TRANSACTION_BYTES: u64 = 408 * KIB;
 
 /// The rows that say where the attempts went, while they wait for their turn of
@@ -5278,6 +5298,10 @@ pub const MEMORY_BUDGET: &[BudgetLine] = &[
     line(
         "MTA-STS policies not written yet",
         MTA_STS_UNWRITTEN_BYTES as u64,
+    ),
+    line(
+        "mail servers that TLS did not reach, not written yet",
+        TLS_FALLBACKS_UNWRITTEN_BYTES,
     ),
     line("requests to URLs from outside", FETCHES_BYTES),
     line(

@@ -67,7 +67,8 @@
 //!   beside it ([`record_attempts`], [`attempts()`]), which goes with it
 //!   ([`AttemptSweep`]).
 //! - The policies the domains of the recipients publish for how that is done are
-//!   in another one ([`MtaStsPolicies`]), until they expire.
+//!   in another one ([`MtaStsPolicies`]), until they expire, and the mail servers
+//!   that TLS as it is offered did not reach in a third ([`TlsFallbacks`]).
 //!
 //! A receiver may still give a message up that it took. Its report comes by mail,
 //! to an address made for that one Delivery record: [`sent_delivery`] says what
@@ -116,6 +117,7 @@ mod attempts;
 mod bounces;
 mod claims;
 mod failure_classes;
+mod fallbacks;
 mod history;
 mod inbound;
 mod known_answers;
@@ -133,12 +135,13 @@ mod suppressed;
 mod tests;
 
 pub use attempts::{
-    AppliedPolicy, Attempt, AttemptDetail, AttemptSweep, Downgrade, PolicyMode, Protection,
-    TlsFailure, TlsFailureKind, attempts, record_attempts,
+    AppliedPolicy, Attempt, AttemptDetail, AttemptSweep, Downgrade, FallbackCause, PolicyMode,
+    Protection, TlsFailure, TlsFailureKind, TlsWay, attempts, record_attempts,
 };
 pub use bounces::{BounceRefused, BounceReport, RecordBounce, SentDelivery, sent_delivery};
 pub use claims::{Claim, ClaimedRecipient, Outbound, WaitingRecipients};
 pub use failure_classes::{ClassRow, Codes, FAILURE_CLASSES, FailureClass, Judgment};
+pub use fallbacks::{FallbackNotKept, TlsFallback, TlsFallbacks};
 pub use history::{
     DeliveryHistory, DeliveryStep, DeliverySummary, HistoryPage, HistoryPosition, HistoryQuery,
     InvalidPlace, SentMessage, StepPosition, read_delivery, search_history,

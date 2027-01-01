@@ -12,8 +12,8 @@ use super::outbound::{all, claim, delivered, delivery, external, outbound, queue
 use super::*;
 use crate::{
     Answer, AnsweredCommand, AppliedPolicy, Attempt, AttemptDetail, AttemptSweep, Downgrade,
-    OwnCause, PolicyMode, Protection, Reply, TlsFailure, TlsFailureKind, attempts, prune_history,
-    record_attempts,
+    FallbackCause, OwnCause, PolicyMode, Protection, Reply, TlsFailure, TlsFailureKind,
+    TlsFallback, TlsWay, attempts, prune_history, record_attempts,
 };
 
 const DAY: i64 = 24 * 3_600_000;
@@ -32,6 +32,7 @@ pub(super) fn attempt(
             mx: format!("mx{host}.example.net"),
             address: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, host))),
             source: None,
+            way: TlsWay::Offered,
             protection: Protection::Undecided,
             policy: AppliedPolicy::None,
             failure: None,
@@ -73,6 +74,11 @@ fn a_cause_and_what_an_attempt_met_keep_their_codes() {
     );
     assert_eq!(u8::from(Downgrade::NotOffered), 1);
     assert_eq!(u8::from(Downgrade::NoExtensions), 2);
+    assert_eq!(u8::from(Downgrade::Fallback), 3);
+    assert_eq!(u8::from(FallbackCause::Failure), 1);
+    assert_eq!(u8::from(FallbackCause::Memory), 2);
+    assert_eq!(u8::from(TlsFallback::Classical), 1);
+    assert_eq!(u8::from(TlsFallback::Plaintext), 2);
     assert_eq!(u8::from(PolicyMode::Testing), 1);
     assert_eq!(u8::from(PolicyMode::Enforce), 2);
     // With the names of RFC 8460, section 4.3.
@@ -113,7 +119,35 @@ fn a_row_from_before_the_policies_is_read() {
         ..attempt(delivery(1), 1, 1, None).detail
     };
     assert_eq!(read, expected);
-    assert!(AttemptDetail::from_row(&[3, 0]).is_err());
+    assert!(AttemptDetail::from_row(&[4, 0]).is_err());
+}
+
+/// A server of an earlier build wrote this one, with version 2.
+#[test]
+fn a_row_from_before_the_fallbacks_is_read() {
+    let mut row = vec![2, 14];
+    row.extend(b"mx.example.net");
+    // An address of IPv4, no source, no TLS for it was not offered, the policy
+    // `a` of `b.example` in the mode `testing`.
+    row.extend([1, 0, 192, 0, 2, 1, 0, 1, 1, 1, 9]);
+    row.extend(b"b.example");
+    row.extend([1, b'a', 1]);
+    // The server offers no `STARTTLS`, for the reason `c`, its policy was had,
+    // and no answer.
+    row.extend([1, 1, 1, b'c', 0, 0]);
+    let read = AttemptDetail::from_row(&row).expect("read");
+    let expected = AttemptDetail {
+        mx: "mx.example.net".to_owned(),
+        protection: Protection::Plaintext(Downgrade::NotOffered),
+        policy: AppliedPolicy::MtaSts {
+            domain: "b.example".to_owned(),
+            id: "a".to_owned(),
+            mode: PolicyMode::Testing,
+        },
+        failure: Some(TlsFailure::new(TlsFailureKind::StartTlsNotSupported, "c")),
+        ..attempt(delivery(1), 1, 1, None).detail
+    };
+    assert_eq!(read, expected);
 }
 
 #[test]
@@ -169,9 +203,11 @@ async fn the_addresses_of_each_try_are_read_back_in_their_order() {
         version: "TLSv1.3".to_owned(),
         group: Some("X25519".to_owned()),
     };
+    secured.detail.way = TlsWay::Classical(FallbackCause::Failure);
     secured.detail.source = Some(Ipv4Addr::new(192, 0, 2, 200).into());
     let mut plain = attempt(delivery(1), 2, 3, None);
     plain.detail.protection = Protection::Plaintext(Downgrade::NoExtensions);
+    plain.detail.way = TlsWay::Plaintext(FallbackCause::Memory);
     plain.detail.policy = AppliedPolicy::MtaSts {
         domain: "example.net".to_owned(),
         id: "1".to_owned(),

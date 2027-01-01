@@ -3,7 +3,8 @@
 //! same words are read whole and cut into reads: what was sent and what each
 //! recipient got of it is the same. Nobody has the message by word of a server
 //! that was not sent the whole of it, and none of it leaves when that is not
-//! said. A handshake never ends, whatever follows `STARTTLS`.
+//! said. A handshake never ends, whatever follows `STARTTLS`, which a session
+//! without TLS never sends.
 
 #![no_main]
 
@@ -24,7 +25,7 @@ use tabellarius_smtp::outbound::{
     Transaction, Transport, Unsigned, Verdict,
 };
 use tabellarius_store::{Registry, Store};
-use tabellarius_tls::{CertificateCheck, ClientTls, PolicyText};
+use tabellarius_tls::{CertificateCheck, ClientTls, Groups, PolicyText};
 use tabellarius_types::SystemClock;
 use tabellarius_types::alert::NoAlerts;
 use tabellarius_types::bounce::BounceToken;
@@ -164,7 +165,7 @@ struct Heard {
     transactions: Vec<Transaction>,
 }
 
-async fn talk(client: &Client, reads: &[&[u8]]) -> Heard {
+async fn talk(client: &Client, groups: Option<Groups>, reads: &[&[u8]]) -> Heard {
     let sent = Arc::new(Mutex::new(Vec::new()));
     let stream = Scripted {
         // An empty read is the end of the connection.
@@ -184,6 +185,7 @@ async fn talk(client: &Client, reads: &[&[u8]]) -> Heard {
         mail_host: &name("mail.example.org"),
         server: &name("mx.example.net"),
         transport: &transport,
+        groups,
         tls: &client.tls,
         may_be_ourselves: false,
     };
@@ -259,10 +261,19 @@ fn assert_shown(reply: &Reply) {
 }
 
 fuzz_target!(|input: StreamInput<'_>| {
+    for groups in [Some(Groups::AsSet), None] {
+        assert_cuts_change_nothing(&input, groups);
+    }
+});
+
+fn assert_cuts_change_nothing(input: &StreamInput<'_>, groups: Option<Groups>) {
     let client = client();
-    let whole = client.runtime.block_on(talk(client, &[input.stream]));
-    let cut = client.runtime.block_on(talk(client, &input.reads()));
+    let talk = |reads: &[&[u8]]| client.runtime.block_on(talk(client, groups, reads));
+    let (whole, cut) = (talk(&[input.stream]), talk(&input.reads()));
     let asks_for_tls = |heard: &Heard| heard.sent.ends_with(STARTTLS);
+    if groups.is_none() {
+        assert!(!asks_for_tls(&whole), "no TLS is tried");
+    }
     if let (Err(_), Err(_)) = (&whole.opened, &cut.opened)
         && asks_for_tls(&whole)
         && asks_for_tls(&cut)
@@ -273,4 +284,4 @@ fuzz_target!(|input: StreamInput<'_>| {
         return;
     }
     assert_eq!(cut, whole);
-});
+}

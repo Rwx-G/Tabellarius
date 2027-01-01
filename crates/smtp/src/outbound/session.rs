@@ -2,7 +2,7 @@
 //! its replies is worth. Nothing here chooses a server or tries again.
 
 use std::io;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,20 +17,22 @@ use tabellarius_queue::{
 };
 use tabellarius_store::StoreError;
 use tabellarius_tls::{
-    CertificateFault, ClientStream, ClientTls, ConnectError, MailStream, Negotiated,
-    versions_offered_to_mail_servers,
+    CertificateCheck, CertificateFault, ClientStream, ClientTls, ConnectError, Groups, MailStream,
+    Negotiated, versions_offered_to_mail_servers,
 };
 use tabellarius_types::host::DomainName;
 use tabellarius_types::limits::{
     OUTBOUND_ANSWER_TEXT_MAX_BYTES, OUTBOUND_BLOCK_TIMEOUT, OUTBOUND_DATA_TIMEOUT,
-    OUTBOUND_PIECE_BYTES, OUTBOUND_QUIT_TIMEOUT, OUTBOUND_REMOTE_ID_MAX_BYTES,
-    OUTBOUND_REPLY_TIMEOUT, OUTBOUND_TRANSACTION_TIMEOUT, SMTP_SENDER_PATIENCE,
+    OUTBOUND_HANDSHAKE_TIMEOUT, OUTBOUND_PIECE_BYTES, OUTBOUND_QUIT_TIMEOUT,
+    OUTBOUND_REMOTE_ID_MAX_BYTES, OUTBOUND_REPLY_TIMEOUT, OUTBOUND_TRANSACTION_TIMEOUT,
+    SMTP_SENDER_PATIENCE,
 };
 use tabellarius_types::text::one_line;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::{Sleep, sleep};
 
 use super::command;
+use super::order::Fault;
 use super::signing::Outgoing;
 use super::transport::Transport;
 
@@ -121,6 +123,8 @@ pub enum Verdict {
 pub struct Transaction {
     /// What it gave for each recipient it was for, in their order.
     pub verdicts: Vec<Verdict>,
+    /// Whether the server took the sender, at least.
+    pub took_sender: bool,
     /// Whether the end of the message was sent: the server may have it.
     pub was_sent: bool,
     /// Why the connection is good for nothing any more, if so.
@@ -152,6 +156,9 @@ pub struct Opening<'a> {
     pub server: &'a DomainName,
     /// What the connection has to be.
     pub transport: &'a Transport,
+    /// The groups of the handshake. Without any there is none, whatever the
+    /// server offers: TLS with it failed before.
+    pub groups: Option<Groups>,
     /// What makes the handshake.
     pub tls: &'a ClientTls,
     /// Whether the server may be this one, which then takes the mail of a
@@ -242,6 +249,9 @@ pub struct NotOpened {
     /// What of TLS the session ended for, or what would have ended it under a
     /// policy that is not enforced.
     pub tls: Option<TlsFailure>,
+    /// Why the handshake failed, where another connection may do better. It is
+    /// over once the server answered over TLS: what it says then is of SMTP.
+    pub fault: Option<Fault>,
 }
 
 impl NotOpened {
@@ -250,6 +260,7 @@ impl NotOpened {
             failure,
             protection,
             tls: None,
+            fault: None,
         })
     }
 
@@ -259,7 +270,14 @@ impl NotOpened {
             failure,
             protection,
             tls: Some(tls),
+            fault: None,
         })
+    }
+
+    /// The same, where the handshake failed by `fault`.
+    fn by(mut self: Box<Self>, fault: Fault) -> Box<Self> {
+        self.fault = Some(fault);
+        self
     }
 }
 
@@ -279,6 +297,29 @@ fn tls_failure(error: &ConnectError) -> TlsFailure {
     TlsFailure::new(kind, &error.to_string())
 }
 
+/// Why the handshake ended with `error`, where its certificate was checked as
+/// `check` says. None for a fault of this server, and for a certificate that is
+/// refused. Where none is, the server showed none at all.
+fn fault_of(error: &ConnectError, check: &CertificateCheck) -> Option<Fault> {
+    let is_checked = match check {
+        CertificateCheck::Authorities(_) | CertificateCheck::Records { .. } => true,
+        CertificateCheck::Nothing | CertificateCheck::Reported(_) => false,
+    };
+    match error {
+        ConnectError::Policy(_) | ConnectError::NotAName => None,
+        ConnectError::Certificate(_) => (!is_checked).then_some(Fault::Broken),
+        ConnectError::Handshake(_) if error.refuses_version() => Some(Fault::Version),
+        ConnectError::Handshake(_) => Some(Fault::Broken),
+    }
+}
+
+/// What a policy that is not enforced has recorded of a connection without TLS
+/// that no TLS was tried for.
+fn no_tls_tried() -> TlsFailure {
+    let reason = "no TLS is tried, for a handshake with the server failed before";
+    TlsFailure::new(TlsFailureKind::ValidationFailure, reason)
+}
+
 fn no_starttls() -> TlsFailure {
     let reason = "the server does not offer STARTTLS";
     TlsFailure::new(TlsFailureKind::StartTlsNotSupported, reason)
@@ -296,6 +337,8 @@ pub struct ClientSession<S> {
     shortfall: Option<TlsFailure>,
     /// Whether the server has a transaction open that came to nothing.
     is_dirty: bool,
+    /// Whether the server took a sender, in any transaction.
+    has_taken_sender: bool,
 }
 
 /// Shows neither the server nor what it said.
@@ -310,9 +353,10 @@ impl<S> std::fmt::Debug for ClientSession<S> {
 
 impl<S: AsyncRead + AsyncWrite + Unpin> ClientSession<S> {
     /// Waits for the greeting over `stream`, says hello, and makes the
-    /// handshake where the server offers it.
+    /// handshake where the server offers it, unless `opening` has no groups.
     ///
-    /// A handshake that fails ends the session: nothing goes on in plaintext.
+    /// A handshake that fails ends the session: nothing goes on in plaintext over
+    /// the same connection.
     pub async fn open(
         stream: S,
         opening: Opening<'_>,
@@ -324,15 +368,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientSession<S> {
             server: opening.server.as_str().into(),
             capabilities: 0,
             size_max: 0,
-            protection: Protection::Undecided,
+            protection: match opening.groups {
+                Some(_) => Protection::Undecided,
+                None => Protection::Plaintext(Downgrade::Fallback),
+            },
             shortfall: None,
             is_dirty: false,
+            has_taken_sender: false,
         };
         if let Err(failure) = session.greet(opening, deadline).await {
             return Err(NotOpened::new(failure, session.protection));
         }
+        let Some(groups) = opening.groups else {
+            session.shortfall = Some(no_tls_tried());
+            return Ok(session);
+        };
         if session.offers(EXT_START_TLS) {
-            return session.encrypt(opening, deadline).await;
+            return session.encrypt(opening, groups, deadline).await;
         }
         if !opening.transport.allows_plaintext {
             let (failure, protection) = (Failure::Tls, session.protection);
@@ -351,7 +403,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientSession<S> {
         let greeting = self.expect(2, AnsweredCommand::Connect, greeting)?;
         let named = greeting.message.split_whitespace().next();
         opening.check_name(named)?;
-        self.protection = match self.hello(opening, deadline).await? {
+        let knows_extensions = self.hello(opening, deadline).await?;
+        if opening.groups.is_none() {
+            return Ok(());
+        }
+        self.protection = match knows_extensions {
             true => Protection::Plaintext(Downgrade::NotOffered),
             false => Protection::Plaintext(Downgrade::NoExtensions),
         };
@@ -362,7 +418,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientSession<S> {
     }
 
     /// Says `EHLO`, and `HELO` to a server that does not know it. Returns
-    /// whether it did.
+    /// whether it did. One that offered `STARTTLS` before does, so it refuses a
+    /// session without TLS.
     async fn hello(
         &mut self,
         opening: Opening<'_>,
@@ -372,7 +429,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientSession<S> {
         let mail_host = opening.mail_host;
         let hello = format!("EHLO {mail_host}\r\n");
         let reply = self.ask(&hello, OUTBOUND_REPLY_TIMEOUT, deadline).await?;
-        if reply.code / 100 == 5 {
+        if reply.code / 100 == 5 && opening.groups.is_some() {
             let hello = format!("HELO {mail_host}\r\n");
             let reply = self.ask(&hello, OUTBOUND_REPLY_TIMEOUT, deadline).await?;
             let reply = self.expect(2, AnsweredCommand::Hello, reply)?;
@@ -389,6 +446,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientSession<S> {
     async fn encrypt(
         mut self,
         opening: Opening<'_>,
+        groups: Groups,
         deadline: &mut Deadline,
     ) -> Result<Self, Box<NotOpened>> {
         let asked = match self
@@ -402,7 +460,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientSession<S> {
             let reason = format!("STARTTLS is answered {} {}", reply.code, reply.text);
             let tls = TlsFailure::new(TlsFailureKind::StartTlsNotSupported, &reason);
             let failure = Failure::Refused(Arc::clone(reply));
-            return Err(NotOpened::without_tls(failure, self.protection, tls));
+            let not_opened = NotOpened::without_tls(failure, self.protection, tls);
+            return Err(not_opened.by(Fault::StartTlsRefused));
         }
         // What came with the reply would be taken for replies over TLS.
         if let Err(failure) = asked.and_then(|_| match self.replies.is_empty() {
@@ -421,14 +480,31 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientSession<S> {
         };
         let invalid = |reason| TlsFailure::new(TlsFailureKind::ValidationFailure, reason);
         let check = &opening.transport.certificate;
+        let or_plaintext = opening.transport.allows_plaintext;
+        let offer = match opening.tls.offer(groups, or_plaintext) {
+            Ok(offer) => offer,
+            Err(error) => return Err(failed(tls_failure(&error.into()))),
+        };
+        let server = opening.server.as_str();
+        // That of the first answer over TLS too, which is a part of it.
+        let mut limit = pin!(sleep(OUTBOUND_HANDSHAKE_TIMEOUT));
         let connecting = opening
             .tls
-            .connect_to_mail_server(check, opening.server.as_str(), stream);
-        let connected = deadline.within(OUTBOUND_REPLY_TIMEOUT, connecting).await;
+            .connect_to_mail_server(&offer, check, server, stream);
+        let connected = deadline
+            .within(OUTBOUND_HANDSHAKE_TIMEOUT, connecting)
+            .await;
         let MailStream { stream, refused } = match connected {
             Some(Ok(connected)) => connected,
-            Some(Err(error)) => return Err(failed(tls_failure(&error))),
-            None => return Err(failed(invalid("the handshake took too long"))),
+            Some(Err(error)) => {
+                let mut not_opened = failed(tls_failure(&error));
+                not_opened.fault = fault_of(&error, check);
+                return Err(not_opened);
+            }
+            None => {
+                let late = failed(invalid("the handshake took too long"));
+                return Err(late.by(Fault::Broken));
+            }
         };
         let Some(negotiated) = Negotiated::of_client(&stream) else {
             return Err(failed(invalid("the handshake is not over")));
@@ -443,12 +519,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientSession<S> {
             shortfall: refused.as_ref().map(tls_failure),
             ..self
         };
-        match session.hello(opening, deadline).await {
+        let answered = tokio::select! {
+            biased;
+            answered = session.hello(opening, deadline) => answered,
+            () = &mut limit => Err(Failure::Silent),
+        };
+        match answered {
             Ok(_) => Ok(session),
+            // A server of TLS 1.3 may say only then that it takes nothing of it.
+            Err(Failure::Lost | Failure::Silent) => {
+                let unanswered = failed(invalid("nothing is answered over TLS"));
+                Err(unanswered.by(Fault::Broken))
+            }
             Err(failure) => Err(Box::new(NotOpened {
                 failure,
                 protection: session.protection,
                 tls: session.shortfall,
+                fault: None,
             })),
         }
     }
@@ -468,8 +555,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientSession<S> {
     }
 
     /// Sends `message` to those of its recipients that `chosen` has the places
-    /// of, which share a return path, as far as the server takes it. What is refused before anything was
-    /// sent leaves the connection as it is.
+    /// of, which share a return path, as far as the server takes it. What is
+    /// refused before anything was sent leaves the connection as it is.
     pub async fn send(
         &mut self,
         message: &Outgoing<'_>,
@@ -609,7 +696,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientSession<S> {
                 }
                 let is_full = matches!(reply.code, 452 | 552) && is_taken;
                 match (slot, self.expect(2, command, reply)) {
-                    (None, Ok(_)) => self.is_dirty = true,
+                    (None, Ok(_)) => {
+                        self.is_dirty = true;
+                        self.has_taken_sender = true;
+                        verdicts.took_sender = true;
+                    }
                     (Some(_), Ok(_)) => is_taken = true,
                     (None, Err(Failure::Refused(reply))) => refused = Some(reply),
                     (Some(slot), Err(Failure::Refused(reply))) => {
@@ -659,6 +750,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientSession<S> {
         text.end();
         self.write(&text.bytes, OUTBOUND_BLOCK_TIMEOUT, deadline)
             .await
+    }
+
+    /// Whether the server took a sender since the session began.
+    pub(super) fn has_taken_sender(&self) -> bool {
+        self.has_taken_sender
     }
 
     /// Whether the server took a sender, and the transaction came to no end.
@@ -875,6 +971,7 @@ impl Stuffed {
 struct Verdicts {
     places: Vec<usize>,
     verdicts: Vec<Option<Verdict>>,
+    took_sender: bool,
 }
 
 impl Verdicts {
@@ -908,6 +1005,7 @@ impl Verdicts {
         Self {
             places: chosen.to_vec(),
             verdicts: verdicts.collect(),
+            took_sender: false,
         }
     }
 
@@ -957,6 +1055,7 @@ impl Verdicts {
         });
         Transaction {
             verdicts: verdicts.collect(),
+            took_sender: self.took_sender,
             was_sent,
             broken,
         }
