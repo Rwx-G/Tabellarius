@@ -1725,6 +1725,32 @@ fn another_user_is_kept_out_by_the_file_mode_then_by_its_uid() {
 const REFERENCE_INBOUND_RECORDS: u64 = 2_000;
 const REFERENCE_OPEN_EVERY: u64 = 20;
 
+/// The closed messages that left, in the same data set.
+const REFERENCE_OUTBOUND_MESSAGES: u64 = 100_000;
+
+/// Stores that many closed messages, each with the record of one recipient
+/// and its events.
+async fn store_closed_messages(store: &Store) {
+    let now = SystemClock.now_unix_ms();
+    let rows = format!(
+        "WITH RECURSIVE n(i) AS
+             (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {REFERENCE_OUTBOUND_MESSAGES})
+         INSERT INTO outbound_messages (id, origin, submitter, received_id, size, tls,
+                submitted_at, expires_at, closed_at)
+         SELECT 'closed-' || i, 1, 1, 'a2b3c4d5e6f7', 1000, 1, {now}, {now}, {now} FROM n;
+         INSERT INTO delivery_records (message, origin, submitter, recipient, recipient_key,
+                submitted_at, status, status_at)
+         SELECT position, 1, 1, 'user03@example.net', 'user03@example.net', {now}, 4, {now}
+         FROM outbound_messages;
+         INSERT INTO delivery_events (delivery, number, kind, at)
+         SELECT id, value, value, {now}
+         FROM delivery_records CROSS JOIN
+                (SELECT 1 AS value UNION ALL SELECT 2 UNION ALL SELECT 4) AS event"
+    );
+    let inserted = store.tamper(DatabaseName::Queue, rows).await;
+    inserted.expect("inserted");
+}
+
 /// Accepts a message for two accounts, whose copies are delivered at once if
 /// it `is_closed`.
 async fn store_inbound_record(store: &Store, is_closed: bool) {
@@ -1930,8 +1956,8 @@ async fn fill(store: &Arc<Store>, directory: &Arc<Directory>, accounts: Vec<Acco
 
 /// The startup gate (NFR-7), on the reference number of accounts. It gives
 /// each its keys, its database, a Hosted domain and messages, and stores a
-/// setting, each change with its audit entry, and inbound records; what later
-/// stories store joins the data set with them.
+/// setting, each change with its audit entry, inbound records and the history of
+/// messages that left; what later stories store joins the data set with them.
 #[test]
 #[ignore = "timed on a release build: sh scripts/check.sh startup"]
 fn the_server_accepts_in_time_on_the_reference_data_set() {
@@ -1978,6 +2004,7 @@ fn the_server_accepts_in_time_on_the_reference_data_set() {
         for number in 0..REFERENCE_INBOUND_RECORDS {
             store_inbound_record(&store, number % REFERENCE_OPEN_EVERY != 0).await;
         }
+        store_closed_messages(&store).await;
         let store = Arc::into_inner(store).expect("the last holder");
         store.close().await.expect("closed");
     });
@@ -4536,7 +4563,7 @@ fn the_maintenance_job_closes_an_idle_account_database() {
         let maintaining = tokio::spawn(crate::maintenance::run(
             Arc::clone(&store),
             Arc::new(alerts),
-            crate::maintenance::auth_of_nobody(),
+            crate::maintenance::tended_by_nobody(&clock),
             |_| None,
             scrubber(),
             Arc::clone(&clock) as _,
@@ -4578,7 +4605,7 @@ fn the_maintenance_job_deletes_the_old_rows_of_the_rejection_log() {
         let maintaining = tokio::spawn(crate::maintenance::run(
             Arc::clone(&store),
             Arc::new(alerts),
-            crate::maintenance::auth_of_nobody(),
+            crate::maintenance::tended_by_nobody(&clock),
             |_| None,
             scrubber(),
             Arc::clone(&clock) as _,

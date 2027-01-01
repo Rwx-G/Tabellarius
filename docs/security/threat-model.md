@@ -7,7 +7,7 @@ This document covers what exists today: the encrypted store of epic 1 (crates `c
 ## Assets
 
 - **Mail and metadata.** Message bodies and attachments are stored as sealed blobs. Mailboxes, flags, threads and the search index are rows in each account's `account.db`.
-- **Server state.** Accounts, domains, credentials, DKIM private keys and settings live in `global.db`; the messages in transit live in `queue.db` and `queue/blobs/`: so far the inbound ones that lead to several accounts, and later the outbound queue.
+- **Server state.** Accounts, domains, credentials, DKIM private keys and settings live in `global.db`; the messages in transit live in `queue.db` and `queue/blobs/`: the inbound ones that lead to several accounts, and those that leave until each recipient has ended. `queue.db` also has the Delivery history: who sent to whom, when, and what the receiver answered, cut to a bounded length. It goes 30 days after the message closed, or after what `outbound.history_retention` says, 7 to 90 days. The address of the client that submitted a message is not in it; the inbound record of its local recipients has it until their copies are made. The op log keeps what an op held until it is truncated.
 - **Keys.** The Master key (KEK), the server and account data keys (DEKs) and the keys derived from them.
 
 ## Key hierarchy

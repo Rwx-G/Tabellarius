@@ -25,19 +25,20 @@ use std::time::Duration;
 use axum::Router;
 use rustix::fs::Mode;
 use tabellarius_acme::{Challenge, Environment, Issuance, addresses_through, published_through};
-use tabellarius_admin::{Admin, Labeling, Outbound, ShadowSource, ViewAddress};
+use tabellarius_admin::{Admin, Labeling, ShadowSource, ViewAddress};
 use tabellarius_alert::Alerts;
 use tabellarius_auth::{Auth, BreachedPasswords};
 use tabellarius_config::{Ignored, Settings, SettingsRegistry};
 use tabellarius_content::Content;
 use tabellarius_crypto::MasterKeys;
-use tabellarius_delivery::Reception;
+use tabellarius_delivery::{Reception, Submissions};
 use tabellarius_directory::{Directory, UsageHook};
 use tabellarius_dns::{Dns, TrustAnchor};
 use tabellarius_dnscheck::outbound::{Ipv6Site, Ipv6Watch};
 use tabellarius_dnscheck::{Lookup, Verifier};
 use tabellarius_http::SecureWeb;
 use tabellarius_identity::Identities;
+use tabellarius_queue::Outbound;
 use tabellarius_sandbox::{Program, Role, Sandbox};
 use tabellarius_spam::learning::Learner;
 use tabellarius_spam::reputation::{self, Reputation};
@@ -142,11 +143,11 @@ pub(crate) fn serve(
                 acme,
                 mta_sts,
                 smtp_inbound,
-                outbound,
                 spam,
                 auth_limits,
                 reputation,
                 content,
+                outbound,
             },
     } = registries;
     let server = Server {
@@ -155,11 +156,11 @@ pub(crate) fn serve(
         acme,
         mta_sts,
         smtp_inbound,
-        outbound,
         spam,
         auth_limits,
         reputation,
         content,
+        outbound,
         bootstrap,
         resolv_conf: resolv_conf.to_owned(),
         uid,
@@ -225,11 +226,11 @@ struct Server {
     acme: AcmeSettings,
     mta_sts: MtaStsSettings,
     smtp_inbound: SmtpInboundSettings,
-    outbound: OutboundSettings,
     spam: SpamSettings,
     auth_limits: AuthLimitsSettings,
     reputation: ReputationSettings,
     content: ContentSettings,
+    outbound: OutboundSettings,
     bootstrap: Bootstrap,
     resolv_conf: PathBuf,
     uid: u32,
@@ -250,6 +251,7 @@ struct Running {
     identities: Arc<Identities>,
     auth: Arc<Auth>,
     reception: Arc<Reception>,
+    submissions: Arc<Submissions>,
     sandbox: Arc<Sandbox>,
     /// The admin socket and the network listeners.
     listeners: JoinSet<()>,
@@ -484,6 +486,8 @@ impl Server {
             Arc::clone(&delivery),
             Arc::clone(&directory),
         ));
+        let outbound = Arc::new(Outbound::new(Arc::clone(&self.clock)));
+        let submissions = Arc::new(reception.submissions(Arc::clone(&outbound)));
         let shadow = Arc::new(Shadow {
             store: Arc::clone(store),
             delivery: Arc::clone(&delivery),
@@ -586,7 +590,7 @@ impl Server {
                     .or_else(|| shadow_source_refusal(key, value, &relays.trusted_relays()))
                     .or_else(|| gate.refusal(&of_gate, key, value))
             }),
-            outbound: Outbound {
+            outbound: tabellarius_admin::Outbound {
                 key: OutboundSettings::KEY,
                 sending: Box::new(move || sending.sending(&of_sending)),
                 sources: Box::new(move || sources.sources()),
@@ -627,7 +631,11 @@ impl Server {
             maintenance::run(
                 Arc::clone(store),
                 Arc::clone(alerts),
-                Arc::clone(&auth),
+                maintenance::Tended {
+                    auth: Arc::clone(&auth),
+                    outbound,
+                    history_retention: self.outbound.history_retention(),
+                },
                 {
                     let directory = Arc::clone(&directory);
                     move |last| account_after(&directory, last)
@@ -725,6 +733,7 @@ impl Server {
             identities,
             auth,
             reception,
+            submissions,
             sandbox,
             listeners: serving,
             background,
@@ -820,6 +829,7 @@ impl Server {
                 while running.listeners.join_next().await.is_some() {}
                 while running.background.join_next().await.is_some() {}
                 running.sandbox.finish().await;
+                running.submissions.finish().await;
                 running.reception.finish().await;
                 running.settings.finish().await;
                 running.directory.finish().await;

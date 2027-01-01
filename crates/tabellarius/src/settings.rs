@@ -21,6 +21,7 @@ use tabellarius_spam::{FilePolicy, FileRule, Score, Thresholds, TrustedForwarder
 use tabellarius_types::egress::reputation::{InstallType, Provider, Service, Standing, Switch};
 use tabellarius_types::host::{DomainName, HostRole, HostSet};
 use tabellarius_types::limits::{
+    DELIVERY_HISTORY_RETENTION, DELIVERY_HISTORY_RETENTION_MAX, DELIVERY_HISTORY_RETENTION_MIN,
     DRAIN_DEADLINE_DEFAULT, DRAIN_DEADLINE_MAX, DRAIN_DEADLINE_MIN, MESSAGE_SIZE_MAX_DEFAULT_BYTES,
     MTA_STS_MAX_AGE_DEFAULT, MTA_STS_MAX_AGE_MAX, SIGN_IN_ACCOUNT_BURST_DEFAULT, SIGN_IN_BURST_MAX,
     SIGN_IN_BURST_MIN, SIGN_IN_INTERVAL_DEFAULT, SIGN_IN_INTERVAL_MAX, SIGN_IN_INTERVAL_MIN,
@@ -211,6 +212,20 @@ const MTA_STS_MAX_AGE: Setting<Duration> = Setting {
     },
     needs_restart: false,
     weakens_security: true,
+    public: false,
+    personal: false,
+};
+
+const HISTORY_RETENTION: Setting<Duration> = Setting {
+    key: "outbound.history_retention",
+    reason: "how long the server remembers what became of a message it sent, from the moment nobody waits for it: longer answers later questions, and keeps for longer who wrote to whom",
+    default: DELIVERY_HISTORY_RETENTION,
+    bounds: Range {
+        min: DELIVERY_HISTORY_RETENTION_MIN,
+        max: DELIVERY_HISTORY_RETENTION_MAX,
+    },
+    needs_restart: false,
+    weakens_security: false,
     public: false,
     personal: false,
 };
@@ -412,12 +427,14 @@ const OUTBOUND_SOURCE_IPV6: Setting<String> = Setting {
     personal: false,
 };
 
-/// The `outbound` section: whether mail may leave, and from where.
+/// The `outbound` section: whether mail may leave, and from where, and how long
+/// what became of it is known.
 #[derive(Clone)]
 pub(crate) struct OutboundSettings {
     sending: Handle<String>,
     source_ipv4: Handle<String>,
     source_ipv6: Handle<String>,
+    history_retention: Handle<Duration>,
 }
 
 impl OutboundSettings {
@@ -429,7 +446,14 @@ impl OutboundSettings {
             sending: settings.register(OUTBOUND_SENDING),
             source_ipv4: settings.register(OUTBOUND_SOURCE_IPV4),
             source_ipv6: settings.register(OUTBOUND_SOURCE_IPV6),
+            history_retention: settings.register(HISTORY_RETENTION),
         }
+    }
+
+    /// How long the Delivery history is kept, as it is set at each call.
+    pub(crate) fn history_retention(&self) -> Box<dyn Fn() -> Duration + Send + Sync> {
+        let set = self.history_retention.clone();
+        Box::new(move || set.get())
     }
 
     /// Whether mail may leave now. It may not while an address it has to leave
@@ -983,11 +1007,11 @@ pub(crate) struct Sections {
     pub(crate) acme: AcmeSettings,
     pub(crate) mta_sts: MtaStsSettings,
     pub(crate) smtp_inbound: SmtpInboundSettings,
-    pub(crate) outbound: OutboundSettings,
     pub(crate) spam: SpamSettings,
     pub(crate) auth_limits: AuthLimitsSettings,
     pub(crate) reputation: ReputationSettings,
     pub(crate) content: ContentSettings,
+    pub(crate) outbound: OutboundSettings,
 }
 
 impl Sections {
@@ -1001,11 +1025,11 @@ impl Sections {
         let acme = AcmeSettings::register(&mut settings);
         let mta_sts = MtaStsSettings::register(&mut settings);
         let smtp_inbound = SmtpInboundSettings::register(&mut settings);
-        let outbound = OutboundSettings::register(&mut settings);
         let spam = SpamSettings::register(&mut settings);
         let auth_limits = AuthLimitsSettings::register(&mut settings);
         let reputation = ReputationSettings::register(&mut settings);
         let content = ContentSettings::register(&mut settings);
+        let outbound = OutboundSettings::register(&mut settings);
         more(&mut settings);
         Ok(Self {
             registry: settings.build()?,
@@ -1014,11 +1038,11 @@ impl Sections {
             acme,
             mta_sts,
             smtp_inbound,
-            outbound,
             spam,
             auth_limits,
             reputation,
             content,
+            outbound,
         })
     }
 }
