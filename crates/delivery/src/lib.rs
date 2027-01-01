@@ -45,6 +45,14 @@
 //! [`OutgoingMail::correspondents`] gives the ops for that, and
 //! [`adds_correspondents`] says for which [`OutgoingOrigin`] there are any.
 //!
+//! [`Submissions::submit`] takes a message that is to leave, resolves its
+//! recipients on one snapshot of the directory and makes it durable in one
+//! commit of `queue.db`. Those of other servers wait there for whoever delivers
+//! them ([`Outbound`](tabellarius_queue::Outbound)). Those of this server get
+//! their copies from a record of that same commit, as below, even when there is
+//! one account alone, so that a crash makes none twice. No server layer of the
+//! spam filter judges them, for no stranger sent them.
+//!
 //! # Mail for several accounts
 //!
 //! [`Reception::receive`] is what a session calls for the mail it takes, and
@@ -115,6 +123,7 @@ mod reception;
 mod shadow;
 mod silences;
 mod steps;
+mod submissions;
 mod tasks;
 mod trace;
 mod tries;
@@ -132,4 +141,6 @@ pub use read_again::read_message;
 pub use reception::{Destination, Receipt, ReceiveError, ReceivedMail, Reception};
 pub use shadow::{CopiedRecipient, JudgedCopy, ShadowCopy};
 pub use steps::{Origin, Step};
+pub use submissions::{RecipientRefusal, Submissions, SubmitError, SubmittedMail, WhenEnded};
+pub use tabellarius_queue::{Source, TlsRequirement};
 pub use trace::{ReturnPath, TraceError, TraceHeader};

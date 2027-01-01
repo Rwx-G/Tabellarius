@@ -7,10 +7,10 @@ use std::time::Duration;
 
 use tabellarius_directory::Directory;
 use tabellarius_queue::{
-    Envelope, Findings, InboundId, InboundMessage, QueueError, Target, accept,
+    Envelope, Findings, InboundId, InboundMessage, Outbound, QueueError, Target, accept,
 };
-use tabellarius_spam::{Refusals, Session};
-use tabellarius_store::{IntentStart, OwnedFlow, Store, StoreError};
+use tabellarius_spam::{Refusals, ServerFindings, Session};
+use tabellarius_store::{Batch, IntentStart, OwnedFlow, Store, StoreError};
 use tabellarius_types::Clock;
 use tabellarius_types::actor::{Actor, Principal};
 use tabellarius_types::alert::AlertSink;
@@ -20,7 +20,9 @@ use tokio::sync::Semaphore;
 
 use crate::content::{Announced, IncomingMessage, MayBeStored, stored_size, trace_of_mail};
 use crate::fan_out::{FanOut, FanOuts, intent_id, judged_envelope, trace_of};
+use crate::gauge::Change;
 use crate::pipeline::{Delivered, Delivery, DeliveryError, Recipient, one_takes_mail};
+use crate::submissions::Submissions;
 use crate::tasks::Tasks;
 use crate::trace::TraceError;
 use crate::turns::is_large;
@@ -133,6 +135,13 @@ impl Reception {
         }
     }
 
+    /// The submissions of the server, whose local recipients have their copies
+    /// made here. What leaves waits in `outbound`.
+    pub fn submissions(&self, outbound: Arc<Outbound>) -> Submissions {
+        let (directory, fan_outs) = (Arc::clone(&self.directory), Arc::clone(&self.fan_outs));
+        Submissions::new(directory, fan_outs, outbound)
+    }
+
     /// Takes `mail` and says where it is: it may be acknowledged then, and
     /// never on an error.
     ///
@@ -242,11 +251,7 @@ impl Reception {
             );
             (message, accounts)
         });
-        let findings = judging.await?.to_bytes().unwrap_or_else(|error| {
-            // The copies are judged without them.
-            tracing::error!(%error, "the findings of a message cannot be kept");
-            Vec::new()
-        });
+        let findings = kept(&*judging.await?);
         // A caller that leaves while it waits leaves nothing behind.
         let large_turn = if is_large(size) {
             Some(Arc::clone(&self.large_turns).acquire_owned().await)
@@ -262,7 +267,7 @@ impl Reception {
             received_at_unix_ms,
             text,
             may_be_stored,
-            findings: Findings(findings),
+            findings,
         };
         let (store, fan_outs) = (Arc::clone(store), Arc::clone(&self.fan_outs));
         let recording = async move {
@@ -324,6 +329,15 @@ impl Reception {
     }
 }
 
+/// `findings` as a record keeps them.
+pub(crate) fn kept(findings: &ServerFindings) -> Findings {
+    Findings(findings.to_bytes().unwrap_or_else(|error| {
+        // The copies are judged without them.
+        tracing::error!(%error, "the findings of a message cannot be kept");
+        Vec::new()
+    }))
+}
+
 /// The accounts of `destinations`, some of them several times perhaps.
 fn accounts_of(destinations: &[Destination]) -> impl Iterator<Item = AccountId> {
     let accounts = destinations.iter().map(|destination| &destination.accounts);
@@ -366,7 +380,7 @@ struct JudgedMail<S> {
 
 /// The answer to `may_be_stored`, for every reader of a text: it may be read
 /// again when it has to be written again.
-struct StorePermit(Mutex<Permit>);
+pub(crate) struct StorePermit(Mutex<Permit>);
 
 enum Permit {
     NotAsked(MayBeStored),
@@ -374,6 +388,10 @@ enum Permit {
 }
 
 impl StorePermit {
+    pub(crate) fn new(may_be_stored: MayBeStored) -> Arc<Self> {
+        Arc::new(Self(Mutex::new(Permit::NotAsked(may_be_stored))))
+    }
+
     /// Asks, the first time.
     fn is_given(&self) -> bool {
         let mut permit = self.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -387,7 +405,7 @@ impl StorePermit {
     }
 
     /// Whether it was asked for, and refused.
-    fn is_refused(&self) -> bool {
+    pub(crate) fn is_refused(&self) -> bool {
         let permit = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         matches!(*permit, Permit::Answered(false))
     }
@@ -395,9 +413,9 @@ impl StorePermit {
 
 /// A text that ends only if the message may be stored: no record is committed
 /// before all of its text was read.
-struct Permitted<R> {
-    text: R,
-    permit: Arc<StorePermit>,
+pub(crate) struct Permitted<R> {
+    pub(crate) text: R,
+    pub(crate) permit: Arc<StorePermit>,
 }
 
 impl<R: Read> Read for Permitted<R> {
@@ -407,6 +425,30 @@ impl<R: Read> Read for Permitted<R> {
             return Err(io::ErrorKind::TimedOut.into());
         }
         Ok(read)
+    }
+}
+
+/// Commits `batch`, which adds `record`, with the intent of its flow. What is
+/// returned is for [`FanOuts::begin`].
+pub(crate) async fn start_fan_out<'fan_outs>(
+    store: &Store,
+    fan_outs: &'fan_outs FanOuts,
+    record: InboundId,
+    batch: Batch,
+) -> Result<Change<'fan_outs>, StoreError> {
+    // The id of a record is one of an intent.
+    let id = intent_id(record).map_err(|_| StoreError::Closed)?;
+    let change = fan_outs.gauge().change().await;
+    let started = store.start_owned::<FanOut>(id.clone(), &record, batch);
+    match started.await? {
+        IntentStart::Started(_) => Ok(change),
+        // Nothing was committed, which must not pass for a success.
+        IntentStart::Existing(record) => Err(StoreError::IntentStartedAlready {
+            home: FanOut::HOME,
+            kind: FanOut::KIND,
+            id,
+            record,
+        }),
     }
 }
 
@@ -425,9 +467,7 @@ where
     let (accounts, recipients) = (targets.len(), mail.envelope.recipients.len());
     let (size, text) = (mail.envelope.size, mail.text);
     let id = mail.envelope.received_id.clone();
-    let permit = Arc::new(StorePermit(Mutex::new(Permit::NotAsked(
-        mail.may_be_stored,
-    ))));
+    let permit = StorePermit::new(mail.may_be_stored);
     let for_readers = Arc::clone(&permit);
     let message = InboundMessage {
         envelope: mail.envelope,
@@ -440,21 +480,8 @@ where
         },
     };
     let actor = Actor::new(Principal::System);
-    let accepted = accept(store, actor, message, |record, batch| async move {
-        // The id of a record is one of an intent.
-        let id = intent_id(record).map_err(|_| StoreError::Closed)?;
-        let change = fan_outs.gauge().change().await;
-        let started = store.start_owned::<FanOut>(id.clone(), &record, batch);
-        match started.await? {
-            IntentStart::Started(_) => Ok(change),
-            // Nothing was committed, which must not pass for a success.
-            IntentStart::Existing(record) => Err(StoreError::IntentStartedAlready {
-                home: FanOut::HOME,
-                kind: FanOut::KIND,
-                id,
-                record,
-            }),
-        }
+    let accepted = accept(store, actor, message, |record, batch| {
+        start_fan_out(store, fan_outs, record, batch)
     });
     let (record, change) = accepted.await.map_err(|error| match permit.is_refused() {
         true => DeliveryError::GivenUp.into(),
