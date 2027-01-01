@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use tabellarius_alert::Alerts;
 use tabellarius_auth::Auth;
+use tabellarius_queue::Outbound;
 use tabellarius_store::{
     IntentFailed, IntentId, IntentSweep, MaintenanceReport, Store, StoreError,
 };
@@ -20,17 +21,24 @@ use tokio::time::sleep;
 
 use crate::logging::{Scrubber, describe};
 
+/// What has rows that go with time, apart from the store itself.
+pub(crate) struct Tended {
+    pub(crate) auth: Arc<Auth>,
+    pub(crate) outbound: Arc<Outbound>,
+    /// How long the Delivery history is kept.
+    pub(crate) history_retention: Box<dyn Fn() -> Duration + Send + Sync>,
+}
+
 /// Calls [`Store::maintain`] every `interval` until the store is closed,
 /// follows the intents the startup sweep and that call leave open, and
-/// prunes the alerts, the closed inbound records, the rejection log, the
-/// greylist, the Activation links and the sign-ins past their retention. Once a day it goes through the accounts, of
-/// which `account_after` gives the first or the one after another, and prunes
-/// the records of their changes.
+/// ends the outbound mail past its time and prunes what is past its retention.
+/// Once a day it goes through the accounts, of which `account_after` gives the
+/// first or the one after another, and prunes the records of their changes.
 /// `scrubber` makes what the alerts quote fit to be stored and shown.
 pub(crate) async fn run(
     store: Arc<Store>,
     alerts: Arc<Alerts>,
-    auth: Arc<Auth>,
+    tended: Tended,
     account_after: impl Fn(Option<AccountId>) -> Option<AccountId>,
     scrubber: Scrubber,
     clock: Arc<dyn Clock>,
@@ -62,11 +70,20 @@ pub(crate) async fn run(
         if report.wall_clock_high_water_unix_ms.is_some()
             && let Ok(now) = store.prune_time_unix_ms()
         {
+            if let Err(error) = tended.outbound.expire(&store, now).await {
+                let reason = describe(&error);
+                problems.push(format!("the outbound mail cannot expire: {reason}").into());
+            }
+            let kept_for = (tended.history_retention)();
             for (what, pruned) in [
                 ("alerts", tabellarius_alert::prune(&store, now).await),
                 (
                     "inbound records",
                     tabellarius_queue::prune(&store, now).await,
+                ),
+                (
+                    "Delivery history",
+                    tabellarius_queue::prune_history(&store, now, kept_for).await,
                 ),
                 (
                     "rows of the rejection log",
@@ -82,7 +99,7 @@ pub(crate) async fn run(
                 ),
                 (
                     "Activation links and sign-ins",
-                    auth.prune(&store, now).await,
+                    tended.auth.prune(&store, now).await,
                 ),
             ] {
                 if let Err(error) = pruned {
@@ -321,9 +338,18 @@ impl Repeats {
     }
 }
 
-/// The credentials of a server without accounts.
+/// What a server without accounts has.
 #[cfg(test)]
-pub(crate) fn auth_of_nobody() -> Arc<Auth> {
+pub(crate) fn tended_by_nobody(clock: &Arc<tabellarius_types::ManualClock>) -> Tended {
+    Tended {
+        auth: auth_of_nobody(),
+        outbound: Arc::new(Outbound::new(Arc::clone(clock) as _)),
+        history_retention: Box::new(|| tabellarius_types::limits::DELIVERY_HISTORY_RETENTION),
+    }
+}
+
+#[cfg(test)]
+fn auth_of_nobody() -> Arc<Auth> {
     use std::net::IpAddr;
 
     use tabellarius_auth::{
@@ -384,7 +410,8 @@ pub(crate) mod tests {
     use tabellarius_alert::{AlertFamily, StoredAlert};
     use tabellarius_auth::{AuthFamily, AuthOp, IssueActivationLink, PrincipalType};
     use tabellarius_queue::{
-        Envelope, Findings, InboundId, InboundMessage, Outcome, QueueFamily, Target,
+        Envelope, Findings, InboundId, InboundMessage, OutboundMessage, OutboundRecipient, Outcome,
+        QueueFamily, Recipient, Route, Source, Target, TlsRequirement,
     };
     use tabellarius_spam::SpamFamily;
     use tabellarius_store::test_families::{
@@ -646,6 +673,58 @@ pub(crate) mod tests {
             record
         }
 
+        /// Queues a message for another server that expires at the time `at`.
+        async fn waiting_submission(&self, at: i64) {
+            let nobody = tabellarius_types::id::SendingIdentityId::from_allocated;
+            let message = OutboundMessage {
+                source: Source::Identity(nobody(std::num::NonZeroU64::MIN)),
+                envelope: Envelope {
+                    peer: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+                    hello: String::new(),
+                    client: OriginalClient::default(),
+                    received_id: String::new(),
+                    received: Vec::new(),
+                    size: 1,
+                    sender: None,
+                    smtputf8: false,
+                    returned: None,
+                    id: None,
+                    recipients: Vec::new(),
+                },
+                recipients: vec![OutboundRecipient {
+                    recipient: Recipient {
+                        address: "a@example.net".to_owned(),
+                        notify: None,
+                        original: None,
+                    },
+                    route: Route::External,
+                }],
+                findings: Findings::default(),
+                tls: TlsRequirement::Opportunistic,
+                submitted_at_unix_ms: 0,
+                expires_at_unix_ms: at,
+                body: || Cursor::new(b"x"),
+            };
+            let system = Actor::new(Principal::System);
+            let queued = tabellarius_queue::submit(&self.store, system, message, |_, batch| {
+                self.store.submit(DatabaseName::Queue, batch)
+            });
+            queued.await.expect("queued");
+        }
+
+        /// How many messages that left are known, and how many of them wait.
+        async fn submissions(&self) -> (i64, i64) {
+            let counted = self.store.read(DatabaseName::Queue, |connection| {
+                connection.query_row(
+                    "SELECT count(*), count(*) FILTER (WHERE closed_at IS NULL)
+                     FROM outbound_messages",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+            });
+            counted.await.expect("read")
+        }
+
         /// Waits until the store holds alerts that are as `expected` says.
         async fn wait_for(&self, expected: impl Fn(&[StoredAlert]) -> bool) {
             loop {
@@ -814,7 +893,7 @@ pub(crate) mod tests {
             run(
                 Arc::clone(&site.store),
                 Arc::clone(&alerts),
-                auth_of_nobody(),
+                tended_by_nobody(&site.clock),
                 |_| None,
                 scrubber(),
                 Arc::clone(&site.clock) as _,
@@ -864,7 +943,7 @@ pub(crate) mod tests {
         let rounds = run(
             Arc::clone(&site.store),
             alerts,
-            auth_of_nobody(),
+            tended_by_nobody(&site.clock),
             |_| None,
             scrubber(),
             Arc::clone(&site.clock) as _,
@@ -883,6 +962,42 @@ pub(crate) mod tests {
         tokio::select! {
             () = rounds => unreachable!("the store stays open"),
             done = tokio::time::timeout(PATIENCE, pruned) => done.expect("in time"),
+        }
+    }
+
+    #[tokio::test]
+    async fn outbound_mail_expires_and_its_history_goes_after_the_time_that_is_set() {
+        const KEPT: Duration = Duration::from_secs(60);
+        let site = Site::open("outbound").await;
+        site.waiting_submission(1_000).await;
+        site.waiting_submission(i64::MAX).await;
+        let alerts = site.alerts().await;
+        let rounds = run(
+            Arc::clone(&site.store),
+            alerts,
+            Tended {
+                history_retention: Box::new(|| KEPT),
+                ..tended_by_nobody(&site.clock)
+            },
+            |_| None,
+            scrubber(),
+            Arc::clone(&site.clock) as _,
+            Duration::from_millis(1),
+        );
+        let until = async |expected| {
+            while site.submissions().await != expected {
+                sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let done = async {
+            site.clock.elapse(Duration::from_secs(1));
+            until((2, 1)).await;
+            site.clock.elapse(KEPT * 2);
+            until((1, 1)).await;
+        };
+        tokio::select! {
+            () = rounds => unreachable!("the store stays open"),
+            done = tokio::time::timeout(PATIENCE, done) => done.expect("in time"),
         }
     }
 
@@ -994,7 +1109,7 @@ pub(crate) mod tests {
         let rounds = run(
             Arc::clone(&site.store),
             alerts,
-            auth_of_nobody(),
+            tended_by_nobody(&site.clock),
             |last| match last {
                 None => Some(account(1)),
                 Some(last) if last == account(1) => Some(account(2)),
@@ -1039,7 +1154,7 @@ pub(crate) mod tests {
         let rounds = run(
             Arc::clone(&site.store),
             alerts,
-            auth_of_nobody(),
+            tended_by_nobody(&site.clock),
             |_| None,
             scrubber(),
             Arc::clone(&site.clock) as _,
