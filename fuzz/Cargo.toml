@@ -361,6 +361,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "dkim_key"
+path = "fuzz_targets/dkim_key.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "dmarc_record"
 path = "fuzz_targets/dmarc_record.rs"
 test = false
