@@ -24,20 +24,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Cursor, Write};
+use std::io::{Cursor, Write};
 use std::num::NonZeroU64;
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tabellarius_delivery::{Destination, FanOut, Receipt, ReceivedMail, Reception};
 use tabellarius_directory::Directory;
-use tabellarius_search::{IndexError, SearchFamily};
 use tabellarius_spam::Refusals;
-use tabellarius_store::{DatabaseName, DerivedTx, Store, WhichMessage};
+use tabellarius_store::{DatabaseName, Store, WhichMessage};
 use tabellarius_types::alert::RecordingAlerts;
 use tabellarius_types::id::{AccountId, AllocatedId, MessageId};
 use tabellarius_types::{Clock, SystemClock};
@@ -46,10 +43,13 @@ use tabellarius_types::{Clock, SystemClock};
 mod cut_line;
 #[path = "support/filter.rs"]
 mod filter;
+#[path = "support/kills.rs"]
+mod kills;
 mod support;
 
 use cut_line::drop_cut_line;
 use filter::{goes_to_junk, sorting};
+use kills::{WAIT, hold_writes};
 use support::{Rng, add_account, envelope, start};
 
 /// The directory of the files of a child process; unset in the parent.
@@ -65,8 +65,6 @@ const SEED: &str = "TABELLARIUS_DURABILITY_SEED_OVERRIDE";
 const READY: &str = "fan-out child ready";
 /// Printed by a child once a message is where its kill is placed.
 const HELD: &str = "fan-out child held";
-/// How long a child may take to start, and the flows to end.
-const WAIT: Duration = Duration::from_secs(120);
 /// The time between two passes of the fan-out.
 const INTERVAL: Duration = Duration::from_millis(50);
 
@@ -254,25 +252,6 @@ impl Server {
     }
 }
 
-/// Begins a transaction in `account` that never ends, and returns once every
-/// other one waits for it.
-async fn hold_writes(store: &Arc<Store>, account: AccountId) {
-    let (begun, has_begun) = tokio::sync::oneshot::channel();
-    let store = Arc::clone(store);
-    tokio::spawn(async move {
-        let name = DatabaseName::Account(account);
-        let hold = move |_: &DerivedTx<'_>| -> Result<(), IndexError> {
-            let _ = begun.send(());
-            loop {
-                std::thread::park();
-            }
-        };
-        let held = store.tend_derived::<SearchFamily, _>(name, "search_words", hold);
-        held.await.expect("it never ends");
-    });
-    has_begun.await.expect("begun");
-}
-
 /// Whether a message for the last account has a copy in another one. The last
 /// account has none while its writes are held.
 fn is_held(copies: &[BTreeMap<u64, MessageId>]) -> bool {
@@ -347,31 +326,10 @@ fn child_process() {
 /// began to receive, or after a message is where a kill is placed.
 fn run_and_kill(root: &Path, is_placed: bool, after: Duration) {
     let awaited = if is_placed { HELD } else { READY };
-    let mut child = Command::new(std::env::current_exe().expect("this executable"))
-        .args(["--exact", "child_process", "--nocapture"])
-        .env(CHILD, root)
-        .envs(is_placed.then_some((CHILD_HELD, "1")))
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("started");
-    let output = BufReader::new(child.stdout.take().expect("piped"));
-    let (send, ready) = mpsc::channel();
-    let reader = std::thread::spawn(move || {
-        for line in output.lines().map_while(Result::ok) {
-            // The harness prints the name of the test on the same line.
-            if line.contains(awaited) {
-                let _ = send.send(());
-            }
-        }
-    });
-    let started = ready.recv_timeout(WAIT).is_ok();
-    std::thread::sleep(after);
-    child.kill().expect("killed");
-    let status = child.wait().expect("waited");
-    reader.join().expect("read to its end");
-    assert!(started, "the child never said \"{awaited}\": {status}");
-    // A child that failed ended before the kill, and said why.
-    assert_eq!(status.signal(), Some(9), "{status}");
+    let mut child = kills::child();
+    child.env(CHILD, root);
+    child.envs(is_placed.then_some((CHILD_HELD, "1")));
+    kills::kill(child, awaited, || std::thread::sleep(after));
     drop_cut_line(&side_channel(root));
 }
 
