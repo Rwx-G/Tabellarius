@@ -89,12 +89,12 @@ context:
 
 **Execution:**
 - [ ] `crates/types` -- limits, selector type
-- [ ] `crates/crypto` -- `DkimKey`: generate, seal, open, sign a digest, public key; reading of a PEM key with its size, also under 2048 bits
-- [ ] `crates/store` -- seal and open a `DkimKey`
+- [x] `crates/crypto` -- `DkimKey`: generate, seal, open, sign a digest, public key; reading of a PEM key with its size, also under 2048 bits
+- [x] `crates/store` -- seal and open a `DkimKey`
 - [ ] `crates/audit` -- actions
 - [ ] `crates/identity` -- table, ops, service, record text, import, sealing again, deletion after a domain
-- [ ] `crates/dns` -- whether the record each nameserver has verifies a probe, judged before the text is cut
-- [ ] `crates/dnscheck` -- the check of `confirm`
+- [x] `crates/dns` -- whether the record each nameserver has verifies a probe, judged before the text is cut
+- [x] `crates/dnscheck` -- the check of `confirm`
 - [ ] `crates/admin`, `crates/tabellarius` -- routes, commands, wiring
 - [ ] tests -- each row of the matrix; races of `confirm`, `rotate` and a domain removal; DEK rotation and retirement; replay, op fixtures; signatures against RFC 8463, appendix A, and OpenSSL; fuzz target of the PEM reader
 - [ ] e2e -- create, publish in the zone of the harness, confirm
@@ -106,6 +106,16 @@ context:
 - Given a kill during `confirm`, when the server starts again, then either the old keys sign or the new ones, never none
 
 ## Implementation Notes
+
+Part one, which needs nothing of story 5.1:
+
+- **`types::dkim`.** `DkimKeyType`, `Selector` (kept as written, compared without case; `Selector::of_day` makes the dated ones), `DkimRecord` (name, strings, value, line). The name of a record is checked against the length of the DNS when the record is made.
+- **`crypto`.** `DkimKey` signs a digest and never leaves; `DkimPublicKey` is what a table keeps, and gives the text of the record even when the private key is gone or does not open. `DkimKey::from_pem` is the function without effect of the import: its refusals are `DkimKeyRefused`, whose `ShortRsa` is the flag of FR-40 with the size. The size is read by a small reader of DER, since `aws-lc-rs` refuses a short key without it. A sealed key has a label of its own in its context, so no item of another kind opens as one.
+- **`store`.** `seal_dkim_key` and `open_dkim_key`, beside those of the other signing keys.
+- **`dns` and `dnscheck`.** `DkimKey::probe` signs random bytes; `Dns::published_dkim_record` gives what each authoritative nameserver has, judged on the whole records by the parser and the verifier of the fork; `dkim_records_lacking` says in words what lacks. An alias all nameservers have is followed. The fork got `DomainKey::verify_bytes`.
+- **Any TXT record at the name counts** for "exactly one record", one of another kind too.
+- `crypto` names `base64`, which the workspace has already.
+- **Test keys.** `crates/crypto/tests/fixtures/dkim-keys.txt` has private keys OpenSSL made for the tests alone.
 
 ## Spec Change Log
 
