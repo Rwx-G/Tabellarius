@@ -23,7 +23,7 @@ use crate::message::{
     Returned, Target, UnknownOutcome,
 };
 use crate::outbound_ops::{self, ExpireOutbound, FinishAttempt, PruneOutbound, SubmitOutbound};
-use crate::sql;
+use crate::{sending_counts, sql};
 
 /// The table of the records, which their positions are allocated from.
 const RECORDS: &str = "inbound_records";
@@ -363,8 +363,10 @@ impl OpFamily for QueueFamily {
             "the ops of the attempts for a pruned message, with what the receivers answered",
         ),
         attempts::ATTEMPTS_LIFECYCLE,
+        sending_counts::COUNTS_LIFECYCLE,
     ];
-    const JOURNAL: &'static [JournalTable] = &[attempts::ATTEMPTS_TABLE];
+    const JOURNAL: &'static [JournalTable] =
+        &[attempts::ATTEMPTS_TABLE, sending_counts::COUNTS_TABLE];
     // Both name the one body of a message with local recipients: its file goes
     // with the last of them.
     const BLOB_REFERENCES: &'static [BlobReference] = &[

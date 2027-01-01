@@ -27,20 +27,33 @@ use crate::session::{Place, Policy, Session, SharedEvent, Turn, contain};
 /// connection.
 pub const TURNED_AWAY: &[u8] = b"421 4.7.0 Too many connections; come back later\r\n";
 
+/// What comes first on a connection.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Start {
+    /// The greeting. A handshake may follow `STARTTLS`.
+    Plaintext,
+    /// The handshake, and the greeting over TLS.
+    Tls,
+}
+
 /// Serves `session` over `stream`, the connection before anything was said on
 /// it, until the peer leaves or the server ends it.
-pub(crate) async fn serve<S, P>(stream: S, session: Session<P>, stop: Stop)
+pub(crate) async fn serve<S, P>(stream: S, session: Session<P>, start: Start, stop: Stop)
 where
     S: AsyncRead + AsyncWrite + Unpin,
     P: Policy,
 {
     let session_deadline = Box::pin(sleep(P::FIRST_TIMEOUT));
     let connection = Connection::new(stream, session, session_deadline, stop);
-    if let Some(connection) = connection.run(Opening::Greeted).await
+    let (connection, opening) = match start {
+        Start::Plaintext => (connection.run(Opening::Greeted).await, Opening::Silent),
+        Start::Tls => (Some(connection), Opening::Greeted),
+    };
+    if let Some(connection) = connection
         && let Some(encrypted) = connection.encrypt().await
     {
         // `STARTTLS` is refused from here on.
-        encrypted.run(Opening::Silent).await;
+        encrypted.run(opening).await;
     }
 }
 
@@ -310,12 +323,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin, P: Policy> Connection<S, P> {
     }
 
     /// Closes the session of a peer that may not go on. A message that still
-    /// comes in is given up.
+    /// comes in is given up. One that is refused already is so for good: the
+    /// peer hears it first, or it would send the message again.
     fn end_at_once(&mut self) -> io::Result<Ended> {
-        match self.session.policy.ending() {
-            Some((reply, event)) => self.close_with(&reply, event),
-            None => self.say_goodbye(),
+        let Some((reply, event)) = self.session.policy.ending() else {
+            return self.say_goodbye();
+        };
+        if let Some(refusal) = self.session.refuse_at_once() {
+            refusal.write(&mut self.output)?;
         }
+        self.close_with(&reply, event)
     }
 
     fn close_with(&mut self, reply: &Reply, event: P::Event) -> io::Result<Ended> {

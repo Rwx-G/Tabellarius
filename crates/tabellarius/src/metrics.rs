@@ -16,7 +16,7 @@ use tabellarius_imap::Event as ImapEvent;
 use tabellarius_queue::{Answer as DeliveryAnswer, AttemptResult, Downgrade, OwnCause, Protection};
 use tabellarius_sandbox::Answer;
 use tabellarius_smtp::outbound::Event as OutboundEvent;
-use tabellarius_smtp::{Event, Guesses};
+use tabellarius_smtp::{Event, Guesses, SubmissionEvent};
 use tabellarius_spam::learning;
 use tabellarius_spam::reputation::Counted;
 use tabellarius_spam::shadow::{Kept, Outcome};
@@ -46,6 +46,41 @@ const fn event_name(event: Event) -> &'static str {
         Event::RelayCommandRefused => "relay_command_refused",
         Event::CopyRefused => "copy_refused",
         Event::CopyNotJudged => "copy_not_judged",
+    }
+}
+
+/// The name of `event`, of a session of submission, in the metrics.
+const fn submission_event_name(event: SubmissionEvent) -> &'static str {
+    match event {
+        SubmissionEvent::MessageStored => "message_stored",
+        SubmissionEvent::MessageRefused => "message_refused",
+        SubmissionEvent::MessageDeferred => "message_deferred",
+        SubmissionEvent::SenderRefused => "sender_refused",
+        SubmissionEvent::FromRefused => "from_refused",
+        SubmissionEvent::HeaderRefused => "header_refused",
+        SubmissionEvent::MinuteLimit => "minute_limit",
+        SubmissionEvent::HourLimit => "hour_limit",
+        SubmissionEvent::DayLimit => "day_limit",
+        SubmissionEvent::RecipientRefused => "recipient_refused",
+        SubmissionEvent::RecipientDeferred => "recipient_deferred",
+        SubmissionEvent::MessageLimit => "message_limit",
+        SubmissionEvent::SendingOff => "sending_off",
+        SubmissionEvent::SignedIn => "signed_in",
+        SubmissionEvent::SignInRefused => "sign_in_refused",
+        SubmissionEvent::SignInLimited => "sign_in_limited",
+        SubmissionEvent::SignInUnavailable => "sign_in_unavailable",
+        SubmissionEvent::TooManySessions => "too_many_sessions",
+        SubmissionEvent::TooManyFailedSignIns => "too_many_failed_sign_ins",
+        SubmissionEvent::SignInTimedOut => "sign_in_timed_out",
+        SubmissionEvent::AccessEnded => "access_ended",
+        SubmissionEvent::SessionPanicked => "session_panicked",
+        SubmissionEvent::TimedOut => "timed_out",
+        SubmissionEvent::TooManyCommands => "too_many_commands",
+        SubmissionEvent::TooManyUnknownRecipients => "too_many_unknown_recipients",
+        SubmissionEvent::TooManyBytes => "too_many_bytes",
+        SubmissionEvent::InvalidFraming => "invalid_framing",
+        SubmissionEvent::BytesBeforeTls => "bytes_before_tls",
+        SubmissionEvent::HandshakeFailed => "handshake_failed",
     }
 }
 
@@ -236,6 +271,12 @@ pub(crate) struct Metrics {
     /// What happened in the sessions of port 25, by kind, never by peer nor
     /// account.
     smtp_events: Family<[(&'static str, &'static str); 1], Counter>,
+    /// The connections to a listener of submission turned away for the number of
+    /// those open, or of those whose client has not signed in.
+    pub(crate) refused_submission_connections: Counter,
+    /// What happened in the sessions of submission, by kind, never by peer nor
+    /// identity.
+    submission_events: Family<[(&'static str, &'static str); 1], Counter>,
     /// The sign-ins that failed, by protocol, never by peer nor account
     /// (NFR-26).
     failed_sign_ins: Family<[(&'static str, &'static str); 1], Counter>,
@@ -342,6 +383,18 @@ impl Metrics {
             "smtp_events",
             "What happened in the sessions of port 25",
             smtp_events.clone(),
+        );
+        let refused_submission_connections = Counter::default();
+        registry.register(
+            "submission_refused_connections",
+            "Connections to the listeners of submission refused because too many were open",
+            refused_submission_connections.clone(),
+        );
+        let submission_events = Family::default();
+        registry.register(
+            "submission_events",
+            "What happened in the sessions of submission",
+            submission_events.clone(),
         );
         let failed_sign_ins = Family::default();
         registry.register(
@@ -482,6 +535,8 @@ impl Metrics {
             acme_failures,
             refused_smtp_connections,
             smtp_events,
+            refused_submission_connections,
+            submission_events,
             failed_sign_ins,
             limited_sign_ins,
             refused_imap_connections,
@@ -511,6 +566,13 @@ impl Metrics {
     pub(crate) fn count_smtp(&self, event: Event) {
         self.smtp_events
             .get_or_create(&[("event", event_name(event))])
+            .inc();
+    }
+
+    /// Counts what happened in a session of submission.
+    pub(crate) fn count_submission(&self, event: SubmissionEvent) {
+        self.submission_events
+            .get_or_create(&[("event", submission_event_name(event))])
             .inc();
     }
 
@@ -835,6 +897,12 @@ mod tests {
             "event",
             ImapEvent::ALL,
             Metrics::count_imap,
+        );
+        assert_counted_under_their_names(
+            "submission_events",
+            "event",
+            SubmissionEvent::ALL,
+            Metrics::count_submission,
         );
         let count = |metrics: &Metrics, cause| metrics.pictures()(Answer::Unknown(cause));
         assert_counted_under_their_names("sandbox_pictures", "answer", Unknown::ALL, count);

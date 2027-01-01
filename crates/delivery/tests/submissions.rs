@@ -20,8 +20,8 @@ use tabellarius_delivery::{
 };
 use tabellarius_directory::{AccountChange, Directory};
 use tabellarius_queue::{
-    DeliveryStatus, Envelope, Outbound, OutboundId, Recipient, Source, TlsRequirement,
-    delivery_record,
+    DeliveryStatus, Envelope, NoPlaces, Outbound, OutboundId, Recipient, SendingCounts,
+    SendingPeriod, Source, TlsRequirement, delivery_record,
 };
 use tabellarius_store::{DatabaseName, PausePoint, Store, WalSync};
 use tabellarius_types::ManualClock;
@@ -32,12 +32,13 @@ use tabellarius_types::id::{AccountId, AllocatedId, DeliveryId, SendingIdentityI
 use tabellarius_types::limits::{
     INBOUND_OPEN_RECORDS_MAX, MESSAGE_SIZE_MAX_DEFAULT_BYTES, SUBMISSIONS_ACCEPTED_AT_ONCE,
 };
+use tabellarius_types::sending::SendingLimits;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 mod support;
 
-use support::{add_account, check_mail, domain, envelope, start, system};
+use support::{add_account, check_mail, domain, envelope, start, system, widest_limits};
 
 const AT: i64 = 1_796_515_200_000;
 /// How long a test waits for what must come. It is no measure of speed.
@@ -54,6 +55,7 @@ struct Site {
     reception: Reception,
     submissions: Submissions,
     outbound: Arc<Outbound>,
+    counts: Arc<SendingCounts>,
     accounts: Vec<AccountId>,
 }
 
@@ -84,12 +86,15 @@ impl Site {
         let delivery = Arc::new(Delivery::new(clock.clone()));
         let reception = Reception::new(clock.clone(), delivery, Arc::clone(&directory));
         let outbound = Arc::new(Outbound::new(clock.clone()));
+        let counts = SendingCounts::load(&store, clock.clone()).await;
+        let counts = Arc::new(counts.expect("read"));
         Self {
             root,
             clock,
             store,
             directory,
-            submissions: reception.submissions(Arc::clone(&outbound)),
+            submissions: reception.submissions(Arc::clone(&outbound), Arc::clone(&counts)),
+            counts,
             reception,
             outbound,
             accounts,
@@ -169,6 +174,7 @@ fn with_text<S>(to: &[&str], size: usize, text: S) -> SubmittedMail<S> {
     });
     SubmittedMail {
         source: Source::Identity(SendingIdentityId::from_allocated(NonZeroU64::MIN)),
+        limits: widest_limits(),
         envelope: Envelope {
             sender: Some("shop@example.org".to_owned()),
             recipients: recipients.collect(),
@@ -556,8 +562,9 @@ async fn a_submission_is_logged_by_its_ids_and_counts_alone() {
         .clone();
     let log = String::from_utf8(log).expect("text");
     let line = format!(
-        "submission queued id=\"{}\" outbound={id} local=1 external=1",
-        envelope(0).received_id
+        "submission queued id=\"{}\" identity={} outbound={id} local=1 external=1",
+        envelope(0).received_id,
+        SendingIdentityId::from_allocated(NonZeroU64::MIN)
     );
     assert!(log.lines().any(|logged| logged.ends_with(&line)), "{log}");
     assert!(!log.contains("secret") && !log.contains("example"), "{log}");
@@ -655,6 +662,87 @@ async fn the_end_of_a_submission_is_told_once_though_its_caller_left() {
     leave(site.submissions.submit(&site.store, told.of(mail(&to)))).await;
     site.submissions.finish().await;
     assert_eq!(told.take(), ["unknown"]);
+}
+
+/// What is not stored counts nothing, and what may be stored counts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_submission_has_the_places_of_what_is_stored_and_none_is_taken_without_them() {
+    let site = Site::new("places").await;
+    let limits = SendingLimits {
+        per_minute: 5,
+        ..widest_limits()
+    };
+    let identity = SendingIdentityId::from_allocated(NonZeroU64::MIN);
+    let left = || {
+        (1..=5)
+            .rev()
+            .find(|more| site.counts.look(identity, &limits, *more).is_ok())
+            .unwrap_or(0)
+    };
+    let submit = async |to: &[&str]| {
+        let mail = SubmittedMail { limits, ..mail(to) };
+        site.submissions.submit(&site.store, mail).await
+    };
+
+    let to = ["a@example.net", "A@example.net", "user01@example.org"];
+    submit(&to).await.expect("queued");
+    assert_eq!(left(), 3, "one address counts once, and a local one too");
+
+    let four = [
+        "a@example.net",
+        "b@example.net",
+        "c@example.net",
+        "d@example.net",
+    ];
+    let refused = submit(&four).await.expect_err("one more than are left");
+    let minute = SendingPeriod::Minute;
+    assert!(
+        matches!(refused, SubmitError::NoPlaces(NoPlaces::Now(period)) if period == minute),
+        "{refused:?}"
+    );
+    assert!(refused.is_temporary() && !refused.may_be_stored());
+    let six = [&four[..], &["e@example.net", "f@example.net"]].concat();
+    let refused = submit(&six).await.expect_err("more than a minute has");
+    assert!(
+        matches!(refused, SubmitError::NoPlaces(NoPlaces::Ever(period)) if period == minute),
+        "{refused:?}"
+    );
+    assert!(!refused.is_temporary());
+    assert_eq!(site.count("outbound_messages").await, 1);
+
+    let given_up = SubmittedMail {
+        limits,
+        may_be_stored: Box::new(|| false),
+        ..mail(&to)
+    };
+    let given_up = site.submissions.submit(&site.store, given_up).await;
+    given_up.expect_err("given up");
+    let refused = "CREATE TRIGGER refuse BEFORE INSERT ON outbound_messages
+         BEGIN SELECT raise(ABORT, 'refused'); END";
+    site.store
+        .tamper(DatabaseName::Queue, refused)
+        .await
+        .expect("open");
+    submit(&to).await.expect_err("not stored");
+    site.store
+        .tamper(DatabaseName::Queue, "DROP TRIGGER refuse")
+        .await
+        .expect("open");
+    assert_eq!(left(), 3, "nothing was stored");
+
+    // Two at the same moment, and places for one.
+    let three = &four[..3];
+    let (first, second) = tokio::join!(submit(three), submit(three));
+    assert!(first.is_ok() != second.is_ok(), "{first:?} {second:?}");
+    assert_eq!(left(), 0);
+
+    site.clock.elapse(Duration::from_secs(2 * 60));
+    site.store
+        .fail_wal_sync(DatabaseName::Queue, WalSync::File)
+        .expect("open");
+    let unknown = submit(&to).await.expect_err("nobody can know");
+    assert!(unknown.may_be_stored(), "{unknown:?}");
+    assert_eq!(left(), 3, "it may be there");
 }
 
 #[tokio::test(flavor = "multi_thread")]

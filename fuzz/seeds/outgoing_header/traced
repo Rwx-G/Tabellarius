@@ -1,0 +1,6 @@
+Received: from app ([192.0.2.1])
+ by relay
+X-Originating-IP: [::ffff:192.0.2.1]
+Received: from b (192.0.2.10)
+From: a@example.org (Ann)
+

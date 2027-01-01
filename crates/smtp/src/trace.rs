@@ -67,16 +67,42 @@ pub(crate) fn received(
         IpAddr::V6(address) => format!("[IPv6:{address}]"),
     };
     let transport = transport.name(tls.is_some());
-    let tls = tls.map_or_else(String::new, |tls| {
-        let group = tls.group.map(|group| format!(" group {group}"));
-        let group = group.unwrap_or_default();
-        format!(" tls {}{group} ({})", tls.cipher, tls.version)
-    });
+    let tls = tls_clause(tls);
     [
         format!("from {hello} ({literal})"),
         format!("by {mail_host} with {transport} id {id}{tls};"),
         Rfc5322(unix_ms).to_string(),
     ]
+}
+
+/// The same for a message its sender signed in to submit. It says nothing of
+/// where the client is, nor how it calls itself: every recipient would read it.
+/// The names of its transports are those of RFC 3848 and RFC 6531 (section
+/// 4.3).
+pub(crate) fn submitted(
+    mail_host: &str,
+    smtputf8: bool,
+    tls: Option<&Negotiated>,
+    id: &str,
+    unix_ms: i64,
+) -> [String; 2] {
+    let transport = match smtputf8 {
+        true => "UTF8SMTPSA",
+        false => "ESMTPSA",
+    };
+    let tls = tls_clause(tls);
+    [
+        format!("by {mail_host} with {transport} id {id}{tls};"),
+        Rfc5322(unix_ms).to_string(),
+    ]
+}
+
+fn tls_clause(tls: Option<&Negotiated>) -> String {
+    tls.map_or_else(String::new, |tls| {
+        let group = tls.group.map(|group| format!(" group {group}"));
+        let group = group.unwrap_or_default();
+        format!(" tls {}{group} ({})", tls.cipher, tls.version)
+    })
 }
 
 /// Counts the `Received` headers of a message read in parts.

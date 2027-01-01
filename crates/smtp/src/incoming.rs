@@ -72,6 +72,8 @@ pub(crate) struct Incoming {
     text: Result<SpoolWriter, Lost>,
     /// What the last read gave of the message.
     part: Vec<u8>,
+    /// Whether what was read so far ends with a whole line. Only CRLF has an LF.
+    ends_with_line: bool,
 }
 
 impl Incoming {
@@ -95,7 +97,12 @@ impl Incoming {
             headers: ReceivedCounter::new(),
             text: Ok(writer),
             part: Vec::new(),
+            ends_with_line: true,
         }
+    }
+
+    pub(crate) const fn ends_with_line(&self) -> bool {
+        self.ends_with_line
     }
 
     /// Starts a chunk of `size` bytes, or gives the refusal of one that is
@@ -126,6 +133,9 @@ impl Incoming {
 
         self.headers.read(&self.part);
         self.size += self.part.len();
+        if let Some(last) = self.part.last() {
+            self.ends_with_line = *last == b'\n';
+        }
         self.keep().await;
         let has_ended = verdict != Err(Error::NeedsMoreData);
         let malformed = if has_ended {

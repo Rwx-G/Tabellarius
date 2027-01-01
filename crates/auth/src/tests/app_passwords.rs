@@ -58,7 +58,7 @@ async fn an_app_password_signs_in_with_every_turn_taken() {
     let site = Arc::new(Site::new("app-flood").await);
     let (store, auth) = (site.open().await, site.auth());
     let mut secrets = Vec::new();
-    for protocol in Protocol::ALL {
+    for protocol in Protocol::ALL.into_iter().filter(|of| of.serves_accounts()) {
         secrets.push((protocol, create(&auth, &store, protocol).await.1));
     }
     let probe = Arc::clone(&auth.hashing.probe);
@@ -133,8 +133,12 @@ async fn what_an_app_password_does_not_open_is_refused_as_a_wrong_password() {
             check("a state", USER, &secret, scope).await;
         }
         site.roster.set_state(USER, AccountState::Active);
-        let signed_in = site.sign_in(&auth, &store, USER, &secret, scope).await;
-        signed_in.expect("nothing else is wrong");
+        if scope.serves_accounts() {
+            let signed_in = site.sign_in(&auth, &store, USER, &secret, scope).await;
+            signed_in.expect("nothing else is wrong");
+        } else {
+            check("no protocol of accounts", USER, &secret, scope).await;
+        }
         revoke(&auth, &store, id(1), app_password)
             .await
             .expect("revoked");
@@ -149,6 +153,24 @@ async fn what_an_app_password_does_not_open_is_refused_as_a_wrong_password() {
     )
     .await;
     assert_eq!(site.failures.load(Ordering::Relaxed), usize::from(refused));
+}
+
+/// Or the journal would have a success nobody had.
+#[tokio::test]
+async fn an_app_password_that_opens_nothing_is_a_failure_of_the_journal() {
+    let site = Site::new("app-journal").await;
+    let (store, auth) = (site.open().await, site.auth());
+    let (_, secret) = create(&auth, &store, Protocol::Submission).await;
+    let refused = site.sign_in(&auth, &store, USER, &secret, Protocol::Submission);
+    assert!(matches!(refused.await, Err(SignInError::Refused)));
+    let journal = site.journal(&auth, &store).await;
+    let [row] = &journal[..] else {
+        panic!("{journal:?}");
+    };
+    assert!(!row.succeeded && row.count == 1, "{row:?}");
+    assert_eq!(row.protocol.as_deref(), Some(Protocol::Submission.name()));
+    let listed = auth.app_passwords(&store, id(1)).await.expect("read");
+    assert_eq!(listed[0].last_use, None);
 }
 
 /// The hash finds nothing for another account even where the row says it is
@@ -188,7 +210,7 @@ async fn a_second_factor_leaves_the_app_passwords_alone() {
     set_password(&auth, &store, id(1), OLD).await;
     submit(&store, [second_factor(id(1), SecondFactorKind::Totp, None)]).await;
     assert!(!site.imap(&auth, &store, OLD).await);
-    for protocol in Protocol::ALL {
+    for protocol in Protocol::ALL.into_iter().filter(|of| of.serves_accounts()) {
         let (_, secret) = create(&auth, &store, protocol).await;
         let signed_in = site.sign_in(&auth, &store, USER, &secret, protocol).await;
         signed_in.expect("signed in");

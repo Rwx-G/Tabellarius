@@ -13,7 +13,7 @@ use memory::private_memory;
 use tabellarius_delivery::{Delivery, Reception, SubmittedMail, WhenEnded};
 use tabellarius_directory::Directory;
 use tabellarius_queue::{
-    Envelope, Notify, OriginalRecipient, Outbound, Recipient, Source, TlsRequirement,
+    Envelope, Notify, OriginalRecipient, Outbound, Recipient, SendingCounts, Source, TlsRequirement,
 };
 use tabellarius_store::DatabaseName;
 use tabellarius_types::SystemClock;
@@ -61,6 +61,7 @@ fn largest() -> SubmittedMail<impl Fn() -> Cursor<&'static [u8]> + Send + 'stati
     });
     SubmittedMail {
         source: Source::Identity(SendingIdentityId::from_allocated(NonZeroU64::MIN)),
+        limits: support::widest_limits(),
         envelope: Envelope {
             received: vec!["l".repeat(TRACE_LINE_MAX_BYTES - 16); INBOUND_RECEIVED_LINES_MAX],
             sender: Some("s".repeat(64)),
@@ -113,7 +114,10 @@ async fn the_largest_submissions_hold_no_more_than_what_is_reserved() {
     let directory = directory.await.expect("loaded");
     let delivery = Arc::new(Delivery::new(clock.clone()));
     let reception = Reception::new(clock.clone(), delivery, Arc::new(directory));
-    let submissions = Arc::new(reception.submissions(Arc::new(Outbound::new(clock))));
+    let counts = SendingCounts::load(&store, clock.clone()).await;
+    let counts = Arc::new(counts.expect("read"));
+    let submissions = reception.submissions(Arc::new(Outbound::new(clock)), counts);
+    let submissions = Arc::new(submissions);
 
     let mails: Vec<_> = (0..ROUNDS * SUBMISSIONS_ACCEPTED_AT_ONCE)
         .map(|_| largest())

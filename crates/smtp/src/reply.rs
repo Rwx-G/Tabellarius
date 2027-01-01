@@ -20,12 +20,12 @@ pub(crate) struct Reply {
     /// Subject and detail of the enhanced status code (RFC 3463), whose
     /// class is that of the reply; none in a greeting and where the server
     /// asks for more (RFC 2034, section 4).
-    enhanced: Option<(u16, u16)>,
+    pub(crate) enhanced: Option<(u16, u16)>,
     pub(crate) text: Cow<'static, str>,
 }
 
 /// A reply known in advance.
-const fn fixed(code: u16, subject: u16, detail: u16, text: &'static str) -> Reply {
+pub(crate) const fn fixed(code: u16, subject: u16, detail: u16, text: &'static str) -> Reply {
     assert!(matches!(code / 100, 2 | 4 | 5), "a class of enhanced codes");
     assert!(
         text.len() + AROUND_TEXT <= LONGEST_LINE,
@@ -81,6 +81,7 @@ impl Reply {
     pub(crate) const UNREADABLE_LINE: Self =
         fixed(500, 5, 2, "A bare CR, a bare LF or a NUL in the line");
     pub(crate) const LINE_TOO_LONG: Self = fixed(500, 5, 2, "Line too long");
+    pub(crate) const CREDENTIALS_TOO_LONG: Self = fixed(500, 5, 6, "Credentials too long");
     pub(crate) const INVALID_CHARACTER: Self = fixed(500, 5, 2, "Invalid character in the line");
     pub(crate) const UNKNOWN: Self = fixed(500, 5, 1, "Unknown command");
     pub(crate) const INVALID_SENDER: Self = fixed(501, 1, 7, "Invalid sender address");

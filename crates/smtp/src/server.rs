@@ -164,23 +164,27 @@ pub fn postmaster_domain<'hosted>(
         .or(Some(first))
 }
 
-/// Declares [`Event`] with the list of its values, which cannot miss one.
+/// Declares the events of a port with the list of them, which cannot miss one.
 macro_rules! events {
-    ($($(#[$about:meta])* $event:ident,)*) => {
-        /// What happened in a session, to be counted. None says of whom.
+    ($(#[$of_all:meta])* $name:ident: $($(#[$about:meta])* $event:ident,)*) => {
+        $(#[$of_all])*
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-        pub enum Event {
+        pub enum $name {
             $($(#[$about])* $event,)*
         }
 
-        impl Event {
+        impl $name {
             /// Every one of them.
             pub const ALL: &[Self] = &[$(Self::$event,)*];
         }
     };
 }
 
+pub(crate) use events;
+
 events! {
+    /// What happened in a session of port 25, to be counted. None says of whom.
+    Event:
     /// A message was acknowledged.
     MessageStored,
     /// A message was refused for good.
@@ -240,7 +244,6 @@ impl From<SharedEvent> for Event {
             SharedEvent::SessionPanicked => Self::SessionPanicked,
             SharedEvent::TimedOut => Self::TimedOut,
             SharedEvent::TooManyCommands => Self::TooManyCommands,
-            SharedEvent::TooManyRefusedRecipients => Self::TooManyRefusedRecipients,
             SharedEvent::TooManyBytes => Self::TooManyBytes,
             SharedEvent::InvalidFraming => Self::InvalidFraming,
             SharedEvent::BytesBeforeTls => Self::BytesBeforeTls,

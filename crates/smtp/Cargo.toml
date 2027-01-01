@@ -1,6 +1,6 @@
 [package]
 name = "tabellarius-smtp"
-description = "The SMTP of Tabellarius: the session of port 25, and the delivery to other servers"
+description = "The SMTP of Tabellarius: the sessions of port 25 and of submission, and the delivery to other servers"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,12 +10,15 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+base64.workspace = true
 smtp-proto-tab.workspace = true
 tabellarius-crypto.workspace = true
 tabellarius-delivery.workspace = true
 tabellarius-directory.workspace = true
 # The servers of a domain.
 tabellarius-dns.workspace = true
+tabellarius-identity.workspace = true
+tabellarius-mime.workspace = true
 tabellarius-queue.workspace = true
 tabellarius-spam.workspace = true
 tabellarius-store.workspace = true

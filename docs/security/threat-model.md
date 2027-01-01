@@ -267,6 +267,25 @@ The attacker publishes a URL, the DNS of its host and what it answers, or is on 
 
 Not protected: the first mail to a domain, when the record is hidden from the start and its zone is not signed; nothing tells then that there is a policy. An address that is public by its number and leads inside by the routes of the host, or a NAT64 prefix of the network of the host itself: the server cannot know them.
 
+## Applications that submit mail
+
+The attackers are anyone on the Internet who reaches ports 465 and 587, whoever reads or writes on the path of an application, whoever has the secret of one, and who reads the mail it sends.
+
+- **No open relay.** Mail for other servers is taken only on these ports, after a sign-in over TLS with a credential of a Sending identity. Port 25 is the same session code under another policy, which has no state for a peer that signed in, and no setting opens it. An account is refused as a wrong secret is, its App passwords included.
+- **No secret in plaintext.** On port 587, `AUTH` is refused before `STARTTLS` and what it holds is not decoded. Without a valid certificate nobody signs in. Bytes that came in plaintext after `STARTTLS` close the connection and are counted. The buffers of the session that held a secret are wiped.
+- **One refusal.** A wrong secret, an unknown name, an account, another source and a suspended identity have one answer. The limiter of every protocol counts the failures, a session ends after `SUBMISSION_SIGN_INS_FAILED_MAX` of them, and the sign-ins that succeed are limited by identity, apart from those of the accounts.
+- **Who a message is from.** The envelope sender and `From` each have to match a sender of the identity. The header is refused when two readers could see two messages in it: a line that is no field, a `From` that is repeated, or one that holds more than one mailbox, an address beside it that is neither quoted nor in a comment, or a quote or comment without an end. A quoted name may still show an address of somebody else, as on any mail. `Sender` and `Reply-To` are not checked. Only CRLF ends a line, and a bare CR or LF closes the session, as on port 25.
+- **What a message tells.** The one `Received` line of the server has neither the address nor the name of the application, and a `Received` or an `X-Originating-IP` with that address is taken out, as are `Bcc` and `Resent-Bcc`. Every `Authentication-Results` is taken out, or a reader on this server would take it for what the server found. Other fields and the text are as the application wrote them, with whatever they say of it.
+- **What a stolen secret can do.** Send as the senders of its identity, within its limits by minute, hour and day, from its sources if it has any. The limits are counted over all its sessions, and each recipient once. A restart keeps the counts, and a kill loses those of the last second at most; a clock that is set back does not empty them. A clock that jumps ahead just before a restart does: the counts are then of a day that is over, and the identity has its limits again. Once the credential is revoked or the identity suspended, no command is taken, and a message that is still coming in is given up; one that was handed over is stored and answered.
+- **Bounds.** Connections are capped in all, per address and per IPv6 /48, and those that did not sign in have far fewer places. An identity has `SUBMISSION_SESSIONS_PER_IDENTITY_MAX` sessions. A session that signed in is not closed for the recipients that are refused, but those that are unknown count as the guesses of its address on port 25 do, and wait as they do. The time to sign in, the commands, the header and the message are bounded (`crates/types/src/limits.rs`), and the headers of all the sessions share `OUTGOING_HEADERS_BYTES`.
+- **What is logged.** One line for each message, with its id and that of the identity. No address, no name and no secret is logged, at any level. The metrics count by kind of event.
+
+Not protected:
+
+- A peer with many addresses can take every place of those that did not sign in: no application then signs in, and the sessions that are open go on.
+- On port 587, whoever can change the traffic can remove `STARTTLS` from what the server offers. An application that is set to go on without TLS then sends its secret, which the server refuses and which is read on the way. Port 465 has no such step.
+- An application whose secret is stolen has no limit but those of its identity: nothing looks at what it sends, and no identity is suspended by itself yet.
+
 ## Mail clients
 
 The attackers are anyone on the Internet who reaches ports 993 and 143, whoever reads or writes on the path of a client, and a User who tries to take more than their share.

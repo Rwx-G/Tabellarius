@@ -10,7 +10,8 @@
 //! limits of its own, and is served on the loopback address of IPv4 alone. A web
 //! connection past one of them is closed unanswered and counted, and each has a
 //! longest life. What becomes of a connection to `smtp` is in
-//! [`crate::inbound`], and to `imaps` and `imap` in [`crate::imap`].
+//! [`crate::inbound`], to `submissions` and `submission` in
+//! [`crate::submission`], and to `imaps` and `imap` in [`crate::imap`].
 
 use std::collections::HashMap;
 use std::io;
@@ -47,6 +48,7 @@ use crate::imap::Imap;
 use crate::inbound::Smtp;
 use crate::metrics::Metrics;
 use crate::pseudonyms::{Kind, Pseudonyms};
+use crate::submission::SubmissionPorts;
 
 /// How long accepting pauses after the system refused it, for lack of file
 /// descriptors for instance.
@@ -93,6 +95,8 @@ pub(crate) enum Protocol {
     Web(Scheme),
     /// The mail that comes from other servers.
     Smtp,
+    /// The mail of the applications that have a Sending identity.
+    Submission(SubmissionPort),
     /// The mail clients of the accounts.
     Imap(ImapPort),
 }
@@ -100,6 +104,15 @@ pub(crate) enum Protocol {
 /// How a connection of IMAP comes to be protected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ImapPort {
+    /// It starts with a handshake.
+    Tls,
+    /// It starts in plaintext, up to `STARTTLS`.
+    StartTls,
+}
+
+/// How a connection of submission comes to be protected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SubmissionPort {
     /// It starts with a handshake.
     Tls,
     /// It starts in plaintext, up to `STARTTLS`.
@@ -118,11 +131,13 @@ pub(crate) enum Scheme {
 
 impl Protocol {
     /// Every one of them.
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 8] = [
         Self::Web(Scheme::Https),
         Self::Web(Scheme::Http),
         Self::Web(Scheme::Admin),
         Self::Smtp,
+        Self::Submission(SubmissionPort::Tls),
+        Self::Submission(SubmissionPort::StartTls),
         Self::Imap(ImapPort::Tls),
         Self::Imap(ImapPort::StartTls),
     ];
@@ -134,6 +149,8 @@ impl Protocol {
             Self::Web(Scheme::Http) => "http",
             Self::Web(Scheme::Admin) => "admin",
             Self::Smtp => "smtp",
+            Self::Submission(SubmissionPort::Tls) => "submissions",
+            Self::Submission(SubmissionPort::StartTls) => "submission",
             Self::Imap(ImapPort::Tls) => "imaps",
             Self::Imap(ImapPort::StartTls) => "imap",
         }
@@ -147,11 +164,14 @@ impl Protocol {
     pub(crate) const fn public_port(self) -> Option<(u16, &'static str)> {
         const CHALLENGE: &str = "a certification authority verifies the names of the server";
         const CLIENTS: &str = "the mail clients of the accounts read their mail";
+        const APPLICATIONS: &str = "the applications send their mail";
         Some(match self {
             Self::Web(Scheme::Https) => (443, CHALLENGE),
             Self::Web(Scheme::Http) => (80, CHALLENGE),
             Self::Web(Scheme::Admin) => return None,
             Self::Smtp => (25, "the other mail servers bring their mail"),
+            Self::Submission(SubmissionPort::Tls) => (465, APPLICATIONS),
+            Self::Submission(SubmissionPort::StartTls) => (587, APPLICATIONS),
             Self::Imap(ImapPort::Tls) => (993, CLIENTS),
             Self::Imap(ImapPort::StartTls) => (143, CLIENTS),
         })
@@ -288,11 +308,13 @@ impl Listeners {
         self,
         web: Web,
         smtp: Smtp,
+        submission: SubmissionPorts,
         imap: Imap,
         tasks: &mut JoinSet<()>,
         stop: &CancellationToken,
     ) {
         let (web, smtp, imap) = (Arc::new(web), Arc::new(smtp), Arc::new(imap));
+        let submission = Arc::new(submission);
         if let Some(admin) = self.admin
             && !admin.is_open.load(Ordering::Acquire)
         {
@@ -307,6 +329,9 @@ impl Listeners {
                 }
                 Protocol::Smtp => {
                     tasks.spawn(Arc::clone(&smtp).run(listener, stop));
+                }
+                Protocol::Submission(port) => {
+                    tasks.spawn(Arc::clone(&submission).run(port, listener, stop));
                 }
                 Protocol::Imap(port) => {
                     tasks.spawn(Arc::clone(&imap).run(port, listener, stop));
@@ -882,6 +907,21 @@ mod tests {
             (Protocol::Web(Scheme::Http), "[::1]:80", false),
             (Protocol::Smtp, "[::]:25", true),
             (Protocol::Smtp, "0.0.0.0:2525", false),
+            (
+                Protocol::Submission(SubmissionPort::Tls),
+                "0.0.0.0:465",
+                true,
+            ),
+            (
+                Protocol::Submission(SubmissionPort::StartTls),
+                "[::]:587",
+                true,
+            ),
+            (
+                Protocol::Submission(SubmissionPort::StartTls),
+                "[::]:465",
+                false,
+            ),
             (Protocol::Imap(ImapPort::Tls), "0.0.0.0:993", true),
             (Protocol::Imap(ImapPort::Tls), "0.0.0.0:143", false),
             (Protocol::Imap(ImapPort::StartTls), "[::]:143", true),

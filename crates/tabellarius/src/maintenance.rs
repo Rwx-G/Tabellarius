@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use tabellarius_alert::Alerts;
 use tabellarius_auth::Auth;
-use tabellarius_queue::{AttemptSweep, Outbound};
+use tabellarius_queue::{AttemptSweep, Outbound, SendingCounts};
 use tabellarius_store::{
     IntentFailed, IntentId, IntentSweep, MaintenanceReport, Store, StoreError,
 };
@@ -25,6 +25,7 @@ use crate::logging::{Scrubber, describe};
 pub(crate) struct Tended {
     pub(crate) auth: Arc<Auth>,
     pub(crate) outbound: Arc<Outbound>,
+    pub(crate) sending_counts: Arc<SendingCounts>,
     /// How long the Delivery history is kept.
     pub(crate) history_retention: Box<dyn Fn() -> Duration + Send + Sync>,
     /// Told how many recipients on other servers ended, their time over.
@@ -95,6 +96,10 @@ pub(crate) async fn run(
                 (
                     "rows of the attempts to deliver",
                     attempts.go_on(&store).await,
+                ),
+                (
+                    "counts of sent mail",
+                    tended.sending_counts.prune(&store).await,
                 ),
                 (
                     "rows of the rejection log",
@@ -355,6 +360,7 @@ pub(crate) fn tended_by_nobody(clock: &Arc<tabellarius_types::ManualClock>) -> T
     Tended {
         auth: auth_of_nobody(),
         outbound: Arc::new(Outbound::new(Arc::clone(clock) as _)),
+        sending_counts: Arc::new(SendingCounts::new(Arc::clone(clock) as _)),
         history_retention: Box::new(|| tabellarius_types::limits::DELIVERY_HISTORY_RETENTION),
         expired: Box::new(|_| ()),
     }

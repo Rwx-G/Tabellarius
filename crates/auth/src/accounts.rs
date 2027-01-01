@@ -112,6 +112,16 @@ impl Protocol {
             .find(|protocol| protocol.name() == name)
     }
 
+    /// Whether an account signs in through it at all. Submission takes the
+    /// Sending identities alone until the accounts submit too: an App password
+    /// may have the scope already, and opens nothing with it.
+    pub(crate) const fn serves_accounts(self) -> bool {
+        match self {
+            Protocol::Imap | Protocol::Jmap | Protocol::Dav => true,
+            Protocol::Submission => false,
+        }
+    }
+
     /// Its bit in the scopes of an App password, never given to another.
     pub(crate) const fn bit(self) -> u32 {
         match self {
@@ -138,7 +148,7 @@ fn accepts_password(protocol: Protocol, principal: PrincipalType, second_factor:
 /// `protocol`. A second factor changes nothing: the secret is drawn, for a
 /// device that cannot prove one. The web is no protocol of a scope.
 fn accepts_app_password(protocol: Protocol, principal: PrincipalType, scopes: Scopes) -> bool {
-    principal == PrincipalType::User && scopes.contains(protocol)
+    protocol.serves_accounts() && principal == PrincipalType::User && scopes.contains(protocol)
 }
 
 impl Principal {
@@ -197,6 +207,7 @@ mod tests {
                             state,
                         };
                         let expected = protocol == scope
+                            && protocol != Protocol::Submission
                             && principal == PrincipalType::User
                             && state == AccountState::Active;
                         assert_eq!(

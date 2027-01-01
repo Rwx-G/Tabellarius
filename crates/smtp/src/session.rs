@@ -9,7 +9,9 @@ use std::slice::Iter;
 use std::time::Duration;
 
 use smtp_proto_tab::request::receiver::RequestReceiver;
-use smtp_proto_tab::{EhloResponse, Error, ForwardedClient, MailFrom, RcptTo, Request};
+use smtp_proto_tab::{
+    ClientResponse, EhloResponse, Error, ForwardedClient, MailFrom, RcptTo, Request,
+};
 use tabellarius_crypto::CryptoError;
 use tabellarius_store::{Spool, SpoolWriter, Spooled};
 use tabellarius_tls::{Negotiated, ServerTls, Serves, TlsProof};
@@ -18,7 +20,7 @@ use tabellarius_types::host::DomainName;
 use tabellarius_types::id::QueueBlobId;
 use tabellarius_types::limits::{
     SMTP_EXCESS_BYTES_MAX, SMTP_IDLE_COMMANDS_MAX, SMTP_MESSAGE_SIZE_MAX_BYTES,
-    SMTP_RECIPIENT_COMMANDS_MAX, SMTP_RECIPIENTS_REFUSED_MAX,
+    SMTP_RECIPIENT_COMMANDS_MAX,
 };
 
 use crate::incoming::{Incoming, Progress};
@@ -41,7 +43,6 @@ pub(crate) enum SharedEvent {
     SessionPanicked,
     TimedOut,
     TooManyCommands,
-    TooManyRefusedRecipients,
     TooManyBytes,
     InvalidFraming,
     BytesBeforeTls,
@@ -61,6 +62,11 @@ pub(crate) trait Policy: Sized + Send {
     /// How long the peer has from its connection on to bring a message, or
     /// to have the time of a session.
     const FIRST_TIMEOUT: Duration;
+
+    /// How many recipients may be refused for good in a session, and what it
+    /// counts as when one more closes it. None when the peer says who it is: it
+    /// has its answer for each one, however old its list.
+    const REFUSED_RECIPIENTS: Option<(usize, Self::Event)>;
 
     /// Whether what the peer sends may hold a secret, to be wiped once read.
     const TAKES_SECRETS: bool = false;
@@ -158,7 +164,11 @@ pub(crate) enum PolicyRequest {
     Rcpt(RcptTo<String>),
     Xclient(Result<ForwardedClient<String>, Error>),
     Xforward(Result<ForwardedClient<String>, Error>),
-    Auth,
+    Auth {
+        /// Its bit; 0 for one the parser does not know.
+        mechanism: u64,
+        initial_response: Option<ClientResponse>,
+    },
 }
 
 /// A message received whole.
@@ -167,6 +177,8 @@ pub(crate) struct Received {
     /// When its end was read.
     pub(crate) at_unix_ms: i64,
     pub(crate) text: Spooled,
+    /// Whether its last line has an end, which a chunk need not give it.
+    pub(crate) ends_with_line: bool,
 }
 
 /// What the next bytes of the peer are.
@@ -334,13 +346,15 @@ impl<P: Policy> Session<P> {
     /// as `reply` has it. When the message is refused already, that is what the
     /// peer has to know: `421` would have it send the message again.
     pub(crate) fn last_reply(&mut self, reply: Reply) -> Reply {
-        match self.incoming().and_then(Incoming::refusal_so_far) {
-            Some(reply) => {
-                self.refuse_message(&reply);
-                reply
-            }
-            None => reply,
-        }
+        self.refuse_at_once().unwrap_or(reply)
+    }
+
+    /// Ends the message that comes in, if it is refused already, and gives the
+    /// reply the peer would have had at its end.
+    pub(crate) fn refuse_at_once(&mut self) -> Option<Reply> {
+        let reply = self.incoming().and_then(Incoming::refusal_so_far)?;
+        self.refuse_message(&reply);
+        Some(reply)
     }
 
     fn incoming(&self) -> Option<&Incoming> {
@@ -409,7 +423,16 @@ impl<P: Policy> Session<P> {
             Request::StartTls => self.start_tls(),
             Request::Xclient { client } => P::answer(self, PolicyRequest::Xclient(client)),
             Request::Xforward { client } => P::answer(self, PolicyRequest::Xforward(client)),
-            Request::Auth { .. } => P::answer(self, PolicyRequest::Auth),
+            Request::Auth {
+                mechanism,
+                initial_response,
+            } => {
+                let request = PolicyRequest::Auth {
+                    mechanism,
+                    initial_response,
+                };
+                P::answer(self, request)
+            }
             // Named one by one: a command the parser learns has to be
             // thought about here.
             Request::Expn { .. }
@@ -457,6 +480,7 @@ impl<P: Policy> Session<P> {
                 Turn::Close(Reply::INVALID_CHUNK, SharedEvent::InvalidFraming.into())
             }
             Error::LineTooLong => Turn::Reply(Reply::LINE_TOO_LONG),
+            Error::CredentialsTooLong => Turn::Reply(Reply::CREDENTIALS_TOO_LONG),
             Error::InvalidCharacter => Turn::Reply(Reply::INVALID_CHARACTER),
             Error::InvalidSenderAddress => Turn::Reply(Reply::INVALID_SENDER),
             Error::InvalidRecipientAddress => self.refuse_recipient(Reply::INVALID_RECIPIENT),
@@ -519,10 +543,11 @@ impl<P: Policy> Session<P> {
     }
 
     /// Refuses a recipient for good, or closes the session of a peer that
-    /// named too many of them.
+    /// named too many of them ([`Policy::REFUSED_RECIPIENTS`]).
     pub(crate) fn refuse_recipient(&mut self, reply: Reply) -> Turn<P::Event> {
-        if self.refused_recipients == SMTP_RECIPIENTS_REFUSED_MAX {
-            let event = SharedEvent::TooManyRefusedRecipients.into();
+        if let Some((most, event)) = P::REFUSED_RECIPIENTS
+            && self.refused_recipients == most
+        {
             return Turn::Close(Reply::TOO_MANY_REFUSED, event);
         }
         self.refused_recipients += 1;
@@ -681,12 +706,14 @@ impl<P: Policy> Session<P> {
             return Turn::ReplyNow(Reply::OUT_OF_ORDER);
         };
         let id = incoming.id.clone();
+        let ends_with_line = incoming.ends_with_line();
         match incoming.finish().await {
             Ok(text) => {
                 let received = Received {
                     id,
                     at_unix_ms,
                     text,
+                    ends_with_line,
                 };
                 P::deliver(self, mail, received).await
             }

@@ -19,8 +19,10 @@
 #           signs in on ports 993 and 143, with an App password too, whose
 #           revocation ends the session. curl sends messages to its port 25
 #           and reads them over IMAP, byte for byte, before and after a
-#           restart. The DKIM keys of a Hosted domain sign once both of its
-#           nameservers have their records, and are rotated.
+#           restart. It submits others on ports 465 and 587 with a Sending
+#           identity, whose session ends with its credential. The DKIM keys of
+#           a Hosted domain sign once both of its nameservers have their
+#           records, and are rotated.
 #   dns     the crate `dns` tells the zones of the knot service apart, the
 #           crate `dnscheck` verifies the Hosted domains they hold, and a
 #           server without any network starts and says that DNSSEC
@@ -42,7 +44,8 @@
 #           back and refused, by their name and by the list knot stands for.
 #           Mail of the server leaves for two peers, one with TLS and one
 #           without: each recipient has the answer it was given, and a kill
-#           during the deliveries loses nothing.
+#           during the deliveries loses nothing. What an application
+#           submits on port 587 reaches an account and one of the peers.
 #   imap    imaptest, the tester of Dovecot, runs each of its scripts against
 #           the server, then many clients at once: in one Mailbox, as they
 #           are, with QRESYNC, and with stops to compare what they know, then

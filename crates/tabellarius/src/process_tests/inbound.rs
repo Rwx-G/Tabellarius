@@ -21,6 +21,7 @@ use tabellarius_types::limits::{
     SMTP_CONNECTIONS_MAX, SMTP_CONNECTIONS_PER_ADDRESS_MAX, TRUSTED_RELAYS_MAX,
 };
 
+use super::submission::{self, Desk};
 use super::*;
 
 #[path = "../../../store/tests/lazyfs/mod.rs"]
@@ -46,6 +47,8 @@ mod relayed;
 mod shadow;
 #[path = "inbound/spam.rs"]
 mod spam;
+#[path = "inbound/submitted.rs"]
+mod submitted;
 
 /// Who sends the mail: of a domain that never exists (RFC 2606), so that no
 /// record of the DNS decides what becomes of it.
@@ -245,7 +248,7 @@ impl Found {
 }
 
 /// The messages of `account` in the data directory `data`.
-fn mail_in(data: &Path, account: AccountId) -> Vec<String> {
+pub(super) fn mail_in(data: &Path, account: AccountId) -> Vec<String> {
     found_in(data, &[account]).mail().remove(0)
 }
 
@@ -308,13 +311,19 @@ async fn check_databases(store: &Store, accounts: &[AccountId]) {
 
 /// The records of `store` that have copies to make.
 async fn open_records(store: &Store) -> usize {
-    let page = store.owned_flows::<FanOut>(None).await.expect("read");
-    assert!(page.unreadable.is_empty(), "{:?}", page.unreadable);
-    page.flows.len()
+    let mut count = 0;
+    let mut page = store.owned_flows::<FanOut>(None).await.expect("read");
+    while !page.is_empty() {
+        assert!(page.unreadable.is_empty(), "{:?}", page.unreadable);
+        count += page.flows.len();
+        page = store.owned_flows(Some(&page)).await.expect("read");
+    }
+    count
 }
 
 /// Has every record of `store` make its copies, and says how many had some to
-/// make.
+/// make. Fails when none of them ends for [`harness::PATIENCE`]: a server that is
+/// killed soon after each start leaves more of them every time.
 async fn make_the_copies(store: &Arc<Store>) -> usize {
     let open_records = open_records(store).await;
     let host = HostSet::new(DomainName::parse(MAIL_HOST).expect("a name")).expect("short");
@@ -324,21 +333,26 @@ async fn make_the_copies(store: &Arc<Store>) -> usize {
     let delivery = Arc::new(Delivery::new(Arc::clone(&clock)));
     let reception = Reception::new(clock, delivery, Arc::clone(&directory));
     let are_made = async {
-        while self::open_records(store).await > 0 {
+        let (mut left, mut since) = (open_records, now());
+        while left > 0 {
             sleep(Duration::from_millis(1)).await;
-        }
-    };
-    let made = async {
-        tokio::select! {
-            () = reception.run(store, &NoAlerts, Duration::from_millis(10)) => {
-                unreachable!("it never ends")
+            let before = std::mem::replace(&mut left, self::open_records(store).await);
+            if left < before {
+                since = now();
             }
-            () = are_made => {}
+            let waited = now() - since;
+            assert!(
+                waited < harness::PATIENCE,
+                "{left} records of {open_records} are left"
+            );
         }
     };
-    timeout(harness::PATIENCE, made)
-        .await
-        .expect("the copies are made");
+    tokio::select! {
+        () = reception.run(store, &NoAlerts, Duration::from_millis(10)) => {
+            unreachable!("it never ends")
+        }
+        () = are_made => {}
+    }
     reception.finish().await;
     directory.finish().await;
     open_records
@@ -687,18 +701,16 @@ impl Ledger {
         }
     }
 
-    /// Fails unless `mail`, that of each of [`USERS`], is what the ledger says.
-    fn check(&self, mail: &[Vec<String>]) -> Seen {
+    /// Fails unless `mail`, that of each of [`USERS`], is what the ledger says,
+    /// each message with the `ending` of its number.
+    fn check(&self, mail: &[Vec<String>], ending: impl Fn(u64) -> String) -> Seen {
         let messages = self.messages.lock().expect("no peer panicked");
         let mut stored: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
         for (user, mail) in mail.iter().enumerate() {
             for text in mail {
                 let number = number_of(text);
                 assert!(messages.contains_key(&number), "nobody sent {number}");
-                assert!(
-                    text.ends_with(&text_in_loop(number)),
-                    "the text of {number}"
-                );
+                assert!(text.ends_with(&ending(number)), "the text of {number}");
                 stored.entry(number).or_default().push(user);
             }
         }
@@ -834,7 +846,7 @@ fn received_mail_survives_forced_kills() {
             }
             let found = found_in(&site.data(), &accounts);
             total.in_the_fan_out += usize::from(found.open_records > 0);
-            seen = ledger.check(&found.mail());
+            seen = ledger.check(&found.mail(), text_in_loop);
             kill += 1;
         }
         total.add(&seen);
@@ -887,7 +899,7 @@ fn received_mail_survives_power_cuts() {
             lazy.cut_power();
             let found = found_in(&data, &accounts);
             total.in_the_fan_out += usize::from(found.open_records > 0);
-            seen = ledger.check(&found.mail());
+            seen = ledger.check(&found.mail(), text_in_loop);
             cut += 1;
         }
         total.add(&seen);
@@ -1203,11 +1215,12 @@ fn with_the_disk<T>(directory: &Path, load: impl FnOnce() -> T) -> (T, Disk) {
 /// was not carried.
 fn bring_the_burst(site: &Site, command: Command, clients: Clients) -> BurstMemory {
     let at = free_address();
-    site.configure(&listener("smtp", at));
+    let desk = Desk::open(site, &listener("smtp", at));
     let mut server = site.start(command);
     server.wait_ready();
     let addresses = add_the_reference_accounts(site);
     let teams = add_the_teams(site, &addresses);
+    let secret = submission::add_the_shop(site);
     if clients == Clients::BehindRelays {
         let relays: Vec<_> = (0..RELAYS)
             .map(|number| relay(number).to_string())
@@ -1222,6 +1235,7 @@ fn bring_the_burst(site: &Site, command: Command, clients: Clients) -> BurstMemo
         .enable_all()
         .build()
         .expect("runtime");
+    let is_over = AtomicBool::new(false);
     let burst = async {
         let brought_again = Arc::new(AtomicU64::new(0));
         let mut ticks = tokio::time::interval(Duration::from_secs(1) / BURST_PER_SECOND);
@@ -1259,18 +1273,24 @@ fn bring_the_burst(site: &Site, command: Command, clients: Clients) -> BurstMemo
         let is_taken = taken.await.is_ok();
         let not_taken = messages.len();
         messages.shutdown().await;
+        is_over.store(true, Ordering::Relaxed);
         let not_taken = (!is_taken)
             .then(|| format!("{not_taken} of {count} messages were not taken within {within:?}"));
         (offered_in, brought_again.load(Ordering::Relaxed), not_taken)
     };
     let load = || {
-        let (offered_in, brought_again, not_taken) = runtime.block_on(burst);
+        let beside = desk.submit_until(&secret, &addresses[0], &is_over);
+        let ((offered_in, brought_again, not_taken), beside) =
+            runtime.block_on(async { tokio::join!(burst, beside) });
         let taken_in = now() - begun;
         let (recorded, not_copied) = match wait_for_the_copies(&server) {
             Ok(recorded) => (recorded, None),
             Err((recorded, why)) => (recorded, Some(why)),
         };
-        let not_carried: Vec<_> = not_taken.into_iter().chain(not_copied).collect();
+        let (beside, is_in_time) = submission::judged(&beside);
+        let late = (!is_in_time).then(|| beside.clone());
+        let not_carried = [not_taken, not_copied, late].into_iter().flatten();
+        let not_carried: Vec<String> = not_carried.collect();
         let copied_in = now() - begun;
         (
             offered_in,
@@ -1278,16 +1298,17 @@ fn bring_the_burst(site: &Site, command: Command, clients: Clients) -> BurstMemo
             brought_again,
             recorded,
             copied_in,
+            beside,
             not_carried,
         )
     };
     let ((load, peak), disk) = with_the_disk(site.root(), || with_peak_memory(pid, load));
-    let (offered_in, taken_in, brought_again, recorded, copied_in, mut not_carried) = load;
+    let (offered_in, taken_in, brought_again, recorded, copied_in, beside, mut not_carried) = load;
     let after = anonymous_memory(pid).expect("it runs");
     println!(
         "burst: {count} messages offered in {offered_in:?} and taken in {taken_in:?}, \
          {brought_again} brought again; {recorded} of them for {BURST_TEAM} accounts, which had \
-         their copies after {copied_in:?}; anonymous memory {before} bytes before, {peak} at \
+         their copies after {copied_in:?}; {beside}; anonymous memory {before} bytes before, {peak} at \
          most, {after} after, for a ceiling of {PEAK_MEMORY_CEILING_BYTES}; {disk}"
     );
     let log = server.stop();
@@ -1310,28 +1331,29 @@ fn bring_the_burst(site: &Site, command: Command, clients: Clients) -> BurstMemo
 }
 
 /// Waits until `server` made the copies of every message it recorded, and says
-/// how many it did. They may come after the burst, but one after the other: else
+/// how many of these peers brought. They may come after the burst, but one after the other: else
 /// it says why it waits no longer.
 fn wait_for_the_copies(server: &Server) -> Result<u64, (u64, String)> {
-    let ended = |how: &str| {
-        let line = format!("inbound record {how}");
-        server.log().matches(&line).count()
-    };
+    let lines = |line: &str| server.log().matches(line).count();
+    let done_now = || lines("inbound record done");
+    // What is submitted beside is for an account, and has a record too.
+    let of_peers = || lines("inbound record accepted");
+    let accepted = || of_peers() + lines("submission queued");
     let (mut done, mut since) = (0, now());
-    while done < ended("accepted") {
+    while done < accepted() {
         std::thread::sleep(Duration::from_millis(100));
-        let before = std::mem::replace(&mut done, ended("done"));
+        let before = std::mem::replace(&mut done, done_now());
         if done > before {
             since = now();
         }
         if now() - since >= harness::PATIENCE {
-            let accepted = ended("accepted");
+            let accepted = accepted();
             println!("{}", server.log());
             let why = format!("{done} of {accepted} records were done and no other one came");
             return Err((done as u64, why));
         }
     }
-    Ok(done as u64)
+    Ok(of_peers() as u64)
 }
 
 #[test]

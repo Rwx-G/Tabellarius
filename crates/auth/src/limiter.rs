@@ -26,6 +26,7 @@ use tabellarius_types::id::AccountId;
 use tabellarius_types::limits::{
     SIGN_IN_ACCOUNT_BURST_DEFAULT, SIGN_IN_ACCOUNT_SUCCESSES_BURST,
     SIGN_IN_ACCOUNT_SUCCESSES_INTERVAL, SIGN_IN_ACCOUNT_SUCCESSES_MAX, SIGN_IN_ACCOUNTS_MAX,
+    SIGN_IN_IDENTITY_SUCCESSES_BURST, SIGN_IN_IDENTITY_SUCCESSES_INTERVAL,
     SIGN_IN_INTERVAL_DEFAULT, SIGN_IN_KNOWN_SOURCE_FOR, SIGN_IN_KNOWN_SOURCES_MAX,
     SIGN_IN_KNOWN_SOURCES_PER_ACCOUNT_MAX, SIGN_IN_LIMITER_BYTES, SIGN_IN_SOURCE_BURST_DEFAULT,
     SIGN_IN_SOURCES_MAX, SIGN_IN_SUCCESSES_BURST, SIGN_IN_SUCCESSES_INTERVAL,
@@ -79,10 +80,17 @@ const SUCCESSES: Rate = Rate {
     interval: SIGN_IN_SUCCESSES_INTERVAL,
 };
 
-/// The rate of those of one account, or one Sending identity, from everywhere.
+/// The rate of those of one account from everywhere.
 const ACCOUNT_SUCCESSES: Rate = Rate {
     burst: SIGN_IN_ACCOUNT_SUCCESSES_BURST,
     interval: SIGN_IN_ACCOUNT_SUCCESSES_INTERVAL,
+};
+
+/// The rate of those of one Sending identity from everywhere, the only one it
+/// has.
+const IDENTITY_SUCCESSES: Rate = Rate {
+    burst: SIGN_IN_IDENTITY_SUCCESSES_BURST,
+    interval: SIGN_IN_IDENTITY_SUCCESSES_INTERVAL,
 };
 
 /// Which count limits a sign-in.
@@ -435,31 +443,34 @@ impl Limiter {
     /// who has its password: [`Limiter::charge`] would tell others that there is
     /// one.
     pub(crate) fn succeed(&self, who: Who, holder: HolderId) -> Result<(), Limited> {
-        let (of, holder_number) = match holder {
-            HolderId::Account(account) => (KeyOf::AccountSuccesses, number(account)),
-            HolderId::SendingIdentity(identity) => (KeyOf::IdentitySuccesses, number(identity)),
+        let (of, holder_number, of_address, rate) = match holder {
+            HolderId::Account(account) => (
+                KeyOf::AccountSuccesses,
+                number(account),
+                who.account.map(|(_, successes)| successes),
+                ACCOUNT_SUCCESSES,
+            ),
+            HolderId::SendingIdentity(identity) => (
+                KeyOf::IdentitySuccesses,
+                number(identity),
+                None,
+                IDENTITY_SUCCESSES,
+            ),
         };
         let of_holder = self.key_of(of, &[&holder_number.to_be_bytes()]);
         let mut tables = self.lock();
         let now = self.now();
-        let successes = who.account.map(|(_, successes)| successes);
-        let wait = successes
+        let wait = of_address
             .and_then(|successes| tables.successes.wait(successes, SUCCESSES, now))
-            .max(
-                tables
-                    .account_successes
-                    .wait(of_holder, ACCOUNT_SUCCESSES, now),
-            );
+            .max(tables.account_successes.wait(of_holder, rate, now));
         if let Some(wait) = wait {
             let by = LimitedBy::Successes;
             return Err(Limited { by, wait });
         }
-        if let Some(successes) = successes {
+        if let Some(successes) = of_address {
             tables.successes.charge(successes, SUCCESSES, now);
         }
-        tables
-            .account_successes
-            .charge(of_holder, ACCOUNT_SUCCESSES, now);
+        tables.account_successes.charge(of_holder, rate, now);
         // Nothing keeps the right secret of an identity waiting that a known
         // source would be spared.
         if let HolderId::Account(account) = holder {

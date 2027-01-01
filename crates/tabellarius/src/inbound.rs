@@ -58,7 +58,7 @@ use tabellarius_types::peer::{OriginalClient, Peer};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
-use tokio::time::{Instant, sleep, timeout_at};
+use tokio::time::{Instant, sleep, sleep_until, timeout_at};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
@@ -294,7 +294,7 @@ impl Deliveries {
         let gate = Arc::new(DeliveryGate::default());
         let mail = received(message, &gate);
         let reception = self.reception.receive(&self.store, mail);
-        match self.in_time(&gate, reception).await {
+        match in_time(&gate, &self.giving_up, too_late(), reception).await {
             Some(Ok(_)) => {
                 note_patience(true).await;
                 Outcome::Stored
@@ -349,7 +349,7 @@ impl Deliveries {
             gate: Arc::clone(&of_the_text),
         };
         let judging = self.shadow.judge(copy, text, || gate.store());
-        match self.in_time(&gate, judging).await {
+        match in_time(&gate, &self.giving_up, too_late(), judging).await {
             Some(outcome) => outcome,
             None => {
                 tracing::warn!(id, "a copy waited too long to be judged and is given up");
@@ -357,31 +357,36 @@ impl Deliveries {
             }
         }
     }
+}
 
-    /// What `delivery` gives, or nothing when it did not pass `gate` in time.
-    /// It is dropped then, and what goes on of it all the same finds the gate
-    /// closed.
-    async fn in_time<T>(
-        &self,
-        gate: &DeliveryGate,
-        delivery: impl Future<Output = T>,
-    ) -> Option<T> {
-        let mut delivery = pin!(delivery);
-        let too_late = async {
-            tokio::select! {
-                () = sleep(SMTP_DELIVERY_TIMEOUT) => {}
-                () = self.giving_up.cancelled() => {}
-            }
-        };
+/// When it is too late for a message whose end was read now.
+fn too_late() -> Instant {
+    sleep(SMTP_DELIVERY_TIMEOUT).deadline()
+}
+
+/// What `delivery` gives, or nothing when it did not pass `gate` before
+/// `too_late`, nor before `giving_up` was cancelled. It is dropped then, and what goes on of it all the same finds the gate closed.
+pub(crate) async fn in_time<T>(
+    gate: &DeliveryGate,
+    giving_up: &CancellationToken,
+    too_late: Instant,
+    delivery: impl Future<Output = T>,
+) -> Option<T> {
+    let mut delivery = pin!(delivery);
+    let given_up = async {
         tokio::select! {
-            biased;
-            delivered = &mut delivery => Some(delivered),
-            () = too_late => {
-                if gate.close() {
-                    None
-                } else {
-                    Some(delivery.await)
-                }
+            () = sleep_until(too_late) => {}
+            () = giving_up.cancelled() => {}
+        }
+    };
+    tokio::select! {
+        biased;
+        delivered = &mut delivery => Some(delivered),
+        () = given_up => {
+            if gate.close() {
+                None
+            } else {
+                Some(delivery.await)
             }
         }
     }
@@ -493,7 +498,7 @@ fn received(
 /// Whether a delivery may go on. It passes once, when it asks to store its
 /// message, or is closed before and then stores nothing, wherever it is.
 #[derive(Default)]
-struct DeliveryGate(Mutex<Passage>);
+pub(crate) struct DeliveryGate(Mutex<Passage>);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Passage {
@@ -510,7 +515,7 @@ impl DeliveryGate {
     }
 
     /// Goes past it, unless it is closed: says whether it did.
-    fn store(&self) -> bool {
+    pub(crate) fn store(&self) -> bool {
         self.go(Passage::Storing) != Passage::Closed
     }
 
@@ -531,9 +536,9 @@ impl DeliveryGate {
 
 /// The text of a message, which cannot be read once its gate is closed: a
 /// reader that waited for the disk stops there, and lets go of what it holds.
-struct GatedText<R> {
-    text: R,
-    gate: Arc<DeliveryGate>,
+pub(crate) struct GatedText<R> {
+    pub(crate) text: R,
+    pub(crate) gate: Arc<DeliveryGate>,
 }
 
 impl<R: Read> Read for GatedText<R> {
@@ -651,6 +656,11 @@ impl Smtp {
             patience: Box::new(patience),
             cut_at: OnceLock::new(),
         }
+    }
+
+    /// The recipients the clients guess: one table for all the ports of SMTP.
+    pub(crate) fn guesses(&self) -> Arc<Guesses> {
+        Arc::clone(&self.server.guesses)
     }
 
     /// Serves the connections of `listener` until `stop`. The messages under

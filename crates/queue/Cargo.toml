@@ -14,7 +14,7 @@ serde.workspace = true
 tabellarius-store.workspace = true
 tabellarius-types.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["sync", "time"] }
 tracing.workspace = true
 
 [dev-dependencies]
@@ -23,5 +23,5 @@ tabellarius-audit.workspace = true
 tabellarius-directory.workspace = true
 # The test KEK, the pause seams and the statements that alter rows.
 tabellarius-store = { workspace = true, features = ["test-families"] }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tracing-subscriber.workspace = true

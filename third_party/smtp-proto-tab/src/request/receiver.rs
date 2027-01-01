@@ -6,8 +6,9 @@
  * Changed for Tabellarius: rewritten so that only CRLF ends a line, that a
  * bare CR or LF is reported wherever it is, that a refused `BDAT` is told
  * apart, that a line and a message tell their refusal before their end, and
- * that the caller gives the longest line; the receivers that discard, and the one of a plain
- * line, are gone.
+ * that the caller gives the longest line, and that of a line that signs in;
+ * that a command line is wiped; the receivers that discard, and the one of a
+ * plain line, are gone.
  */
 
 //! Cuts what a client sends into commands and message data.
@@ -20,13 +21,15 @@
 use std::{borrow::Cow, slice::Iter};
 
 use memchr::{memchr2, memchr3};
+use zeroize::{Zeroize, Zeroizing};
 
-use crate::{Error, Request};
+use crate::{ClientResponse, Error, Request};
 
 const CR: u8 = b'\r';
 const LF: u8 = b'\n';
 const CRLF: &[u8] = b"\r\n";
 const BDAT: &[u8] = b"BDAT";
+const AUTH: &[u8] = b"AUTH";
 
 /// Reads command lines.
 ///
@@ -39,10 +42,15 @@ const BDAT: &[u8] = b"BDAT";
 /// After [`Error::InvalidFraming`] and [`Error::InvalidChunk`] nobody can say
 /// what the next byte is, and the connection has to be closed. After any
 /// other refusal the next line is a command.
+///
+/// A line may hold a secret: each is wiped once the next starts, and with the
+/// receiver.
 pub struct RequestReceiver {
     longest: usize,
+    /// The longest line that signs in, for a caller that has one.
+    longest_credentials: Option<usize>,
     /// The line read so far, its end excluded; nothing once it is refused.
-    line: Vec<u8>,
+    line: Zeroizing<Vec<u8>>,
     /// The last line was given out: the next byte starts another.
     is_read: bool,
     /// The last byte is a CR, which is bare unless an LF comes next.
@@ -53,16 +61,35 @@ pub struct RequestReceiver {
     refusal: Option<Error>,
 }
 
+/// What the line that comes is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Line {
+    Command,
+    /// What a client that signs in answers to a 334.
+    Response,
+}
+
 impl RequestReceiver {
     /// `longest_line` counts the CRLF, as RFC 5321, section 4.5.3.1.4, does.
     pub fn new(longest_line: usize) -> Self {
         Self {
             longest: longest_line.saturating_sub(CRLF.len()),
-            line: Vec::new(),
+            longest_credentials: None,
+            line: Zeroizing::default(),
             is_read: false,
             after_cr: false,
             bdat_letters: Some(0),
             refusal: None,
+        }
+    }
+
+    /// For a server that takes credentials: a line that starts with `AUTH`, and
+    /// one of a client that signs in, may have `longest_credentials` bytes, and
+    /// past them is refused by [`Error::CredentialsTooLong`].
+    pub fn with_credentials(longest_line: usize, longest_credentials: usize) -> Self {
+        Self {
+            longest_credentials: Some(longest_credentials.saturating_sub(CRLF.len())),
+            ..Self::new(longest_line)
         }
     }
 
@@ -74,9 +101,35 @@ impl RequestReceiver {
 
     /// Reads to the end of one line, or takes in all there is.
     pub fn ingest(&mut self, bytes: &mut Iter<'_, u8>) -> Result<Request<Cow<'_, str>>, Error> {
+        let read = self.read_line(bytes, Line::Command);
+        if read == Err(Error::NeedsMoreData) {
+            return Err(Error::NeedsMoreData);
+        }
+        let is_bdat = self.bdat_letters.replace(0) == Some(BDAT.len());
+        // The client sends its chunk whatever is wrong with the line before it.
+        read.and_then(|()| Request::parse(&self.line))
+            .map_err(|refusal| {
+                if is_bdat && refusal != Error::InvalidFraming {
+                    Error::InvalidChunk
+                } else {
+                    refusal
+                }
+            })
+    }
+
+    /// Reads the line with which a client that signs in answers a 334: no
+    /// command, whatever it holds. To be called from there on until it gives
+    /// something else than [`Error::NeedsMoreData`].
+    pub fn ingest_response(&mut self, bytes: &mut Iter<'_, u8>) -> Result<ClientResponse, Error> {
+        self.read_line(bytes, Line::Response)?;
+        Ok(ClientResponse::new(&self.line))
+    }
+
+    /// Reads to the end of one line, and says what is wrong with it.
+    fn read_line(&mut self, bytes: &mut Iter<'_, u8>, kind: Line) -> Result<(), Error> {
         if self.is_read {
             self.is_read = false;
-            self.line.clear();
+            self.forget_line();
         }
 
         while let Some(&next) = bytes.as_slice().first() {
@@ -85,20 +138,7 @@ impl RequestReceiver {
                 if next == LF {
                     bytes.next();
                     self.is_read = true;
-                    let is_bdat = self.bdat_letters.replace(0) == Some(BDAT.len());
-                    let result = match self.refusal.take() {
-                        Some(refusal) => Err(refusal),
-                        None => Request::parse(&self.line),
-                    };
-                    // The client sends its chunk whatever is wrong with the
-                    // line before it.
-                    return result.map_err(|refusal| {
-                        if is_bdat && refusal != Error::InvalidFraming {
-                            Error::InvalidChunk
-                        } else {
-                            refusal
-                        }
-                    });
+                    return self.refusal.take().map_or(Ok(()), Err);
                 }
                 self.refuse(Error::InvalidFraming);
             }
@@ -106,7 +146,7 @@ impl RequestReceiver {
             let rest = bytes.as_slice();
             let end = memchr3(CR, LF, 0, rest).unwrap_or(rest.len());
             let (text, tail) = rest.split_at(end);
-            self.push(text);
+            self.push(text, kind);
             *bytes = tail.iter();
             match bytes.next() {
                 Some(&CR) => self.after_cr = true,
@@ -118,22 +158,50 @@ impl RequestReceiver {
         Err(Error::NeedsMoreData)
     }
 
-    fn push(&mut self, text: &[u8]) {
-        self.match_bdat(text);
+    fn push(&mut self, text: &[u8], kind: Line) {
+        if kind == Line::Command {
+            self.match_bdat(text);
+        }
         if self.refusal.is_some() {
             return;
         }
         let len = self.line.len() + text.len();
-        if len > self.longest {
-            self.refuse(Error::LineTooLong);
+        let (longest, refusal) = match self.longest_credentials {
+            Some(longest) if kind == Line::Response || self.signs_in(text) => {
+                (longest, Error::CredentialsTooLong)
+            }
+            _ => (self.longest, Error::LineTooLong),
+        };
+        if len > longest {
+            self.refuse(refusal);
             return;
         }
         if len > self.line.capacity() {
-            // Grows by doubling, but never past the longest line.
-            let capacity = len.max(self.line.capacity() * 2).min(self.longest);
-            self.line.reserve_exact(capacity - self.line.len());
+            // Grows by doubling, but never past the longest line. To a new
+            // buffer: a vector that grows leaves the old one as it was.
+            let capacity = len.max(self.line.capacity() * 2).min(longest);
+            let mut line = Zeroizing::new(Vec::with_capacity(capacity));
+            line.extend_from_slice(&self.line);
+            self.line = line;
         }
         self.line.extend_from_slice(text);
+    }
+
+    /// Whether the line with `text` after it starts with `AUTH`. Known of every
+    /// line long enough to be refused, wherever it is cut.
+    fn signs_in(&self, text: &[u8]) -> bool {
+        let start = self.line.iter().chain(text).take(AUTH.len());
+        start.map(u8::to_ascii_uppercase).eq(AUTH.iter().copied())
+    }
+
+    /// Wipes the line, and keeps its buffer for the next one, unless that is
+    /// larger than a command needs.
+    fn forget_line(&mut self) {
+        if self.line.capacity() > self.longest {
+            self.line = Zeroizing::default();
+        } else {
+            self.line.zeroize();
+        }
     }
 
     fn match_bdat(&mut self, text: &[u8]) {
@@ -152,7 +220,7 @@ impl RequestReceiver {
 
     /// Bad framing outranks a line too long: it may be an attack.
     fn refuse(&mut self, refusal: Error) {
-        self.line.clear();
+        self.forget_line();
         if self.refusal.is_none() || refusal == Error::InvalidFraming {
             self.refusal = Some(refusal);
         }
@@ -426,6 +494,8 @@ mod tests {
     /// Longest command line and longest text line of RFC 5321.
     const COMMAND_LINE: usize = 512;
     const TEXT_LINE: usize = 1000;
+    /// More than both commands and what they are tested with.
+    const CREDENTIALS: usize = 700;
 
     /// What follows a smuggling attempt in the vectors of the first tests.
     const SMUGGLED: &str = concat!(
@@ -504,6 +574,52 @@ mod tests {
 
     fn whole(message: &str) -> Message {
         (Some(Ok(())), message.to_string(), String::new())
+    }
+
+    /// What a server that takes credentials reads of `stream`, in which a line
+    /// of the client follows each `AUTH`: the same for every division.
+    fn signing_in(stream: &[u8]) -> Vec<Result<Request<String>, Error>> {
+        let mut outcomes = divisions(stream).into_iter().map(|reads| {
+            let mut receiver = RequestReceiver::with_credentials(COMMAND_LINE, CREDENTIALS);
+            let mut results = Vec::new();
+            let mut is_asked = false;
+            for read in reads {
+                let mut bytes = read.iter();
+                loop {
+                    let result = match is_asked {
+                        true => {
+                            receiver
+                                .ingest_response(&mut bytes)
+                                .map(|response| Request::Auth {
+                                    mechanism: 0,
+                                    initial_response: Some(response),
+                                })
+                        }
+                        false => receiver.ingest(&mut bytes).map(Request::into_owned),
+                    };
+                    assert!(receiver.line.capacity() <= CREDENTIALS);
+                    if result == Err(Error::NeedsMoreData) {
+                        break;
+                    }
+                    is_asked = !is_asked && matches!(result, Ok(Request::Auth { .. }));
+                    results.push(result);
+                }
+                assert!(bytes.as_slice().is_empty());
+            }
+            results
+        });
+        let first = outcomes.next().expect("a division");
+        for outcome in outcomes {
+            assert_eq!(outcome, first, "{:?}", stream.escape_ascii().to_string());
+        }
+        first
+    }
+
+    fn response(text: &str) -> Result<Request<String>, Error> {
+        Ok(Request::Auth {
+            mechanism: 0,
+            initial_response: Some(ClientResponse::new(text.as_bytes())),
+        })
     }
 
     fn noop() -> Result<Request<String>, Error> {
@@ -674,6 +790,74 @@ mod tests {
             receiver.ingest(&mut b"\r\n".iter()),
             Err(Error::LineTooLong)
         );
+    }
+
+    #[test]
+    fn a_line_that_signs_in_has_a_length_of_its_own() {
+        // Of a mechanism without a bit, as the one a response is shown with.
+        let line = |length: usize| format!("aUtH X {}", "a".repeat(length - 7 - CRLF.len()));
+        let longest = line(CREDENTIALS);
+        let stream = format!("{longest}\r\n*\r\nNOOP\r\n");
+        assert_eq!(
+            signing_in(stream.as_bytes()),
+            [response(&longest[7..]), response("*"), noop()]
+        );
+        for (too_long, refusal) in [
+            (line(CREDENTIALS + 1), Error::CredentialsTooLong),
+            (line(3 * CREDENTIALS), Error::CredentialsTooLong),
+            ("NOOP ".repeat(COMMAND_LINE), Error::LineTooLong),
+            (
+                format!("AUT{}", "H".repeat(CREDENTIALS)),
+                Error::CredentialsTooLong,
+            ),
+        ] {
+            let stream = format!("{too_long}\r\nNOOP\r\n");
+            assert_eq!(signing_in(stream.as_bytes()), [Err(refusal), noop()]);
+        }
+        // Whoever takes none has one length for all.
+        let stream = format!("{longest}\r\n");
+        assert_eq!(
+            commands(COMMAND_LINE, stream.as_bytes()),
+            [Err(Error::LineTooLong)]
+        );
+    }
+
+    #[test]
+    fn the_answer_of_a_client_that_signs_in_is_no_command() {
+        for line in ["", "=", "QUIT", "BDAT 5", "dGVzdA==", "\u{e9}"] {
+            let stream = format!("AUTH LOGIN\r\n{line}\r\nNOOP\r\n");
+            let asked = Ok(Request::Auth {
+                mechanism: crate::AUTH_LOGIN,
+                initial_response: None,
+            });
+            assert_eq!(
+                signing_in(stream.as_bytes()),
+                [asked, response(line), noop()],
+                "{line:?}"
+            );
+        }
+        let too_long = "a".repeat(CREDENTIALS);
+        for (line, refusal) in [
+            (too_long.as_str(), Error::CredentialsTooLong),
+            ("a\nb", Error::InvalidFraming),
+            ("a\0b", Error::InvalidFraming),
+        ] {
+            let stream = format!("AUTH LOGIN\r\n{line}\r\nNOOP\r\n");
+            assert_eq!(signing_in(stream.as_bytes())[1..], [Err(refusal), noop()]);
+        }
+    }
+
+    /// That the bytes are wiped is for `Zeroizing`: no safe code can look.
+    #[test]
+    fn a_secret_is_not_shown_and_its_buffer_not_kept() {
+        let mut receiver = RequestReceiver::with_credentials(COMMAND_LINE, CREDENTIALS);
+        let long = format!("AUTH PLAIN {}\r\n", "a".repeat(COMMAND_LINE));
+        let taken = receiver.ingest(&mut long.as_bytes().iter());
+        assert!(matches!(taken, Ok(Request::Auth { .. })), "{taken:?}");
+        assert!(!format!("{taken:?}").contains("aaa"), "{taken:?}");
+        assert!(receiver.line.capacity() > COMMAND_LINE);
+        assert_eq!(receiver.ingest(&mut b"N".iter()), Err(Error::NeedsMoreData));
+        assert!(receiver.line.capacity() <= COMMAND_LINE);
     }
 
     /// Its chunk follows, and nobody can say how long it is.

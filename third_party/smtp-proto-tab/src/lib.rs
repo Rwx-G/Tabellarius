@@ -7,7 +7,8 @@
  * derives are gone; errors of framing, of characters, of a chunk size and of
  * a repeated parameter; the type of `ORCPT` and the parameter of `VRFY` and
  * `EXPN` are kept; an enhanced code holds three digits in each part;
- * `XCLIENT` and `XFORWARD`; `IntoString` is internal.
+ * `XCLIENT` and `XFORWARD`; `IntoString` is internal; the response of a
+ * client that signs in is wiped and never shown.
  */
 
 #![doc = include_str!("../README.md")]
@@ -17,6 +18,8 @@
 use std::borrow::Cow;
 use std::fmt::{self, Display};
 use std::net::IpAddr;
+
+use zeroize::Zeroizing;
 
 pub mod request;
 pub mod response;
@@ -50,7 +53,7 @@ pub enum Request<T> {
     /// The bit of the mechanism, 0 for one without any.
     Auth {
         mechanism: u64,
-        initial_response: T,
+        initial_response: Option<ClientResponse>,
     },
     Noop {
         value: T,
@@ -152,7 +155,7 @@ impl Request<Cow<'_, str>> {
                 initial_response,
             } => Request::Auth {
                 mechanism,
-                initial_response: initial_response.into_owned(),
+                initial_response,
             },
             Request::Noop { value } => Request::Noop {
                 value: value.into_owned(),
@@ -189,6 +192,29 @@ impl Request<Cow<'_, str>> {
             Request::Rset => Request::Rset,
             Request::Quit => Request::Quit,
         }
+    }
+}
+
+/// What a client that signs in sends, as it is on the line: it holds the secret
+/// in base64, so it is wiped, and `Debug` does not show it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ClientResponse(Zeroizing<Vec<u8>>);
+
+impl ClientResponse {
+    pub(crate) fn new(text: &[u8]) -> Self {
+        Self(Zeroizing::new(text.to_vec()))
+    }
+
+    /// `=` is an empty one where a line with nothing on it would be none at
+    /// all (RFC 4954, section 4), and `*` gives up.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for ClientResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ClientResponse(..)")
     }
 }
 
@@ -491,6 +517,9 @@ pub enum Error {
     /// A command line other than a `BDAT`, or a text line of a message, longer
     /// than the receiver was told to take.
     LineTooLong,
+    /// The same of a line that signs in, for a receiver that has a length for
+    /// those: RFC 4954, section 4, has a reply of its own for it.
+    CredentialsTooLong,
     /// A command line that is not UTF-8, or that holds what shows as another
     /// line or in another order: a control character, a line or paragraph
     /// separator, a bidirectional control.
@@ -604,6 +633,7 @@ impl Display for Error {
             Error::NeedsMoreData => write!(f, "Needs more data"),
             Error::InvalidFraming => write!(f, "Bare CR, bare LF or NUL"),
             Error::LineTooLong => write!(f, "Line too long"),
+            Error::CredentialsTooLong => write!(f, "Line of credentials too long"),
             Error::InvalidCharacter => write!(f, "Not UTF-8, or a character that is no text"),
             Error::InvalidChunk => write!(f, "Invalid BDAT command"),
             Error::UnknownCommand => write!(f, "Unknown command"),

@@ -38,8 +38,9 @@ use tabellarius_dnscheck::outbound::{Ipv6Site, Ipv6Watch};
 use tabellarius_dnscheck::{Lookup, Verifier, published_dkim_through};
 use tabellarius_http::SecureWeb;
 use tabellarius_identity::{DkimKeys, Identities};
-use tabellarius_queue::Outbound;
+use tabellarius_queue::{Outbound, SendingCounts};
 use tabellarius_sandbox::{Program, Role, Sandbox};
+use tabellarius_smtp::SubmissionServer;
 use tabellarius_smtp::outbound::{self as outbound_mail, Delivery, Internet};
 use tabellarius_spam::learning::Learner;
 use tabellarius_spam::reputation::{self, Reputation};
@@ -79,6 +80,7 @@ use crate::settings::{
 };
 use crate::shadow::{Shadow, Turns, Writing};
 use crate::spam::{self, RejectionLog};
+use crate::submission::{StoredIdentities, SubmissionPorts};
 use crate::web_pages;
 use crate::{dns_status, exit_status, logging, maintenance, secrets, watchdog};
 
@@ -404,7 +406,7 @@ impl Server {
         let issuance = Issuance::load(environment, directory.hosts(), settings.changes())
             .await
             .map_err(|error| format!("cannot read the certificates: {}", describe(&error)))?;
-        let (smtp_tls, imap_tls) = (Arc::clone(&tls), Arc::clone(&tls));
+        let [smtp_tls, submission_tls, imap_tls] = [(); 3].map(|()| Arc::clone(&tls));
         let stop = CancellationToken::new();
         let sandbox = Arc::new(Sandbox::new(
             Program::this_one(Role::Image),
@@ -489,7 +491,14 @@ impl Server {
             Arc::clone(&directory),
         ));
         let outbound = Arc::new(Outbound::new(Arc::clone(&self.clock)));
-        let submissions = Arc::new(reception.submissions(Arc::clone(&outbound)));
+        let sending_counts = SendingCounts::load(store, Arc::clone(&self.clock))
+            .await
+            .map_err(|error| {
+                format!("cannot read the counts of sent mail: {}", describe(&error))
+            })?;
+        let sending_counts = Arc::new(sending_counts);
+        let submissions = reception.submissions(Arc::clone(&outbound), Arc::clone(&sending_counts));
+        let submissions = Arc::new(submissions);
         let shadow = Arc::new(Shadow {
             store: Arc::clone(store),
             delivery: Arc::clone(&delivery),
@@ -541,6 +550,34 @@ impl Server {
             .await
             .map_err(|error| format!("cannot read the sign-ins: {}", describe(&error)))?;
         let auth = Arc::new(auth);
+        let giving_up = CancellationToken::new();
+        let site = StoredIdentities {
+            store: Arc::clone(store),
+            auth: Arc::clone(&auth),
+            identities: Arc::clone(&identities),
+            directory: Arc::clone(&directory),
+            submissions: Arc::clone(&submissions),
+            counts: Arc::clone(&sending_counts),
+            inbound: self.smtp_inbound.clone(),
+            outbound: self.outbound.clone(),
+            settings: Arc::clone(&settings),
+            metrics: Arc::clone(&self.metrics),
+            faults: SignInFaults::new(Arc::clone(&self.clock)),
+            giving_up: giving_up.clone(),
+        };
+        let submission = SubmissionPorts::new(
+            SubmissionServer::new(
+                Arc::new(site),
+                store.spool().clone(),
+                Arc::clone(&self.clock),
+                submission_tls,
+                smtp.guesses(),
+            ),
+            giving_up,
+            Arc::clone(&self.metrics),
+            Arc::clone(&self.pseudonyms),
+            patience.clone(),
+        );
         let (imap_auth, imap_store) = (Arc::clone(&auth), Arc::clone(store));
         let faults = Arc::new(SignInFaults::new(Arc::clone(&self.clock)));
         let imap = Imap::new(
@@ -629,7 +666,7 @@ impl Server {
         };
         let mut serving = JoinSet::new();
         serving.spawn(service.run(admin_socket, stop.child_token(), patience.clone()));
-        listeners.start(web, smtp, imap, &mut serving, &stop);
+        listeners.start(web, smtp, submission, imap, &mut serving, &stop);
         let sent = Delivery::new(
             Arc::clone(store),
             Arc::clone(&outbound),
@@ -650,6 +687,7 @@ impl Server {
                 maintenance::Tended {
                     auth: Arc::clone(&auth),
                     outbound,
+                    sending_counts: Arc::clone(&sending_counts),
                     history_retention: self.outbound.history_retention(),
                     expired: {
                         let metrics = Arc::clone(&self.metrics);
@@ -672,6 +710,10 @@ impl Server {
         let (counting, counted_in) = (Arc::clone(&auth), Arc::clone(store));
         background.spawn(job("sign-ins", stop.child_token(), async move {
             counting.run(&counted_in).await;
+        }));
+        let counted_in = Arc::clone(store);
+        background.spawn(job("sending-counts", stop.child_token(), async move {
+            sending_counts.run(&counted_in).await;
         }));
         let (asked, changes) = (Arc::clone(&dns), settings.changes());
         background.spawn(job("outbound-ipv6", stop.child_token(), async move {

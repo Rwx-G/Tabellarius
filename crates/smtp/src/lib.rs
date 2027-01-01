@@ -1,5 +1,23 @@
-//! The SMTP server: the session of port 25 (FR-24, AD-15), and the delivery of
-//! mail to other servers ([`outbound`]).
+//! The SMTP server: the session of port 25 (FR-24, AD-15), that of submission
+//! (FR-47, FR-48), and the delivery of mail to other servers ([`outbound`]).
+//!
+//! The first two are one session, whose rules are those of its port and a type: no
+//! session of port 25 has a place for who signed in, nor one of submission
+//! a way to take mail from a stranger.
+//!
+//! # Submission
+//!
+//! [`serve_submission`] takes mail from Sending identities, over TLS alone.
+//! What it needs is in [`SubmissionSite`]. An identity sends as the addresses it
+//! has, in `MAIL` and in `From`, and to as many recipients as its limits say:
+//! they are looked at before the message is sent, and taken by who stores it.
+//! [`SubmittedText`] is the message with its header written again: without blind
+//! recipients and without the address of the client, which no header, reply or
+//! line of the logs has. An access that is over ends its session at once, but for
+//! a message that is being stored, which has its answer.
+//!
+//! The rest of this page is about port 25; what it says of bytes, of limits and
+//! of a panic holds for both.
 //!
 //! [`serve`] speaks SMTP (RFC 5321) over any byte stream, in plaintext and,
 //! after `STARTTLS`, over TLS. What it needs from the server is in
@@ -139,6 +157,7 @@ pub mod outbound;
 mod reply;
 mod server;
 mod session;
+mod submission;
 mod trace;
 
 #[cfg(test)]
@@ -157,4 +176,9 @@ pub use server::{
     CopiedRecipient, CopyOutcome, Deliver, Envelope, Event, Message, Notify, OpenSessions,
     OriginalRecipient, Outcome, Recipient, RefusedRecipients, Returned, Server, ShadowCopy, Site,
     postmaster_domain, resolve,
+};
+pub use submission::{
+    AccessEnd, Submission, SubmissionAccess, SubmissionClient, SubmissionCredential,
+    SubmissionEvent, SubmissionRefusal, SubmissionServer, SubmissionSite, SubmissionStart,
+    Submitted, SubmittedReader, SubmittedText, serve_submission,
 };

@@ -2135,6 +2135,7 @@ name = "smtp-proto-tab"
 version = "0.2.5"
 dependencies = [
  "memchr",
+ "zeroize",
 ]
 
 [[package]]
@@ -2626,6 +2627,7 @@ dependencies = [
 name = "tabellarius-smtp"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "rcgen",
  "smtp-proto-tab",
  "tabellarius-audit",
@@ -2633,6 +2635,8 @@ dependencies = [
  "tabellarius-delivery",
  "tabellarius-directory",
  "tabellarius-dns",
+ "tabellarius-identity",
+ "tabellarius-mime",
  "tabellarius-queue",
  "tabellarius-spam",
  "tabellarius-store",

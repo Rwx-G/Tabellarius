@@ -16,6 +16,8 @@ use tabellarius_types::clock::DAY_MS;
 use tabellarius_types::id::{DeliveryId, SendingIdentityId};
 use tabellarius_types::limits::OUTBOUND_RETRY_PAUSES;
 
+use super::super::inbound::mail_in;
+use super::super::submission::{self, Desk};
 use super::*;
 
 /// The logs of the two mail servers of the harness.
@@ -207,6 +209,46 @@ fn mail_leaves_over_tls_and_without_and_each_recipient_has_its_answer() {
         };
         assert!(is_as_offered, "{protection:?}");
     }
+}
+
+#[test]
+#[ignore = "needs the mail servers of the harness: sh tests/e2e/run.sh mail"]
+fn what_an_application_submits_reaches_an_account_and_another_server() {
+    let site = Site::new();
+    let desk = Desk::open(&site, "");
+    let before = read(LOG).len();
+    let mut server = site.serve();
+    server.wait_ready();
+    site.administer(&["domain", "add", DOMAIN]);
+    let account = printed_id(&site.administer(&["account", "create", USER]));
+    let secret = submission::add_the_shop(&site);
+    let_it_leave(&site);
+    let elsewhere = format!("user01@{OVER_TLS}");
+    current_thread().block_on(async {
+        let mut client = desk.dial_starttls().await.expect("a client");
+        let signed_in = client.sign_in(submission::SHOP, &secret).await;
+        let signed_in = signed_in.expect("an answer");
+        assert!(signed_in.starts_with("235 "), "{signed_in}");
+        let begun = client.begin(&[USER, &elsewhere]).await;
+        begun.expect("both recipients are taken");
+        let stored = client.say(&submission::message("An order")).await;
+        let stored = stored.expect("an answer");
+        assert!(stored.starts_with("250 "), "{stored}");
+    });
+    wait_until("the other server has it", || !taken(LOG, before).is_empty());
+    server.stop();
+
+    let mail = mail_in(&site.data(), account);
+    let [text] = &mail[..] else {
+        panic!("{mail:?}");
+    };
+    assert!(text.contains("\r\nSubject: An order\r\n"), "{text}");
+    let ids = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("Message-ID: "));
+    // The server gave it its id, so this one is no other message.
+    let ids: BTreeMap<_, _> = ids.map(|id| (id.to_owned(), 1)).collect();
+    assert_eq!(taken(LOG, before), ids);
 }
 
 #[test]

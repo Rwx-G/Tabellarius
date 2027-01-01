@@ -9,6 +9,7 @@ use tabellarius_types::limits::{
 };
 
 use super::super::inbound::{anonymous_memory, connect_from, with_peak_memory};
+use super::super::submission::{self, Desk};
 use super::*;
 
 /// The flood of NFR-3.
@@ -173,6 +174,13 @@ async fn sign_ins_beside(dialer: Arc<Dialer>, connected: Vec<Client>) -> (Vec<To
 #[ignore = "takes a minute, on a release build: sh scripts/check.sh sign-ins"]
 fn a_flood_of_guesses_leaves_the_server_to_the_others() {
     let (stage, server) = Stage::new();
+    server.stop();
+    stage.site.take_back();
+    let desk = Desk::beside(&stage.site, &stage.listeners(), &stage.authority);
+    stage.site.hand_over();
+    let mut server = stage.site.serve();
+    server.wait_ready();
+    let secret = submission::add_the_shop(&stage.site);
     let pid = server.pid();
     let before = anonymous_memory(pid).expect("it runs");
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -180,6 +188,7 @@ fn a_flood_of_guesses_leaves_the_server_to_the_others() {
         .build()
         .expect("runtime");
     let guessed = Arc::new(Guessed::default());
+    let is_submitted = AtomicBool::new(false);
     let flood = async {
         let dialer = Arc::new(Dialer::of(&stage).await);
         let mut session = stage.client().await;
@@ -210,10 +219,14 @@ fn a_flood_of_guesses_leaves_the_server_to_the_others() {
             while guesses.join_next().await.is_some() {}
         });
         ended.await.expect("every guess is answered or refused");
+        is_submitted.store(true, Ordering::Relaxed);
         (offered_in, now() - begun, answers, beside)
     };
-    let ((offered_in, lasted, slowest, (during, afterwards)), peak) =
-        with_peak_memory(pid, || runtime.block_on(flood));
+    let beside = desk.submit_until(&secret, USER, &is_submitted);
+    let both = async { tokio::join!(flood, beside) };
+    let (((offered_in, lasted, slowest, (during, afterwards)), beside), peak) =
+        with_peak_memory(pid, || runtime.block_on(both));
+    let (beside, is_in_time) = submission::judged(&beside);
     let after = anonymous_memory(pid).expect("it runs");
     let [refused, limited] =
         [&guessed.refused, &guessed.limited].map(|count| count.load(Ordering::Relaxed));
@@ -228,7 +241,7 @@ fn a_flood_of_guesses_leaves_the_server_to_the_others() {
     println!(
         "flood: {} guesses offered in {offered_in:?}, {refused} refused and {limited} limited; \
          the slowest answer to an open session took {slowest:?}; sign-ins from other networks: \
-         {} before the networks of the flood are limited, {} afterwards; anonymous memory {before} \
+         {} before the networks of the flood are limited, {} afterwards; {beside}; anonymous memory {before} \
          bytes before, {peak} at most, {after} after, for a bound of {IDLE_ANON_MEMORY_CEILING_BYTES}",
         GUESSES_PER_SECOND * FLOOD_SECONDS,
         describe(&during),
@@ -248,6 +261,7 @@ fn a_flood_of_guesses_leaves_the_server_to_the_others() {
     let looked_at = u64::from(GUESSER_NETWORKS) * (u64::from(SIGN_IN_SOURCE_BURST_DEFAULT) + more);
     assert!(u64::from(refused) <= looked_at, "{refused} of {looked_at}");
     assert!(limited > refused, "{limited}");
+    assert!(is_in_time, "{beside}");
     // So the others are answered soon. Most of them, since a runner stops now
     // and then for reasons of its own.
     let in_time = |took: &&Took| took.is_some_and(|took| took < ANSWERED_WITHIN);

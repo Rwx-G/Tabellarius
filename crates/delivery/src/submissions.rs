@@ -3,14 +3,14 @@
 
 use std::collections::BTreeSet;
 use std::io::Read;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use tabellarius_directory::{AccountState, Directory, Resolution, Snapshot};
 use tabellarius_queue::{
-    Envelope, InvalidMessage, Outbound, OutboundId, OutboundMessage, OutboundRecipient, QueueError,
-    Recipient, Route, Source, Target, TlsRequirement, submit,
+    Envelope, InvalidMessage, NoPlaces, Outbound, OutboundId, OutboundMessage, OutboundRecipient,
+    Places, QueueError, Recipient, Route, SendingCounts, Source, Target, TlsRequirement, submit,
 };
 use tabellarius_spam::ServerFindings;
 use tabellarius_store::{DatabaseName, Store};
@@ -18,6 +18,7 @@ use tabellarius_types::actor::{Actor, Principal};
 use tabellarius_types::address_key::AddressKey;
 use tabellarius_types::clock::milliseconds;
 use tabellarius_types::limits::{SUBMISSIONS_ACCEPTED_AT_ONCE, SUBMISSIONS_LARGE_ACCEPTED_AT_ONCE};
+use tabellarius_types::sending::SendingLimits;
 use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore};
 
 use crate::content::{Announced, MayBeStored};
@@ -31,6 +32,11 @@ use crate::turns::is_large;
 pub struct SubmittedMail<S> {
     /// Who submits it.
     pub source: Source,
+    /// What they may send. The message takes a place for each recipient, those
+    /// of this server too, when it is asked whether it may be stored. It has
+    /// them back if nothing of it is stored, and keeps them if that is not
+    /// known. Without them it is not taken ([`SubmitError::NoPlaces`]).
+    pub limits: SendingLimits,
     /// What the client said of it, its size, and the lines of the `Received`
     /// header to put above it. The address of the client is kept for the
     /// copies of the local recipients alone.
@@ -139,6 +145,9 @@ pub enum SubmitError {
     /// messages wait for their accounts already.
     #[error("too many recorded messages wait for their accounts")]
     TooManyOpenRecords,
+    /// Who submits it may not write to that many recipients, or not now.
+    #[error(transparent)]
+    NoPlaces(NoPlaces),
     /// It was given up before it could be stored.
     #[error("the submission was given up before it was stored")]
     GivenUp,
@@ -163,10 +172,12 @@ impl SubmitError {
                 | RecipientRefusal::Unknown
                 | RecipientRefusal::Closed => false,
             },
-            Self::Trace(_) | Self::Invalid(_) => false,
-            Self::TooManyOpenRecords | Self::GivenUp | Self::NotStored(_) | Self::Unknown(_) => {
-                true
-            }
+            Self::Trace(_) | Self::Invalid(_) | Self::NoPlaces(NoPlaces::Ever(_)) => false,
+            Self::NoPlaces(NoPlaces::Now(_))
+            | Self::TooManyOpenRecords
+            | Self::GivenUp
+            | Self::NotStored(_)
+            | Self::Unknown(_) => true,
         }
     }
 
@@ -177,6 +188,7 @@ impl SubmitError {
             Self::Trace(_)
             | Self::Recipient { .. }
             | Self::Invalid(_)
+            | Self::NoPlaces(_)
             | Self::TooManyOpenRecords
             | Self::GivenUp
             | Self::NotStored(_) => false,
@@ -191,6 +203,7 @@ pub struct Submissions {
     directory: Arc<Directory>,
     fan_outs: Arc<FanOuts>,
     outbound: Arc<Outbound>,
+    counts: Arc<SendingCounts>,
     /// Taken before one of `turns`, by the large messages.
     large_turns: Arc<Semaphore>,
     turns: Arc<Semaphore>,
@@ -209,11 +222,13 @@ impl Submissions {
         directory: Arc<Directory>,
         fan_outs: Arc<FanOuts>,
         outbound: Arc<Outbound>,
+        counts: Arc<SendingCounts>,
     ) -> Self {
         Self {
             directory,
             fan_outs,
             outbound,
+            counts,
             large_turns: Arc::new(Semaphore::new(SUBMISSIONS_LARGE_ACCEPTED_AT_ONCE)),
             turns: Arc::new(Semaphore::new(SUBMISSIONS_ACCEPTED_AT_ONCE)),
             recordings: Tasks::default(),
@@ -253,9 +268,14 @@ impl Submissions {
         when_ended.has_turn = true;
         let store = Arc::clone(store);
         let (fan_outs, outbound) = (Arc::clone(&self.fan_outs), Arc::clone(&self.outbound));
+        let counts = Arc::clone(&self.counts);
         let recording = async move {
-            let queued = queue(&store, &fan_outs, mail, recipients).await;
+            let taken = ask_for_places(&counts, &mut mail, recipients.len());
+            let queued = queue(&store, &fan_outs, mail, recipients, &taken).await;
             drop(turn);
+            if let Some(&Ok(places)) = taken.get() {
+                settle(&store, &counts, places, &queued).await;
+            }
             if queued.is_ok() {
                 outbound.queued();
             }
@@ -346,6 +366,38 @@ fn resolved(
     Ok(resolved)
 }
 
+/// What came of the question for places, once it was asked.
+type Taken = Arc<OnceLock<Result<Places, NoPlaces>>>;
+
+/// Has `mail` take places for its `recipients` once its caller said it may be
+/// stored.
+fn ask_for_places<S>(
+    counts: &Arc<SendingCounts>,
+    mail: &mut SubmittedMail<S>,
+    recipients: usize,
+) -> Taken {
+    let Source::Identity(identity) = mail.source;
+    let recipients = u32::try_from(recipients).unwrap_or(u32::MAX);
+    let (limits, counts) = (mail.limits, Arc::clone(counts));
+    let taken = Taken::default();
+    let asked = Arc::clone(&taken);
+    let may_be_stored = std::mem::replace(&mut mail.may_be_stored, Box::new(|| false));
+    mail.may_be_stored = Box::new(move || {
+        let take = || counts.take(identity, &limits, recipients);
+        may_be_stored() && asked.get_or_init(take).is_ok()
+    });
+    taken
+}
+
+/// Gives `places` back if nothing of the message that took them is stored.
+async fn settle(store: &Store, counts: &SendingCounts, places: Places, queued: &Outcome) {
+    if matches!(queued, Err(error) if !error.may_be_stored()) {
+        counts.give_back(places);
+    } else if let Err(error) = counts.keep(store, places).await {
+        tracing::error!("a submission counts until the next start alone: {error}");
+    }
+}
+
 /// Makes `mail` durable, with the intent of the flow of its local recipients in
 /// the same commit, and has that tried at once.
 async fn queue<S, R>(
@@ -353,6 +405,7 @@ async fn queue<S, R>(
     fan_outs: &FanOuts,
     mail: SubmittedMail<S>,
     recipients: Vec<OutboundRecipient>,
+    taken: &Taken,
 ) -> Result<OutboundId, SubmitError>
 where
     S: Fn() -> R + Send + 'static,
@@ -362,6 +415,7 @@ where
     let external = recipients.len() - local;
     let (size, text) = (mail.envelope.size, mail.text);
     let id = mail.envelope.received_id.clone();
+    let Source::Identity(identity) = mail.source;
     let permit = StorePermit::new(mail.may_be_stored);
     let recorded = store.recorded_time_unix_ms();
     let recorded = recorded.map_err(|error| SubmitError::NotStored(Box::new(error.into())))?;
@@ -394,7 +448,10 @@ where
         }
     });
     let (message, change) = queued.await.map_err(|error| match error {
-        _ if permit.is_refused() => SubmitError::GivenUp,
+        _ if permit.is_refused() => match taken.get() {
+            Some(&Err(none)) => SubmitError::NoPlaces(none),
+            _ => SubmitError::GivenUp,
+        },
         QueueError::Invalid(invalid) => SubmitError::Invalid(invalid),
         QueueError::Store(error)
             if is_asked.load(Ordering::Relaxed) && !error.nothing_persists() =>
@@ -406,6 +463,6 @@ where
     if let Some(change) = change {
         fan_outs.begin(message.inbound(), change);
     }
-    tracing::info!(id, outbound = %message, local, external, "submission queued");
+    tracing::info!(id, %identity, outbound = %message, local, external, "submission queued");
     Ok(message)
 }

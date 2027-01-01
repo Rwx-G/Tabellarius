@@ -34,7 +34,7 @@ use tabellarius_delivery::{
 use tabellarius_directory::Directory;
 use tabellarius_queue::{
     Answer, AttemptResult, DeliveryStatus, Envelope, Outbound, OutboundId, OwnCause, Recipient,
-    Source, TlsRequirement, delivery_record, prune_history, read_outbound_body,
+    SendingCounts, Source, TlsRequirement, delivery_record, prune_history, read_outbound_body,
 };
 use tabellarius_store::{DatabaseName, Store};
 use tabellarius_types::address::Address;
@@ -234,6 +234,7 @@ fn mail(number: u64, at: i64) -> SubmittedMail<impl Fn() -> Cursor<Vec<u8>> + Se
     });
     SubmittedMail {
         source: Source::Identity(SendingIdentityId::from_allocated(NonZeroU64::MIN)),
+        limits: support::widest_limits(),
         envelope: Envelope {
             received_id: number.to_string(),
             recipients: recipients.collect(),
@@ -332,8 +333,10 @@ impl Server {
         let last = said.asked.values().copied().max().unwrap_or_default();
         let schedule = Arc::new(ManualClock::new(last.max(now)));
         let outbound = Arc::new(Outbound::new(Arc::clone(&schedule) as _));
+        let counts = SendingCounts::load(&store, Arc::new(SystemClock)).await;
+        let counts = Arc::new(counts.expect("read"));
         Self {
-            submissions: Arc::new(reception.submissions(Arc::clone(&outbound))),
+            submissions: Arc::new(reception.submissions(Arc::clone(&outbound), counts)),
             store,
             directory,
             reception: Arc::new(reception),

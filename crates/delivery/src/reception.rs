@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use tabellarius_directory::Directory;
 use tabellarius_queue::{
-    Envelope, Findings, InboundId, InboundMessage, Outbound, QueueError, Target, accept,
+    Envelope, Findings, InboundId, InboundMessage, Outbound, QueueError, SendingCounts, Target,
+    accept,
 };
 use tabellarius_spam::{Refusals, ServerFindings, Session};
 use tabellarius_store::{Batch, IntentStart, OwnedFlow, Store, StoreError};
@@ -136,10 +137,11 @@ impl Reception {
     }
 
     /// The submissions of the server, whose local recipients have their copies
-    /// made here. What leaves waits in `outbound`.
-    pub fn submissions(&self, outbound: Arc<Outbound>) -> Submissions {
+    /// made here. What leaves waits in `outbound`, and `counts` has the places
+    /// each message takes.
+    pub fn submissions(&self, outbound: Arc<Outbound>, counts: Arc<SendingCounts>) -> Submissions {
         let (directory, fan_outs) = (Arc::clone(&self.directory), Arc::clone(&self.fan_outs));
-        Submissions::new(directory, fan_outs, outbound)
+        Submissions::new(directory, fan_outs, outbound, counts)
     }
 
     /// Takes `mail` and says where it is: it may be acknowledged then, and

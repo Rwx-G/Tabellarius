@@ -66,7 +66,9 @@
 //!   beside it ([`record_attempts`], [`attempts()`]), which goes with it
 //!   ([`AttemptSweep`]).
 //!
-//! Nothing here speaks SMTP, and nothing here checks who may send what.
+//! [`SendingCounts`] says whether a Sending identity may write to that many
+//! recipients now: whoever submits takes the places first. Nothing else here
+//! checks who may send what, and nothing here speaks SMTP.
 //!
 //! # What a record costs
 //!
@@ -76,8 +78,9 @@
 //! space that will refuse the first two and let the others pass (FR-64). Nothing
 //! refuses yet: on a full disk, each write goes as far as it finds room.
 //!
-//! Nothing here is read when the server starts, and what is open or due is
-//! found by an index, so what is closed slows neither.
+//! Of all this the counts of the Sending identities alone are read when the
+//! server starts, those of a day. What is open or due is found by an index, so
+//! what is closed slows neither.
 
 #![forbid(unsafe_code)]
 
@@ -89,6 +92,7 @@ mod ops;
 mod outbound;
 mod outbound_message;
 mod outbound_ops;
+mod sending_counts;
 mod sql;
 #[cfg(test)]
 mod tests;
@@ -120,3 +124,4 @@ pub use outbound_message::{
     OutboundRecipient, OwnCause, Reply, Route, Source, TlsRequirement,
 };
 pub use outbound_ops::{ExpireOutbound, FinishAttempt, PruneOutbound, SubmitOutbound};
+pub use sending_counts::{NoPlaces, Places, SendingCounts, SendingPeriod};

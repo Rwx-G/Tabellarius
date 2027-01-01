@@ -36,6 +36,14 @@ pub mod sent;
 #[path = "../../crates/smtp/tests/support/mod.rs"]
 pub mod smtp_stage;
 
+#[path = "../../crates/smtp/tests/client/mod.rs"]
+mod client;
+/// The client and the server its tests of submission use.
+#[path = "../../crates/smtp/tests/submitting/mod.rs"]
+pub mod submitting;
+/// What those two know the peer and the server of the tests by.
+use smtp_stage as support;
+
 /// The peer and the server the tests of `tabellarius-imap` use.
 #[path = "../../crates/imap/tests/support/mod.rs"]
 pub mod imap_stage;

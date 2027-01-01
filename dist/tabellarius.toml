@@ -16,6 +16,24 @@ address = "0.0.0.0:25"
 protocol = "smtp"
 address = "[::]:25"
 
+# What the applications that have a Sending identity submit, over TLS, then with
+# STARTTLS.
+[[listeners]]
+protocol = "submissions"
+address = "0.0.0.0:465"
+
+[[listeners]]
+protocol = "submissions"
+address = "[::]:465"
+
+[[listeners]]
+protocol = "submission"
+address = "0.0.0.0:587"
+
+[[listeners]]
+protocol = "submission"
+address = "[::]:587"
+
 # IMAP over TLS, then IMAP that starts it with STARTTLS.
 [[listeners]]
 protocol = "imaps"

@@ -20,6 +20,9 @@ mod crossed;
 mod mime_files;
 #[path = "../../crates/mime/tests/support/shapes.rs"]
 mod mime_shapes;
+/// The headers those tests have sent.
+#[path = "../../crates/mime/tests/support/outgoing.rs"]
+mod outgoing;
 /// What the tests of `query` compare its searches with.
 #[path = "../../crates/query/tests/support/model.rs"]
 mod query_model;
@@ -57,7 +60,7 @@ use tabellarius_fuzz::{
     SERVER_DEK_CONTEXT, SIGNING_KEY, SIGNING_KEY_CONTEXT, SMTP_LIMITS, SealInput, SealedKind,
     SettingInput, StreamInput, WAL_BASE_DATABASE, WRAPPED_KEYS, fixture, fixtures_dir,
     has_signed_in, imap_commands, imap_stage, is_like, master_keys, read_imap, runtime,
-    scratch_dir, seeds_dir, smtp_stage, wrapped, write_file,
+    scratch_dir, seeds_dir, smtp_stage, submitting, wrapped, write_file,
 };
 use tabellarius_identity::IdentityFamily;
 use tabellarius_mime::PictureHeader;
@@ -1245,6 +1248,24 @@ fn smtp_session_seeds() -> BTreeMap<String, Vec<u8>> {
     seeds.collect()
 }
 
+/// Whole sessions of a client that has signed in, and what they come to.
+fn smtp_submission_seeds() -> BTreeMap<String, Vec<u8>> {
+    let seeds = submitting::SUBMISSIONS
+        .iter()
+        .map(|(name, stream)| ((*name).to_owned(), stream_seed(stream.as_bytes())));
+    seeds.collect()
+}
+
+/// Headers of messages to send, some of which are refused.
+fn outgoing_header_seeds() -> BTreeMap<String, Vec<u8>> {
+    let headers = outgoing::HEADERS.iter();
+    let (sent, refused): (Vec<_>, Vec<_>) =
+        headers.partition(|(_, header)| outgoing::check(header.as_bytes()).is_ok());
+    assert!(!sent.is_empty() && !refused.is_empty());
+    let seeds = sent.into_iter().chain(refused);
+    named(seeds.map(|(name, header)| (name, header.as_bytes().to_vec())))
+}
+
 /// Streams of IMAP, with the commands each holds.
 fn imap_command_seeds() -> BTreeMap<String, Vec<u8>> {
     let mut wanted = BTreeMap::new();
@@ -2068,6 +2089,8 @@ fn seeds_and_fixtures_mean_what_the_targets_expect() {
     derived_seeds("smtp_replies", &smtp_reply_seeds());
     derived_seeds("smtp_client", &smtp_client_seeds());
     derived_seeds("smtp_session", &smtp_session_seeds());
+    derived_seeds("smtp_submission", &smtp_submission_seeds());
+    derived_seeds("outgoing_header", &outgoing_header_seeds());
     derived_seeds("imap_commands", &imap_command_seeds());
     derived_seeds("imap_session", &imap_session_seeds());
     derived_seeds("imap_list", &imap_list_seeds());

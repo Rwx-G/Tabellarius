@@ -21,14 +21,16 @@ use tabellarius_types::Clock;
 use tabellarius_types::egress::reputation::Service;
 use tabellarius_types::host::DomainName;
 use tabellarius_types::id::AccountId;
-use tabellarius_types::limits::{SMTP_LISTING_WAIT_MAX, SMTP_RECIPIENTS_MAX, SMTP_SESSION_TIMEOUT};
+use tabellarius_types::limits::{
+    SMTP_LISTING_WAIT_MAX, SMTP_RECIPIENTS_MAX, SMTP_RECIPIENTS_REFUSED_MAX, SMTP_SESSION_TIMEOUT,
+};
 use tabellarius_types::peer::{OriginalClient, Peer, SendingClient};
 use tabellarius_types::shadow::unmarked;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::{Instant, sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
-use crate::connection::{self, Stop};
+use crate::connection::{self, Start, Stop};
 use crate::extension::{LONGEST_COMMAND_LINE, capabilities};
 use crate::reply::Reply;
 use crate::server::{
@@ -85,7 +87,7 @@ pub async fn serve<S>(
     server.guesses.forget();
     let _place = server.open.enter();
     let session = Session::new(Arc::clone(&server), peer);
-    connection::serve(stream, session, Stop { goodbye, cut }).await;
+    connection::serve(stream, session, Start::Plaintext, Stop { goodbye, cut }).await;
 }
 
 /// A session of port 25.
@@ -233,6 +235,8 @@ impl Policy for Inbound {
     type Mail = Mail;
 
     const FIRST_TIMEOUT: Duration = SMTP_SESSION_TIMEOUT;
+    const REFUSED_RECIPIENTS: Option<(usize, Event)> =
+        Some((SMTP_RECIPIENTS_REFUSED_MAX, Event::TooManyRefusedRecipients));
 
     fn receiver() -> RequestReceiver {
         RequestReceiver::new(LONGEST_COMMAND_LINE)
@@ -302,7 +306,7 @@ impl Policy for Inbound {
             PolicyRequest::Rcpt(to) => session.rcpt(to),
             PolicyRequest::Xclient(client) => session.xclient(client),
             PolicyRequest::Xforward(client) => session.xforward(client),
-            PolicyRequest::Auth => Turn::ReplyNow(Reply::NOT_IMPLEMENTED),
+            PolicyRequest::Auth { .. } => Turn::ReplyNow(Reply::NOT_IMPLEMENTED),
         }
     }
 
@@ -809,6 +813,8 @@ impl Session {
             id,
             at_unix_ms: received_at_unix_ms,
             text,
+            // The message is stored as it came.
+            ends_with_line: _,
         } = received;
         let (hello, is_extended) = match &self.introduction {
             Some(introduction) => (introduction.name.as_str(), introduction.is_extended),
