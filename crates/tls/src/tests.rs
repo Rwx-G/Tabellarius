@@ -105,9 +105,14 @@ impl Authority {
     /// A file of anchors that holds it alone.
     async fn anchors(&self) -> TrustAnchors {
         let own = self.params.self_signed(&self.key).expect("signed");
-        let file = Scratch::new(&pem(own.der()));
-        TrustAnchors::read(&file.0).await.expect("an anchor")
+        anchors_of(own.der()).await
     }
+}
+
+/// A file of anchors that holds the certificate `der` alone.
+pub(crate) async fn anchors_of(der: &[u8]) -> TrustAnchors {
+    let file = Scratch::new(&pem(der));
+    TrustAnchors::read(&file.0).await.expect("an anchor")
 }
 
 /// A file removed on drop.
@@ -130,6 +135,11 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
+}
+
+/// Authorities that vouch for no certificate of a test.
+pub(crate) async fn authority_anchors() -> TrustAnchors {
+    Authority::new().anchors().await
 }
 
 pub(crate) fn issue(key: &Arc<SigningKey>, names: &[&str]) -> String {

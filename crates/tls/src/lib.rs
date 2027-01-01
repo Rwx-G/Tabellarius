@@ -50,6 +50,9 @@
 //! [`ClientTls::connect_with_dane`] trusts the TLSA records of the host
 //! instead (`dane`), and never both: a certificate of a public authority does
 //! not make up for one that matches no record.
+//!
+//! [`ClientTls::connect_to_mail_server`] has the certificate checked as its
+//! caller says ([`CertificateCheck`]), which may be not at all.
 
 #![forbid(unsafe_code)]
 
@@ -57,6 +60,7 @@ mod certificates;
 mod client;
 mod dane;
 mod faults;
+mod mail_client;
 mod policy;
 mod proof;
 mod server;
@@ -72,11 +76,14 @@ pub const TEST_ONLY_FEATURES_ENABLED: bool = cfg!(feature = "test-verifier");
 #[cfg(test)]
 mod dane_tests;
 #[cfg(test)]
+mod mail_client_tests;
+#[cfg(test)]
 mod tests;
 
 pub use certificates::{Certificate, Certificates, ChainError};
 pub use client::{ClientStream, ClientTls, ConnectError, TrustAnchors, TrustAnchorsError};
 pub use dane::{MatchesNoRecord, UsableRecords};
+pub use mail_client::{CertificateCheck, versions_offered_to_mail_servers};
 pub use policy::{
     DEFAULT_FLOOR, DEFAULT_GROUPS, DEFAULT_SUITES, InvalidPolicy, Policy, PolicySource, PolicyText,
     allows_floor, allows_groups, allows_suites, describe_floor, describe_groups, describe_suites,

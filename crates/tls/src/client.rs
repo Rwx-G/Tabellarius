@@ -87,9 +87,13 @@ impl TrustAnchors {
         Ok(Self(Arc::new(anchors)))
     }
 
-    #[cfg(test)]
     pub(crate) fn store(&self) -> Arc<RootCertStore> {
         Arc::clone(&self.0)
+    }
+
+    /// Whether both were read at once.
+    pub(crate) fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
