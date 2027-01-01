@@ -102,7 +102,7 @@ use tabellarius_types::actor::{Actor, Origin};
 use tabellarius_types::address::Address;
 use tabellarius_types::dkim::{DkimKeyType, Selector};
 use tabellarius_types::id::{
-    AccountId, AliasId, AppPasswordId, SendingCredentialId, SendingIdentityId,
+    AccountId, AliasId, AppPasswordId, DeliveryId, SendingCredentialId, SendingIdentityId,
 };
 use tabellarius_types::sending::{SendingIdentityName, SendingIdentityType, SendingLimits};
 
@@ -428,6 +428,15 @@ pub enum Action {
         /// Which one.
         key: DkimKeyNamed,
     },
+    /// The Suppression list of a Sending identity was read, or searched. The
+    /// entry does not say for what.
+    SendingSuppressionListRead,
+    /// A recipient is taken off the Suppression list of a Sending identity. The
+    /// entry does not have its address.
+    SendingSuppressionRemove {
+        /// The Delivery record of the failure that put it there.
+        delivery: DeliveryId,
+    },
 }
 
 impl Action {
@@ -484,6 +493,8 @@ impl Action {
             Action::DkimKeysConfirm { .. } => "domain.dkim.confirm",
             Action::DkimKeysDiscard { .. } => "domain.dkim.discard",
             Action::DkimKeyImport { .. } => "domain.dkim.import",
+            Action::SendingSuppressionListRead => "sending_identity.suppression.read",
+            Action::SendingSuppressionRemove { .. } => "sending_identity.suppression.remove",
         }
     }
 }

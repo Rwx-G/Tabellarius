@@ -35,13 +35,15 @@ use tabellarius_admin::{
     ReputationKeyChange, ReputationKeyChanged, ReputationTest, SENDING_IDENTITIES_PATH,
     SENDING_SECRETS_SEGMENT, SETTINGS_PATH, SHADOW_PATH, SHADOW_REPORT_PATH, SPAM_LEARNING_SEGMENT,
     SPAM_METRIC_PATH, SPAM_MISTAKES_SEGMENT, SPAM_REJECTIONS_PATH, SPAM_TEXTS_PATH,
-    SPAM_VERDICTS_SEGMENT, STATUS_PATH, SendingCredentialAddition, SendingCredentialCreated,
-    SendingCredentialList, SendingCredentialRevoked, SendingCredentialView,
-    SendingIdentityAddition, SendingIdentityChange, SendingIdentityChangeRequest,
-    SendingIdentityChanged, SendingIdentityDeleted, SendingIdentitySummary, SendingIdentityView,
-    ServiceView, SettingChange, SettingChanged, SettingView, ShadowEnd, ShadowEnding, ShadowStatus,
-    SpamTextAddition, SpamTextList, SpamTextView, StandingView, Status, TARGETS_SEGMENT, UseView,
-    VERIFICATION_SEGMENT, VerdictList, VerdictQuery, WriterState,
+    SPAM_VERDICTS_SEGMENT, STATUS_PATH, SUPPRESSIONS_SEGMENT, SendingCredentialAddition,
+    SendingCredentialCreated, SendingCredentialList, SendingCredentialRevoked,
+    SendingCredentialView, SendingIdentityAddition, SendingIdentityChange,
+    SendingIdentityChangeRequest, SendingIdentityChanged, SendingIdentityDeleted,
+    SendingIdentitySummary, SendingIdentityView, ServiceView, SettingChange, SettingChanged,
+    SettingView, ShadowEnd, ShadowEnding, ShadowStatus, SpamTextAddition, SpamTextList,
+    SpamTextView, StandingView, Status, SuppressionList, SuppressionRemoval, SuppressionRemoved,
+    SuppressionSearch, TARGETS_SEGMENT, UseView, VERIFICATION_SEGMENT, VerdictList, VerdictQuery,
+    WriterState,
 };
 use tabellarius_spam::TextHash;
 use tabellarius_types::address::Address;
@@ -460,6 +462,39 @@ impl AdminClient {
     ) -> Result<SendingCredentialRevoked, ClientError> {
         let path = format!("{}/{}", sending_secrets_path(name), path_segment(id));
         self.remove(&path, reason)
+    }
+
+    /// What `search` finds on the Suppression list of the Sending identity
+    /// `name`: the first page with a recipient, which is the last page when
+    /// there is none.
+    pub(crate) fn suppressions(
+        &self,
+        name: &str,
+        mut search: SuppressionSearch,
+    ) -> Result<SuppressionList, ClientError> {
+        let path = suppressions_path(name);
+        loop {
+            let page: SuppressionList = self.send(Method::POST, &path, &search)?;
+            if page.next.is_none() || !page.suppressions.is_empty() {
+                return Ok(page);
+            }
+            search.after = page.next;
+        }
+    }
+
+    /// Takes `recipient` off the Suppression list of the Sending identity
+    /// `name` for `reason`.
+    pub(crate) fn remove_suppression(
+        &self,
+        name: &str,
+        recipient: &str,
+        reason: Option<&str>,
+    ) -> Result<SuppressionRemoved, ClientError> {
+        let removal = SuppressionRemoval {
+            recipient: recipient.to_owned(),
+            reason: reason.map(str::to_owned),
+        };
+        self.send(Method::DELETE, &suppressions_path(name), &removal)
     }
 
     /// Sets `password` for the account that `link` is of.
@@ -925,6 +960,11 @@ fn sending_identity_path(name: &str) -> String {
 /// The path of the credentials of the Sending identity `name`.
 fn sending_secrets_path(name: &str) -> String {
     format!("{}/{SENDING_SECRETS_SEGMENT}", sending_identity_path(name))
+}
+
+/// The path of the Suppression list of the Sending identity `name`.
+fn suppressions_path(name: &str) -> String {
+    format!("{}/{SUPPRESSIONS_SEGMENT}", sending_identity_path(name))
 }
 
 /// The path of the Alias at `address`.

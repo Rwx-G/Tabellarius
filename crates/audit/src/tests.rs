@@ -951,6 +951,10 @@ async fn an_entry_of_a_sending_identity_names_it_and_tells_when_it_opens_to_all(
         change(1, 0),
         change(0, 0),
         Action::SendingIdentityDelete { old: of(0) },
+        Action::SendingSuppressionListRead,
+        Action::SendingSuppressionRemove {
+            delivery: DeliveryId::from_allocated(one),
+        },
     ] {
         let target = Target::SendingIdentity {
             id,
@@ -962,14 +966,26 @@ async fn an_entry_of_a_sending_identity_names_it_and_tells_when_it_opens_to_all(
         committed.expect("committed");
     }
     let named = Some(format!("{id} shop"));
-    assert_eq!(column(&store, "target").await, vec![named; 6]);
-    let weakens = ["0", "0", "0", "1", "0", "0"].map(|told| Some(told.to_owned()));
+    assert_eq!(column(&store, "target").await, vec![named; 8]);
+    let weakens = ["0", "0", "0", "1", "0", "0", "0", "0"].map(|told| Some(told.to_owned()));
     assert_eq!(column(&store, "weakens_security").await, weakens);
     let told = |sources| Some(of(sources).to_string());
     assert_eq!(
         column(&store, "new_value").await,
-        [told(0), told(3), told(1), told(0), told(0), None]
+        [
+            told(0),
+            told(3),
+            told(1),
+            told(0),
+            told(0),
+            None,
+            None,
+            None
+        ]
     );
+    let old = column(&store, "old_value").await;
+    let delivery = DeliveryId::from_allocated(one).to_string();
+    assert_eq!(old[6..], [None, Some(delivery)]);
     let any = of(0).to_string();
     assert!(
         any.starts_with("transactional, senders: 2, sources: any, "),

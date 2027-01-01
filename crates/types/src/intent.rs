@@ -58,6 +58,10 @@ impl IntentKind {
             owner: "directory",
             codes: 0x0400..=0x04ff,
         },
+        IntentRange {
+            owner: "identity",
+            codes: 0x0500..=0x05ff,
+        },
     ];
 
     /// The range of the test kinds, apart from every owning crate's.
@@ -81,9 +85,20 @@ impl IntentKind {
         name: "fan-out-mail",
     };
 
+    /// The kind of `identity` that removes the Suppression list of a deleted
+    /// Sending identity: from `global.db`, where the identity is deleted, to
+    /// `queue.db`.
+    pub const REMOVE_SUPPRESSION_LIST: IntentKind = IntentKind {
+        code: 0x0501,
+        name: "remove-suppression-list",
+    };
+
     /// Every kind of production code.
-    pub const REGISTERED: &'static [IntentKind] =
-        &[IntentKind::CREATE_ACCOUNT_STORE, IntentKind::FAN_OUT_MAIL];
+    pub const REGISTERED: &'static [IntentKind] = &[
+        IntentKind::CREATE_ACCOUNT_STORE,
+        IntentKind::FAN_OUT_MAIL,
+        IntentKind::REMOVE_SUPPRESSION_LIST,
+    ];
 
     /// A test kind of `store`: notes fanned out from `global.db` to
     /// account databases and `queue.db`.

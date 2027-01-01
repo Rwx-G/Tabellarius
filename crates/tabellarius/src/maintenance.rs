@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use tabellarius_alert::Alerts;
 use tabellarius_auth::Auth;
+use tabellarius_identity::{SuppressionPeriod, prune_suppressions, remove_deleted_lists};
 use tabellarius_queue::{AttemptSweep, Outbound, SendingCounts};
 use tabellarius_store::{
     IntentFailed, IntentId, IntentSweep, MaintenanceReport, Store, StoreError,
@@ -30,11 +31,14 @@ pub(crate) struct Tended {
     pub(crate) history_retention: Box<dyn Fn() -> Duration + Send + Sync>,
     /// Told how many recipients on other servers ended, their time over.
     pub(crate) expired: Box<dyn Fn(u64) + Send + Sync>,
+    /// How long an entry of a Suppression list counts.
+    pub(crate) suppression_retention: Box<dyn Fn() -> Duration + Send + Sync>,
 }
 
 /// Calls [`Store::maintain`] every `interval` until the store is closed,
 /// follows the intents the startup sweep and that call leave open, and
-/// ends the outbound mail past its time and prunes what is past its retention.
+/// ends the outbound mail past its time, removes the Suppression lists that a
+/// deletion left, and prunes what is past its retention.
 /// Once a day it goes through the accounts, of which `account_after` gives the
 /// first or the one after another, and prunes the records of their changes.
 /// `scrubber` makes what the alerts quote fit to be stored and shown.
@@ -60,6 +64,8 @@ pub(crate) async fn run(
             None => (start, None),
         };
         let followed = follow_intents(&store, &alerts, &scrubber, latest, earlier).await;
+        // Here, so that a long one holds no start back.
+        let removed = remove_deleted_lists(&store).await;
         sleep(interval).await;
         let Ok(report) = store.maintain(&*alerts).await else {
             return;
@@ -68,6 +74,11 @@ pub(crate) async fn run(
         if let Err(error) = followed {
             let reason = describe(&error);
             problems.push(format!("the open intents cannot be read: {reason}").into());
+        }
+        if let Err(error) = removed {
+            let reason = describe(&error);
+            let what = "the Suppression lists of deleted Sending identities cannot be removed";
+            problems.push(format!("{what}: {reason}").into());
         }
         // With the mark it raised. By the mark alone, a clock that was set back
         // would have the rows it dates deleted before their time.
@@ -83,6 +94,15 @@ pub(crate) async fn run(
                 }
             }
             let kept_for = (tended.history_retention)();
+            let suppressed = SuppressionPeriod {
+                now_unix_ms: now,
+                lasts: (tended.suppression_retention)(),
+            };
+            if let Err(error) = prune_suppressions(&store, suppressed).await {
+                let reason = describe(&error);
+                let what = "the old entries of the Suppression lists";
+                problems.push(format!("{what} cannot be pruned: {reason}").into());
+            }
             for (what, pruned) in [
                 ("alerts", tabellarius_alert::prune(&store, now).await),
                 (
@@ -363,6 +383,7 @@ pub(crate) fn tended_by_nobody(clock: &Arc<tabellarius_types::ManualClock>) -> T
         sending_counts: Arc::new(SendingCounts::new(Arc::clone(clock) as _)),
         history_retention: Box::new(|| tabellarius_types::limits::DELIVERY_HISTORY_RETENTION),
         expired: Box::new(|_| ()),
+        suppression_retention: Box::new(|| tabellarius_types::limits::SUPPRESSION_LIST_RETENTION),
     }
 }
 
@@ -427,6 +448,7 @@ pub(crate) mod tests {
 
     use tabellarius_alert::{AlertFamily, StoredAlert};
     use tabellarius_auth::{AuthFamily, AuthOp, IssueActivationLink, PrincipalType};
+    use tabellarius_identity::{OfIdentity, RemoveSuppressionList};
     use tabellarius_queue::{
         AppliedPolicy, Attempt, AttemptDetail, Envelope, Findings, InboundId, InboundMessage,
         OutboundMessage, OutboundRecipient, Outcome, Protection, QueueFamily, Recipient, Route,
@@ -444,7 +466,7 @@ pub(crate) mod tests {
     };
     use tabellarius_types::ManualClock;
     use tabellarius_types::actor::{Actor, Origin, Principal};
-    use tabellarius_types::id::{AllocatedId, DeliveryId};
+    use tabellarius_types::id::{AllocatedId, DeliveryId, SendingIdentityId};
     use tabellarius_types::limits::{
         ALERT_RETENTION, ALERTS_OPEN_MAX, CHANGE_LOG_RETENTION, INBOUND_RECORD_RETENTION,
     };
@@ -586,10 +608,13 @@ pub(crate) mod tests {
                 .family::<QueueFamily>()
                 .family::<AuthFamily>()
                 .family::<SpamFamily>()
+                .family::<tabellarius_identity::IdentityFamily>()
                 .family::<MailboxFamily>()
                 .family::<Alpha>()
                 .family::<Beta>();
-            let handlers = IntentRegistry::builder().handler(GlobalNotes);
+            let handlers = IntentRegistry::builder()
+                .handler(GlobalNotes)
+                .owned_flow::<RemoveSuppressionList>();
             let clock = Arc::new(ManualClock::new(0));
             let store = Store::open_with_intents(
                 root.join("data"),
@@ -1053,6 +1078,104 @@ pub(crate) mod tests {
         tokio::select! {
             () = rounds => unreachable!("the store stays open"),
             done = tokio::time::timeout(PATIENCE, done) => done.expect("in time"),
+        }
+    }
+
+    #[tokio::test]
+    async fn what_expired_on_a_suppression_list_goes_after_the_time_that_is_set() {
+        const LASTS: Duration = Duration::from_secs(60);
+        let site = Site::open("suppressions").await;
+        let add = "INSERT INTO sending_suppressions
+                       (identity, address, recipient, cause, delivery, at)
+                   VALUES (1, 'old@example.net', 'old@example.net', 1, 1, 0),
+                          (1, 'new@example.net', 'new@example.net', 1, 2, 60000)";
+        let added = site.store.tamper(DatabaseName::Queue, add).await;
+        added.expect("added");
+        site.clock.elapse(LASTS);
+        let alerts = site.alerts().await;
+        let rounds = run(
+            Arc::clone(&site.store),
+            alerts,
+            Tended {
+                suppression_retention: Box::new(|| LASTS),
+                ..tended_by_nobody(&site.clock)
+            },
+            |_| None,
+            scrubber(),
+            Arc::clone(&site.clock) as _,
+            Duration::from_millis(1),
+        );
+        let left = async || -> Vec<String> {
+            let read = site.store.read(DatabaseName::Queue, |connection| {
+                let mut select = connection.prepare("SELECT address FROM sending_suppressions")?;
+                let rows = select.query_map([], |row| row.get(0))?;
+                rows.collect()
+            });
+            read.await.expect("read")
+        };
+        let pruned = async {
+            while left().await.len() > 1 {
+                sleep(Duration::from_millis(1)).await;
+            }
+            assert_eq!(left().await, ["new@example.net"]);
+        };
+        tokio::select! {
+            () = rounds => unreachable!("the store stays open"),
+            done = tokio::time::timeout(PATIENCE, pruned) => done.expect("in time"),
+        }
+    }
+
+    /// The server stopped between the deletion of an identity and the removal
+    /// of its list. The first round does it, whatever the interval.
+    #[tokio::test]
+    async fn the_suppression_list_that_a_deletion_left_goes_right_after_the_start() {
+        let site = Site::open("suppressions-left").await;
+        let add = "INSERT INTO sending_suppressions
+                       (identity, address, recipient, cause, delivery, at)
+                   VALUES (1, 'a@example.net', 'a@example.net', 1, 1, 0),
+                          (2, 'a@example.net', 'a@example.net', 1, 2, 0)";
+        let added = site.store.tamper(DatabaseName::Queue, add).await;
+        added.expect("added");
+        let mut batch = Batch::new(Actor::new(Principal::System), Origin::System, 0);
+        batch.push::<Alpha>(AlphaOp::CreateWidget(CreateWidget {
+            id: None,
+            label: "for the deletion".to_owned(),
+        }));
+        let gone = OfIdentity {
+            id: SendingIdentityId::from_allocated(std::num::NonZeroU64::MIN),
+        };
+        let id = IntentId::new("1").expect("an id");
+        let started = site
+            .store
+            .start_owned::<RemoveSuppressionList>(id, &gone, batch);
+        started.await.expect("started");
+
+        let rounds = run(
+            Arc::clone(&site.store),
+            site.alerts().await,
+            tended_by_nobody(&site.clock),
+            |_| None,
+            scrubber(),
+            Arc::clone(&site.clock) as _,
+            PATIENCE * 2,
+        );
+        let left = async || -> Vec<i64> {
+            let read = site.store.read(DatabaseName::Queue, |connection| {
+                let mut select = connection.prepare("SELECT identity FROM sending_suppressions")?;
+                let rows = select.query_map([], |row| row.get(0))?;
+                rows.collect()
+            });
+            read.await.expect("read")
+        };
+        let removed = async {
+            while left().await.len() > 1 {
+                sleep(Duration::from_millis(1)).await;
+            }
+            assert_eq!(left().await, [2]);
+        };
+        tokio::select! {
+            () = rounds => unreachable!("the store stays open"),
+            done = tokio::time::timeout(PATIENCE, removed) => done.expect("in time"),
         }
     }
 

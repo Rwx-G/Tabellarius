@@ -11,6 +11,8 @@ publish = false
 
 [dependencies]
 serde.workspace = true
+tabellarius-identity.workspace = true
+tabellarius-mime.workspace = true
 tabellarius-store.workspace = true
 tabellarius-types.workspace = true
 thiserror.workspace = true

@@ -13,7 +13,9 @@ use tabellarius_auth::{
 };
 use tabellarius_crypto::CryptoError;
 use tabellarius_directory::Changed;
-use tabellarius_store::{Batch, DatabaseName, OpFailure, Store, StoreError};
+use tabellarius_store::{
+    Batch, DatabaseName, IntentIdError, IntentStart, OpFailure, Store, StoreError,
+};
 use tabellarius_types::actor::{Actor, Origin};
 use tabellarius_types::id::{AllocatedId, SendingCredentialId, SendingIdentityId};
 use tabellarius_types::sending::{
@@ -23,9 +25,11 @@ use tabellarius_types::sending::{
 use crate::changes::Changes;
 use crate::load::{self, LoadError};
 use crate::ops::IDENTITIES;
+use crate::suppression::remove_deleted_list;
+use crate::suppression_ops::intent_id;
 use crate::{
     Attributes, ChangeIdentity, CreateIdentity, IdentityError, IdentityFamily, IdentityOp,
-    OfIdentity, Refusal, SendingIdentity, Snapshot,
+    OfIdentity, Refusal, RemoveSuppressionList, SendingIdentity, Snapshot, SuppressionError,
 };
 
 /// The limits somebody asks for; the others stay as they are, or are those of a
@@ -104,6 +108,12 @@ pub enum ChangeError {
     /// A DKIM key could not be made, or not be used.
     #[error("the cryptographic library failed: {0}")]
     Crypto(#[from] CryptoError),
+    /// The Suppression list cannot be read.
+    #[error(transparent)]
+    Suppression(Box<SuppressionError>),
+    /// No flow can have the id of the deletion.
+    #[error("the flow of the deletion cannot be named: {0}")]
+    Intent(#[from] IntentIdError),
     /// The task making the change died; whether it was committed is not known
     /// here.
     #[error("the change did not come to its end")]
@@ -141,18 +151,19 @@ pub struct Identities {
     changes: Changes,
 }
 
-struct State {
+pub(crate) struct State {
     snapshot: RwLock<Arc<Snapshot>>,
     /// Held from the reading of a snapshot to the publication of the one after
-    /// it, and while a credential is created: no identity goes meanwhile.
-    turn: tokio::sync::Mutex<()>,
+    /// it, and while a credential is created: no identity goes meanwhile. What
+    /// records a failure shares it with others that do.
+    pub(crate) turn: tokio::sync::RwLock<()>,
     on_stop: RwLock<Vec<OnIdentityStop>>,
 }
 
 /// What a change is made with.
-struct By {
-    actor: Actor,
-    at_unix_ms: i64,
+pub(crate) struct By {
+    pub(crate) actor: Actor,
+    pub(crate) at_unix_ms: i64,
 }
 
 impl Identities {
@@ -162,11 +173,19 @@ impl Identities {
         Ok(Self {
             state: Arc::new(State {
                 snapshot: RwLock::new(Arc::new(load::snapshot(store).await?)),
-                turn: tokio::sync::Mutex::new(()),
+                turn: tokio::sync::RwLock::new(()),
                 on_stop: RwLock::default(),
             }),
             changes: Changes::default(),
         })
+    }
+
+    pub(crate) fn changes(&self) -> &Changes {
+        &self.changes
+    }
+
+    pub(crate) fn state(&self) -> &Arc<State> {
+        &self.state
     }
 
     /// The Sending identities now.
@@ -190,7 +209,7 @@ impl Identities {
         let (state, store) = (Arc::clone(&self.state), Arc::clone(store));
         self.changes
             .to_its_end(async move {
-                let _turn = state.turn.lock().await;
+                let _turn = state.turn.write().await;
                 let id = next_id(&store).await?;
                 let identity = Arc::new(SendingIdentity {
                     name: new.name,
@@ -326,7 +345,7 @@ impl Identities {
         let (state, store) = (Arc::clone(&self.state), Arc::clone(store));
         self.changes
             .to_its_end(async move {
-                let _turn = state.turn.lock().await;
+                let _turn = state.turn.write().await;
                 let (id, before) = state.named(&name)?;
                 let (after, op, action) = decide(id, &before);
                 if after == *before {
@@ -343,7 +362,10 @@ impl Identities {
     }
 
     /// Deletes the identity `name` with all its credentials, in one batch. Its
-    /// sessions end, and its name is free.
+    /// sessions end, and its name is free. Its Suppression list counts no more
+    /// and goes right after; when that fails, [`remove_deleted_lists`] does it.
+    ///
+    /// [`remove_deleted_lists`]: crate::remove_deleted_lists
     pub async fn delete(
         &self,
         store: &Arc<Store>,
@@ -352,22 +374,38 @@ impl Identities {
         name: SendingIdentityName,
     ) -> Result<(), ChangeError> {
         let (state, store) = (Arc::clone(&self.state), Arc::clone(store));
-        self.changes
-            .to_its_end(async move {
-                let _turn = state.turn.lock().await;
-                let (id, before) = state.named(&name)?;
-                let mut batch = Batch::new(actor, Origin::Administrator, at_unix_ms);
-                let credentials = RevokeSendingCredentials { identity: id };
-                batch.push::<AuthFamily>(AuthOp::RevokeSendingCredentials(credentials));
-                let action = Action::SendingIdentityDelete {
-                    old: before.described(),
-                };
-                let op = IdentityOp::Delete(OfIdentity { id });
-                let committed = commit(&store, batch, op, action, target(id, &before)).await;
-                state.settle(id, None, committed)
-            })
-            .await
-            .unwrap_or(Err(ChangeError::Died))
+        self.changes.to_its_end(async move {
+            let turn = state.turn.write().await;
+            let (id, before) = state.named(&name)?;
+            let mut batch = Batch::new(actor, Origin::Administrator, at_unix_ms);
+            let credentials = RevokeSendingCredentials { identity: id };
+            batch.push::<AuthFamily>(AuthOp::RevokeSendingCredentials(credentials));
+            let action = Action::SendingIdentityDelete {
+                old: before.described(),
+            };
+            let (of, intent) = (OfIdentity { id }, intent_id(id)?);
+            let batch = with_entry(batch, IdentityOp::Delete(of), action, target(id, &before));
+            let started = store
+                .start_owned::<RemoveSuppressionList>(intent.clone(), &of, batch)
+                .await;
+            let committed = match started {
+                Ok(IntentStart::Started(_)) => Ok(()),
+                // An id is never given again, and its flow starts with the end
+                // of its identity.
+                Ok(IntentStart::Existing(_)) => return Err(Refusal::NoneSuch { name }.into()),
+                Err(error) => Err(error),
+            };
+            state.settle(id, None, committed)?;
+            drop(turn);
+            if let Err(error) = remove_deleted_list(&store, &intent).await {
+                tracing::error!(
+                    "the Suppression list of the deleted Sending identity {id} stays for now, and its removal is tried again: {error}"
+                );
+            }
+            Ok(())
+        })
+        .await
+        .unwrap_or(Err(ChangeError::Died))
     }
 
     /// Creates a credential of the identity `name`, which `auth` signs in with
@@ -384,7 +422,7 @@ impl Identities {
         let auth = Arc::clone(auth);
         self.changes
             .to_its_end(async move {
-                let _turn = state.turn.lock().await;
+                let _turn = state.turn.write().await;
                 let (id, _) = state.named(&name).map_err(ChangeError::from)?;
                 let origin = Origin::Administrator;
                 auth.create_sending_credential(&store, id, name, &label, actor, origin)
@@ -409,7 +447,7 @@ impl Identities {
         let auth = Arc::clone(auth);
         self.changes
             .to_its_end(async move {
-                let _turn = state.turn.lock().await;
+                let _turn = state.turn.write().await;
                 let (id, _) = state.named(&name).map_err(ChangeError::from)?;
                 let origin = Origin::Administrator;
                 auth.revoke_sending_credential(&store, id, name, credential, actor, origin)
@@ -467,7 +505,7 @@ impl State {
         Arc::clone(&self.snapshot.read().unwrap_or_else(PoisonError::into_inner))
     }
 
-    fn named(
+    pub(crate) fn named(
         &self,
         name: &SendingIdentityName,
     ) -> Result<(SendingIdentityId, Arc<SendingIdentity>), Refusal> {
@@ -523,23 +561,29 @@ impl State {
     }
 }
 
-fn target(id: SendingIdentityId, identity: &SendingIdentity) -> Target {
+pub(crate) fn target(id: SendingIdentityId, identity: &SendingIdentity) -> Target {
     Target::SendingIdentity {
         id,
         name: identity.name.clone(),
     }
 }
 
+/// `batch` with `op` and its entry.
+fn with_entry(mut batch: Batch, op: IdentityOp, action: Action, target: Target) -> Batch {
+    batch.push::<IdentityFamily>(op);
+    batch.push::<AuditFamily>(tabellarius_audit::entry(action, target));
+    batch
+}
+
 /// Commits `op` in `batch`, with its entry.
 async fn commit(
     store: &Store,
-    mut batch: Batch,
+    batch: Batch,
     op: IdentityOp,
     action: Action,
     target: Target,
 ) -> Result<(), StoreError> {
-    batch.push::<IdentityFamily>(op);
-    batch.push::<AuditFamily>(tabellarius_audit::entry(action, target));
+    let batch = with_entry(batch, op, action, target);
     store.submit(DatabaseName::Global, batch).await.map(drop)
 }
 

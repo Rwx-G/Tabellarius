@@ -56,6 +56,7 @@ mod spam_metric;
 mod spam_reports;
 mod submission;
 mod supervisor;
+mod suppression_reports;
 mod watchdog;
 mod web_pages;
 
@@ -86,7 +87,7 @@ use clap::Parser;
 use tabellarius_admin::{
     AccountChange, AuditVerification, ClockStatus, IssuedLink, MessageName, MessagePlace,
     MetricQuery, MistakeQuery, OutboundCheck, OutboundEnabling, RejectionSearch,
-    SendingIdentityAddition, SendingIdentityChange, ShadowSample,
+    SendingIdentityAddition, SendingIdentityChange, ShadowSample, SuppressionSearch,
 };
 use tabellarius_identity::LimitsAsked;
 use tabellarius_types::sending::SendingLimits;
@@ -99,7 +100,7 @@ use crate::command_line::{
     DkimCommand, DnsCommand, DomainCommand, HolderCommand, HolderOptions, HostNameCommand,
     KeysCommand, OfText, OutboundCommand, ReputationCommand, ReputationKeyCommand,
     SendingCredentialCommand, SendingIdentityCommand, SendingLimitOptions, ShadowCommand,
-    SpamCommand, SpamTextCommand,
+    SpamCommand, SpamTextCommand, SuppressionCommand,
 };
 use crate::prompt::{Interruptions, PromptError};
 use crate::registry::{InvalidRegistry, Registries};
@@ -869,6 +870,9 @@ fn administer_sending_identities(
         SendingIdentityCommand::Credential { command } => {
             return administer_sending_secrets(server, command);
         }
+        SendingIdentityCommand::Suppression { command } => {
+            return administer_suppressions(server, command);
+        }
         SendingIdentityCommand::Change {
             identity,
             senders,
@@ -937,6 +941,42 @@ fn administer_sending_secrets(
             print(format_args!(
                 "credential {} of Sending identity {} revoked\n",
                 revoked.id, revoked.identity
+            ))
+        }
+    }
+}
+
+fn administer_suppressions(
+    server: &AdminClient,
+    command: &SuppressionCommand,
+) -> Result<(), Failed> {
+    match command {
+        SuppressionCommand::List {
+            name,
+            search,
+            after,
+        } => {
+            let search = SuppressionSearch {
+                part: search.clone(),
+                after: after.clone(),
+            };
+            let found = server.suppressions(name, search)?;
+            print(suppression_reports::Suppressions(&found))
+        }
+        SuppressionCommand::Remove {
+            identity,
+            recipient,
+        } => {
+            let reason = identity.reason.text.as_deref();
+            let answer = server.remove_suppression(&identity.name, recipient, reason)?;
+            let done = match answer.removed {
+                true => "is off",
+                false => "was not on",
+            };
+            print(format_args!(
+                "{} {done} the Suppression list of Sending identity {}\n",
+                OneLine(recipient),
+                answer.identity
             ))
         }
     }

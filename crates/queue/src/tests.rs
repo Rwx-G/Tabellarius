@@ -4,6 +4,7 @@
 mod accept;
 mod attempts;
 mod bodies;
+mod failure_classes;
 mod outbound;
 mod outcomes;
 mod sending_counts;

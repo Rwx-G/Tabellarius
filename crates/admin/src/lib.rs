@@ -34,6 +34,7 @@ mod shadow;
 mod spam;
 mod spam_metric;
 mod status;
+mod suppressions;
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -126,6 +127,10 @@ pub use spam_metric::{
     MistakeView, WeekSpan,
 };
 pub use status::{DatabaseStatus, Status, WriterState};
+pub use suppressions::{
+    SuppressionList, SuppressionRemoval, SuppressionRemoved, SuppressionRetention,
+    SuppressionSearch, SuppressionView,
+};
 
 /// Where the API is mounted.
 pub const API_PREFIX: &str = "/api/v1/admin";
@@ -229,6 +234,11 @@ pub const SENDING_IDENTITIES_PATH: &str = "/sending-identities";
 /// where a [`SendingCredentialAddition`] is posted. Each is one segment below,
 /// its id, which a [`Removal`] deletes.
 pub const SENDING_SECRETS_SEGMENT: &str = "credentials";
+
+/// The segment below a Sending identity where a [`SuppressionSearch`] is
+/// posted, which gives a [`SuppressionList`], and which a [`SuppressionRemoval`]
+/// deletes one recipient from.
+pub const SUPPRESSIONS_SEGMENT: &str = "suppressions";
 
 /// The segment below an account where a [`VerdictQuery`] is posted, which gives
 /// a [`VerdictList`]. What it looks for is in the body, not in a path that a
@@ -342,6 +352,8 @@ pub struct Admin {
     pub setting_refusal: SettingRefusal,
     /// Whether mail may leave, and from where.
     pub outbound: Outbound,
+    /// Reads for how long a recipient stays on a Suppression list.
+    pub suppression_retention: SuppressionRetention,
     /// Where the copies of the Shadow mode come from.
     pub shadow: ShadowSource,
     /// Where its sample is labeled.
@@ -461,6 +473,10 @@ pub fn router(admin: Admin) -> Router {
         .route(
             &format!("{credentials}/{{id}}"),
             delete(sending_identities::revoke_credential),
+        )
+        .route(
+            &format!("{identity}/{SUPPRESSIONS_SEGMENT}"),
+            post(suppressions::search).delete(suppressions::remove),
         )
         .route(
             &format!("{account}/{SPAM_VERDICTS_SEGMENT}"),

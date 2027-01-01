@@ -28,6 +28,7 @@ use tabellarius_types::limits::{
     SIGN_IN_KNOWN_SOURCE_FOR, SIGN_IN_SOURCE_BURST_DEFAULT, SMTP_MESSAGE_SIZE_MAX_BYTES,
     SMTP_MESSAGE_SIZE_MIN_BYTES, SPAM_JUNK_THRESHOLD_DEFAULT, SPAM_REFUSAL_THRESHOLD_DEFAULT,
     SPAM_THRESHOLD_MAX, SPAM_VOTERS_MIN_ORGANIZATION, SPAM_VOTERS_MIN_PERSONAL,
+    SUPPRESSION_LIST_RETENTION, SUPPRESSION_LIST_RETENTION_MAX, SUPPRESSION_LIST_RETENTION_MIN,
 };
 use tabellarius_types::peer::TrustedRelays;
 
@@ -223,6 +224,20 @@ const HISTORY_RETENTION: Setting<Duration> = Setting {
     bounds: Range {
         min: DELIVERY_HISTORY_RETENTION_MIN,
         max: DELIVERY_HISTORY_RETENTION_MAX,
+    },
+    needs_restart: false,
+    weakens_security: false,
+    public: false,
+    personal: false,
+};
+
+const SUPPRESSION_RETENTION: Setting<Duration> = Setting {
+    key: "outbound.suppression_retention",
+    reason: "how long a Sending identity writes no more to an address whose server said that it is none, from the first time it said so: longer writes to fewer addresses that are still none, and a mailbox that came back waits longer",
+    default: SUPPRESSION_LIST_RETENTION,
+    bounds: Range {
+        min: SUPPRESSION_LIST_RETENTION_MIN,
+        max: SUPPRESSION_LIST_RETENTION_MAX,
     },
     needs_restart: false,
     weakens_security: false,
@@ -427,14 +442,15 @@ const OUTBOUND_SOURCE_IPV6: Setting<String> = Setting {
     personal: false,
 };
 
-/// The `outbound` section: whether mail may leave, and from where, and how long
-/// what became of it is known.
+/// The `outbound` section: whether mail may leave, and from where, how long
+/// what became of it is known, and how long a dead address is not written to.
 #[derive(Clone)]
 pub(crate) struct OutboundSettings {
     sending: Handle<String>,
     source_ipv4: Handle<String>,
     source_ipv6: Handle<String>,
     history_retention: Handle<Duration>,
+    suppression_retention: Handle<Duration>,
 }
 
 impl OutboundSettings {
@@ -447,12 +463,20 @@ impl OutboundSettings {
             source_ipv4: settings.register(OUTBOUND_SOURCE_IPV4),
             source_ipv6: settings.register(OUTBOUND_SOURCE_IPV6),
             history_retention: settings.register(HISTORY_RETENTION),
+            suppression_retention: settings.register(SUPPRESSION_RETENTION),
         }
     }
 
     /// How long the Delivery history is kept, as it is set at each call.
     pub(crate) fn history_retention(&self) -> Box<dyn Fn() -> Duration + Send + Sync> {
         let set = self.history_retention.clone();
+        Box::new(move || set.get())
+    }
+
+    /// How long an entry of a Suppression list counts, as it is set at each
+    /// call.
+    pub(crate) fn suppression_retention(&self) -> Box<dyn Fn() -> Duration + Send + Sync> {
+        let set = self.suppression_retention.clone();
         Box::new(move || set.get())
     }
 

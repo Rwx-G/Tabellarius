@@ -18,6 +18,7 @@ use tabellarius_directory::Changed;
 use tabellarius_http::problem;
 use tabellarius_identity::{
     ChangeError, CredentialError, LimitsAsked, NewIdentity, Refusal, Replacement, SendingIdentity,
+    SuppressionError,
 };
 use tabellarius_types::address::Address;
 use tabellarius_types::id::{SendingCredentialId, SendingIdentityId};
@@ -320,7 +321,7 @@ fn sources(texts: &[String]) -> Result<BTreeSet<SourceNetwork>, Refused> {
 }
 
 /// The Sending identity a path names.
-pub(crate) struct PathIdentity(SendingIdentityName);
+pub(crate) struct PathIdentity(pub(crate) SendingIdentityName);
 
 impl<S: Send + Sync> FromRequestParts<S> for PathIdentity {
     type Rejection = Refused;
@@ -371,10 +372,26 @@ pub(crate) fn failed(error: &ChangeError, what: &str) -> Response {
                 Some(&format!("{what}: {error}")),
             )
         }
+        ChangeError::Suppression(error) => list_unreadable(error),
+        ChangeError::Intent(_) => problem(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Some(&format!("{what}: {error}")),
+        ),
         ChangeError::Died => problem(
             StatusCode::INTERNAL_SERVER_ERROR,
             Some("the change failed; whether it took effect is unknown"),
         ),
+    }
+}
+
+/// The answer when a Suppression list cannot be read.
+pub(crate) fn list_unreadable(error: &SuppressionError) -> Response {
+    let what = "the Suppression list cannot be read";
+    match error {
+        SuppressionError::Store(error) => store_failure(error, what),
+        SuppressionError::Row { .. } => {
+            problem(StatusCode::INTERNAL_SERVER_ERROR, Some(&error.to_string()))
+        }
     }
 }
 

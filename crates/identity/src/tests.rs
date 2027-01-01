@@ -34,17 +34,17 @@ use tabellarius_types::sending::{
 
 use crate::{
     ChangeError, CredentialError, DkimKeys, Identities, IdentityFamily, LimitsAsked, LoadError,
-    NewIdentity, Refusal, Replacement, SendingIdentity, uses_of_domain,
+    NewIdentity, Refusal, RemoveSuppressionList, Replacement, SendingIdentity, uses_of_domain,
 };
 
-const AT: i64 = 1_796_515_200_000;
+pub(crate) const AT: i64 = 1_796_515_200_000;
 const GLOBAL: DatabaseName = DatabaseName::Global;
 const DOMAIN: &str = "example.org";
 const SENDER: &str = "shop@example.org";
-const POINT: PausePoint = PausePoint::WriterCommit;
+pub(crate) const POINT: PausePoint = PausePoint::WriterCommit;
 
 /// A data directory, removed on drop.
-struct Site(PathBuf);
+pub(crate) struct Site(PathBuf);
 
 impl Drop for Site {
     fn drop(&mut self) {
@@ -53,10 +53,10 @@ impl Drop for Site {
 }
 
 /// The services of a server that hosts [`DOMAIN`].
-struct Server {
-    store: Arc<Store>,
+pub(crate) struct Server {
+    pub(crate) store: Arc<Store>,
     directory: Arc<Directory>,
-    identities: Arc<Identities>,
+    pub(crate) identities: Arc<Identities>,
     dkim: DkimKeys,
     auth: Arc<Auth>,
     /// How often sessions were to end.
@@ -64,7 +64,7 @@ struct Server {
 }
 
 impl Site {
-    fn new(name: &str) -> Self {
+    pub(crate) fn new(name: &str) -> Self {
         let root = std::env::temp_dir().join(format!(
             "tabellarius-identity-{}-{name}",
             std::process::id()
@@ -86,6 +86,7 @@ impl Site {
             .expect("registry");
         let intents = IntentRegistry::builder()
             .handler(CreateAccountStore)
+            .owned_flow::<RemoveSuppressionList>()
             .build()
             .expect("handlers");
         let store = Store::open_with_intents(
@@ -98,7 +99,7 @@ impl Site {
         Arc::new(store.await.expect("opened"))
     }
 
-    async fn start(&self) -> Server {
+    pub(crate) async fn start(&self) -> Server {
         let store = self.open().await;
         let server = HostSet::new(domain("mail.example.com")).expect("short enough");
         let directory = Directory::load(server, vec![uses_of_domain], &store).await;
@@ -128,7 +129,7 @@ impl Site {
     }
 
     /// A new server that hosts [`DOMAIN`].
-    async fn first_start(&self) -> Server {
+    pub(crate) async fn first_start(&self) -> Server {
         let server = self.start().await;
         server.host(DOMAIN).await;
         server
@@ -149,7 +150,10 @@ impl Server {
             .await
     }
 
-    async fn create(&self, new: NewIdentity) -> Result<Arc<SendingIdentity>, ChangeError> {
+    pub(crate) async fn create(
+        &self,
+        new: NewIdentity,
+    ) -> Result<Arc<SendingIdentity>, ChangeError> {
         self.identities.create(&self.store, peer(), AT, new).await
     }
 
@@ -172,7 +176,7 @@ impl Server {
             .await
     }
 
-    async fn delete(&self, name: &str) -> Result<(), ChangeError> {
+    pub(crate) async fn delete(&self, name: &str) -> Result<(), ChangeError> {
         self.identities
             .delete(&self.store, peer(), AT, named(name))
             .await
@@ -191,7 +195,7 @@ impl Server {
         }
     }
 
-    fn get(&self, name: &str) -> Option<(SendingIdentityId, SendingIdentity)> {
+    pub(crate) fn get(&self, name: &str) -> Option<(SendingIdentityId, SendingIdentity)> {
         let snapshot = self.identities.snapshot();
         let (id, identity) = snapshot.named(&named(name))?;
         Some((id, SendingIdentity::clone(identity)))
@@ -211,7 +215,7 @@ impl Server {
             .expect("read")
     }
 
-    async fn stop(self) {
+    pub(crate) async fn stop(self) {
         self.identities.finish().await;
         self.dkim.finish().await;
         self.auth.finish().await;
@@ -235,11 +239,11 @@ fn domain(text: &str) -> DomainName {
     DomainName::parse(text).expect("a domain")
 }
 
-fn named(text: &str) -> SendingIdentityName {
+pub(crate) fn named(text: &str) -> SendingIdentityName {
     SendingIdentityName::parse_typed(text).expect("a name")
 }
 
-fn peer() -> Actor {
+pub(crate) fn peer() -> Actor {
     Actor::new(Principal::LocalPeer { uid: 1000 })
 }
 
@@ -252,7 +256,7 @@ fn source(text: &str) -> SourceNetwork {
 }
 
 /// An identity `name` with one sender, no source and the default limits.
-fn new(name: &str) -> NewIdentity {
+pub(crate) fn new(name: &str) -> NewIdentity {
     NewIdentity {
         name: named(name),
         kind: SendingIdentityType::Transactional,
@@ -574,7 +578,7 @@ async fn a_domain_goes_once_no_identity_sends_as_it() {
 }
 
 /// Polls `first` until the writer holds its commit.
-async fn held<T: std::fmt::Debug>(
+pub(crate) async fn held<T: std::fmt::Debug>(
     store: &Store,
     mut first: std::pin::Pin<&mut impl Future<Output = T>>,
 ) {

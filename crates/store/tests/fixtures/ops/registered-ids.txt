@@ -123,3 +123,7 @@
 14 identity 10 SealDkimKey does-not-grow
 14 identity 11 PruneDkimKeys does-not-grow
 14 identity 12 DeleteDkimKeys does-not-grow
+14 identity 13 SuppressRecipient does-not-grow
+14 identity 14 RemoveSuppression does-not-grow
+14 identity 15 PruneSuppressions does-not-grow
+14 identity 16 DeleteSuppressionList does-not-grow
