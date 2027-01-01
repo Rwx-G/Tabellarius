@@ -39,9 +39,9 @@ admin sending-identity create Shop --type transactional --sender 'shop-*@example
 if admin sending-identity create other --type list --sender a@example.net > /dev/null 2>&1; then
   fail "a Sending identity sends as a domain of nobody"
 fi
-SERVER=$(admin sending-identity credential create shop --label web01)
+WEB=$(admin sending-identity credential create shop --label web01)
 SPARE=$(admin sending-identity credential create shop --label web02)
-SERVER_SECRET=$(secret_of "$SERVER")
+WEB_SECRET=$(secret_of "$WEB")
 SPARE_SECRET=$(secret_of "$SPARE")
 admin sending-identity credential revoke shop "$(id_of "$SPARE")" > /dev/null
 admin sending-identity suspend shop > /dev/null
@@ -80,7 +80,7 @@ echo "ok: a Sending identity and its credential outlive a stop, and hold their d
 
 secrets() {
   printf '%s\n' "$BREACHED" "$FIRST" "$SECOND" "${CREATED#*#}" "${RESET#*#}"
-  for SECRET in "$PHONE_SECRET" "$TABLET_SECRET" "$SERVER_SECRET" "$SPARE_SECRET"; do
+  for SECRET in "$PHONE_SECRET" "$TABLET_SECRET" "$WEB_SECRET" "$SPARE_SECRET"; do
     printf '%s\n' "$SECRET"
     printf '%s\n' "$SECRET" | tr -d '-'
   done
