@@ -239,6 +239,19 @@ async fn collect(store: &Store) -> u64 {
     deleted
 }
 
+/// Has each `change` of a row of `table` do nothing.
+async fn stays(store: &Store, change: &str, table: &str) {
+    let stays =
+        format!("CREATE TRIGGER stays BEFORE {change} ON {table} BEGIN SELECT RAISE(IGNORE); END");
+    store.tamper(QUEUE, stays).await.expect("added");
+}
+
+/// What `work` gives, which must end.
+async fn in_time<T>(work: impl Future<Output = T>) -> T {
+    let ended = tokio::time::timeout(Duration::from_secs(20), work).await;
+    ended.expect("it ends")
+}
+
 /// Waits until a job of `store` stops at `point`.
 async fn wait_paused(store: &Store, point: PausePoint) {
     while !store.wait_paused(point, Duration::ZERO).expect("open") {

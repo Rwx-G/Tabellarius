@@ -133,7 +133,7 @@ Independent review of part one, 2027-01-01.
 | 8 | Failures commit one by one, behind every change of an administrator, and the turn can be dropped before the commit | patch | The turn is an `RwLock`, and `submit_failures` holds it shared until the commit ended: no caller has it in hand |
 | 9 | An answer to a message for several recipients suppresses them all | patch, high | `of_refusal` is told whether the recipient was alone |
 | 10 | The setting is in hours | patch | `config` takes `d` |
-| 11 | The prune and the removal of a list go on for ever when a commit changes nothing, and the maintenance with them (seen in a mutation check) | patch | After a round that left the same first entry they end with `ClearingError::Stuck`, which the maintenance reports |
+| 11 | The prune and the removal of a list go on for ever when a commit changes nothing, and the maintenance with them (seen in a mutation check) | patch | After a round that left the same first entry they end with an error (`tabellarius_store::Rounds`, as the older loops that clear rows), which the maintenance reports |
 
 ## Design Notes
 

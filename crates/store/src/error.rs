@@ -558,6 +558,11 @@ pub enum StoreError {
         database: DatabaseName,
     },
 
+    /// A round of a loop that clears rows left them as they were
+    /// ([`Rounds`](crate::Rounds)), so another would too.
+    #[error("rows that were to go are still there after the commit that clears them")]
+    NothingCleared,
+
     /// A submitted op whose family or variant the store's registry does not
     /// hold (or holds for another type).
     #[error("{family} variant {variant} is not registered")]

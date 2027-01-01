@@ -35,6 +35,7 @@ pub(crate) fn database() -> DatabaseName {
 
 pub(crate) fn run(test: impl Future<Output = ()>) {
     tokio::runtime::Builder::new_current_thread()
+        .enable_time()
         .build()
         .expect("runtime")
         .block_on(test);

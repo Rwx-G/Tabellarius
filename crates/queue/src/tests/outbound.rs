@@ -692,6 +692,32 @@ async fn a_message_that_cannot_be_read_hides_no_other() {
     assert_eq!(count(&store, "outbound_recipients").await, 2);
 }
 
+/// The maintenance waits for both: commits that change nothing end them.
+#[tokio::test]
+async fn what_does_not_expire_or_go_is_an_error_and_no_endless_loop() {
+    let site = Site::new("outbound-stuck");
+    let store = site.open().await;
+    let (outbound, _) = outbound();
+    queue(&store, vec![external("a@example.net")]).await;
+    stays(&store, "DELETE", "outbound_recipients").await;
+    let expired = in_time(outbound.expire(&store, EXPIRES)).await;
+    let error = expired.expect_err("it waits still");
+    assert!(
+        matches!(error, QueueError::Store(StoreError::NothingCleared)),
+        "{error:?}"
+    );
+    let again = "DROP TRIGGER stays";
+    store.tamper(QUEUE, again).await.expect("dropped");
+    assert_eq!(outbound.expire(&store, EXPIRES).await.expect("ended"), 1);
+
+    stays(&store, "DELETE", "outbound_messages").await;
+    let pruned = in_time(prune_history(&store, i64::MAX, DELIVERY_HISTORY_RETENTION)).await;
+    assert!(
+        matches!(pruned, Err(StoreError::NothingCleared)),
+        "{pruned:?}"
+    );
+}
+
 #[tokio::test]
 async fn the_history_goes_with_its_message_and_an_open_one_stays() {
     let site = Site::new("prune");

@@ -98,11 +98,6 @@ pub(crate) async fn run(
                 now_unix_ms: now,
                 lasts: (tended.suppression_retention)(),
             };
-            if let Err(error) = prune_suppressions(&store, suppressed).await {
-                let reason = describe(&error);
-                let what = "the old entries of the Suppression lists";
-                problems.push(format!("{what} cannot be pruned: {reason}").into());
-            }
             for (what, pruned) in [
                 ("alerts", tabellarius_alert::prune(&store, now).await),
                 (
@@ -112,6 +107,10 @@ pub(crate) async fn run(
                 (
                     "Delivery history",
                     tabellarius_queue::prune_history(&store, now, kept_for).await,
+                ),
+                (
+                    "entries of the Suppression lists",
+                    prune_suppressions(&store, suppressed).await,
                 ),
                 (
                     "rows of the attempts to deliver",

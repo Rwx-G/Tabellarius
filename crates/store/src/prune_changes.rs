@@ -22,6 +22,7 @@ use crate::lifecycle::TableLifecycle;
 use crate::mail_change::{id_at, number};
 use crate::mailbox::{MailboxError, MailboxFamily, MailboxOp};
 use crate::ops::{DatabaseKind, Table};
+use crate::rounds::Rounds;
 use crate::stage::Stage;
 use crate::tx::{Prepare, Tx};
 use crate::writer::Batch;
@@ -141,6 +142,7 @@ impl Store {
         let retention = milliseconds(CHANGE_LOG_RETENTION);
         let cutoff_unix_ms = now_unix_ms.saturating_sub(retention);
         let name = DatabaseName::Account(account);
+        let mut rounds = Rounds::default();
         loop {
             let database = self.database_counted(name, false).await?;
             let next =
@@ -148,6 +150,7 @@ impl Store {
             let Some(slice) = self.read_uncounted(database, next).await? else {
                 return Ok(());
             };
+            rounds.begin(slice.clone())?;
             let op = MailboxOp::PruneChanges(PruneChanges(Stage::Asked(slice)));
             let mut batch = Batch::new(Actor::new(Principal::System), Origin::System, now_unix_ms);
             batch.push::<MailboxFamily>(op);

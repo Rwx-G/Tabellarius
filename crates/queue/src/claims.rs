@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use tabellarius_store::{Batch, Store, StoreError};
+use tabellarius_store::{Batch, Rounds, Store, StoreError};
 use tabellarius_types::Clock;
 use tabellarius_types::actor::{Actor, Origin, Principal};
 use tabellarius_types::clock::milliseconds;
@@ -340,6 +340,7 @@ impl Outbound {
     /// [`Store::prune_time_unix_ms`].
     pub async fn expire(&self, store: &Store, now_unix_ms: i64) -> Result<u64, QueueError> {
         let mut ended = 0;
+        let mut rounds = Rounds::default();
         loop {
             let _looking = self.looking.lock().await;
             self.holds.begin_look();
@@ -364,6 +365,7 @@ impl Outbound {
             if found.is_empty() {
                 return Ok(ended);
             }
+            rounds.begin(found.clone())?;
             let found = found.into_iter().map(|(delivery, message)| {
                 let message: OutboundId = message.parse().map_err(|_| DamagedRow::Id)?;
                 Ok((id_of(delivery)?, message))

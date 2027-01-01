@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
-use tabellarius_store::{Batch, DatabaseName, OpFailure, Store, StoreError};
+use tabellarius_store::{Batch, DatabaseName, OpFailure, Rounds, Store, StoreError};
 use tabellarius_types::actor::{Actor, Origin, Principal};
 use tabellarius_types::clock::milliseconds;
 use tabellarius_types::id::{AccountId, AllocatedId, QueueBlobId};
@@ -609,9 +609,10 @@ pub async fn prune(store: &Store, now_unix_ms: i64) -> Result<(), StoreError> {
     let retention = milliseconds(INBOUND_RECORD_RETENTION);
     let cutoff = now_unix_ms.saturating_sub(retention);
     let limits = (INBOUND_RECORDS_PER_PRUNE, INBOUND_TARGETS_PER_COMMIT);
-    while let Some((closed_at_unix_ms, position)) =
-        last_to_prune(store, sql::CLOSED_BEFORE, cutoff, limits).await?
-    {
+    let mut rounds = Rounds::default();
+    while let Some(last) = last_to_prune(store, sql::CLOSED_BEFORE, cutoff, limits).await? {
+        rounds.begin(last)?;
+        let (closed_at_unix_ms, position) = last;
         let mut batch = Batch::new(Actor::new(Principal::System), Origin::System, now_unix_ms);
         batch.push::<QueueFamily>(QueueOp::PruneInbound(PruneInbound {
             closed_at_unix_ms,
