@@ -14,6 +14,7 @@ use tabellarius_types::id::DomainId;
 use tabellarius_types::limits::{
     DKIM_OPEN_DOMAINS_MAX, DKIM_RETIRED_KEYS_MAX, DKIM_RETIRED_RECORD_KEPT,
 };
+use tokio::sync::watch;
 
 use crate::changes::Changes;
 use crate::dkim_ops::{id_of, number};
@@ -22,6 +23,9 @@ use crate::{
     IdentityError, IdentityFamily, IdentityOp, OfDomain, PruneDkimKeys, Refusal, SealDkimKey,
     StoredDkimKey,
 };
+
+/// The state of a key that signs, as the table has it.
+const SIGNING: &str = "signing";
 
 const RECORD_KEPT_MS: i64 = DKIM_RETIRED_RECORD_KEPT.as_millis() as i64;
 
@@ -65,10 +69,18 @@ pub struct DkimSigner {
 /// What the mail of a domain is signed with.
 #[derive(Clone)]
 pub enum DkimSigning {
-    /// Nothing: the domain has no key that signs, or is not hosted.
-    NoKey,
+    /// Nothing: the domain is not hosted.
+    NotHosted,
+    /// Nothing: the domain has no key that signs.
+    NoKey {
+        /// Whether keys wait for their records.
+        has_waiting: bool,
+    },
     /// Nothing: none of the keys that sign opens.
-    NoneOpens,
+    NoneOpens {
+        /// Whether others wait for their records.
+        has_waiting: bool,
+    },
     /// These keys, one of a type at most. Those that do not open are left out.
     With(Arc<[DkimSigner]>),
 }
@@ -122,7 +134,7 @@ impl Row {
             DkimKeyType::from_name(&key_type).map_err(|error| refused(error.to_string()))?;
         let state = match (state.as_str(), retired_at) {
             ("waiting", None) => DkimKeyState::Waiting,
-            ("signing", None) => DkimKeyState::Signing,
+            (SIGNING, None) => DkimKeyState::Signing,
             ("retired", Some(at)) => DkimKeyState::Retired {
                 record_until_unix_ms: at.saturating_add(RECORD_KEPT_MS),
             },
@@ -195,6 +207,8 @@ pub struct DkimKeys {
 
 #[derive(Default)]
 struct State {
+    /// Told of every change.
+    changed: watch::Sender<()>,
     /// Held from the look at the keys to the commit of what is decided on it.
     turn: tokio::sync::Mutex<()>,
     open: Mutex<Open>,
@@ -223,6 +237,8 @@ impl Drop for EmptiesOpen<'_> {
         let mut open = self.0.open();
         open.emptied += 1;
         open.domains.clear();
+        drop(open);
+        self.0.changed.send_replace(());
     }
 }
 
@@ -547,12 +563,23 @@ impl DkimKeys {
             Err(emptied) => emptied,
         };
         let Some(id) = id_of_hosted(store, domain).await? else {
-            return Ok(DkimSigning::NoKey);
+            return Ok(DkimSigning::NotHosted);
         };
-        let mut rows = rows_of(store, [id].into()).await?;
-        rows.retain(|row| row.state == DkimKeyState::Signing);
-        if rows.is_empty() {
-            return Ok(DkimSigning::NoKey);
+        let (mut rows, mut is_one_refused, mut has_waiting) = (Vec::new(), false, false);
+        for columns in columns_of(store, [id].into()).await? {
+            let signs = columns.5 == SIGNING;
+            match Row::of(columns) {
+                Ok(row) if signs => rows.push(row),
+                Ok(row) => has_waiting |= row.state == DkimKeyState::Waiting,
+                // As a key that does not open: the others sign without it.
+                Err(error) => {
+                    tracing::error!("a stored DKIM key does not sign: {error}");
+                    is_one_refused |= signs;
+                }
+            }
+        }
+        if rows.is_empty() && !is_one_refused {
+            return Ok(DkimSigning::NoKey { has_waiting });
         }
         let opened = opened(store, rows, |key| key).await?.into_iter();
         let signers = opened.filter_map(|(row, key)| {
@@ -561,7 +588,7 @@ impl DkimKeys {
         });
         let signers: Arc<[DkimSigner]> = signers.collect();
         let signing = if signers.is_empty() {
-            DkimSigning::NoneOpens
+            DkimSigning::NoneOpens { has_waiting }
         } else {
             DkimSigning::With(signers)
         };
@@ -571,6 +598,11 @@ impl DkimKeys {
             open.domains.truncate(DKIM_OPEN_DOMAINS_MAX);
         }
         Ok(signing)
+    }
+
+    /// Told after every change that may have a domain signed otherwise.
+    pub fn changes(&self) -> watch::Receiver<()> {
+        self.state.changed.subscribe()
     }
 
     /// Deletes the keys of the domains that are hosted no longer, at
@@ -692,7 +724,16 @@ async fn keys_of(store: &Store, domain: &DomainName) -> Result<(DomainId, Vec<Ro
 
 /// The keys of `domains`, in the order they were made in.
 async fn rows_of(store: &Store, domains: BTreeSet<DomainId>) -> Result<Vec<Row>, ChangeError> {
-    let columns: Vec<Columns> = store
+    let columns = columns_of(store, domains).await?;
+    columns.into_iter().map(Row::of).collect()
+}
+
+/// The same, each as SQLite has it.
+async fn columns_of(
+    store: &Store,
+    domains: BTreeSet<DomainId>,
+) -> Result<Vec<Columns>, StoreError> {
+    store
         .read(DatabaseName::Global, move |connection| {
             let sql = format!("{SELECT} WHERE domain = ?1 ORDER BY created_at, type, selector");
             let mut statement = connection.prepare(&sql)?;
@@ -704,8 +745,7 @@ async fn rows_of(store: &Store, domains: BTreeSet<DomainId>) -> Result<Vec<Row>,
             }
             Ok(columns)
         })
-        .await?;
-    columns.into_iter().map(Row::of).collect()
+        .await
 }
 
 /// The first key after the domain and the selector `after` that is sealed under

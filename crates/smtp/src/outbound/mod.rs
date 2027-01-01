@@ -23,6 +23,13 @@
 //! domain that could not be reached is left alone for [`OUTBOUND_DOMAIN_PAUSE`],
 //! and so is one that finds too many others waiting.
 //!
+//! # What is signed
+//!
+//! Each attempt signs the bytes it sends, with the keys of that moment
+//! ([`Signer`]): the last step of a release, and the only one that makes an
+//! [`Outgoing`]. Mail passed on for others is not signed
+//! ([`vouches_for_author`]).
+//!
 //! # What the log says
 //!
 //! The id of a message and of its Delivery record, the outcome and its code. No
@@ -35,6 +42,7 @@ mod internet;
 mod release;
 mod route;
 mod session;
+mod signing;
 mod transport;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -61,9 +69,10 @@ use attempt::{Attempt, Ended};
 use connections::{Connection, Connections};
 
 pub use internet::Internet;
-pub use release::{Outgoing, Receiver};
+pub use release::{Receiver, Unsigned};
 pub use route::{Network, Route, Sources};
 pub use session::{ClientSession, Deadline, Failure, NotOpened, Opening, Transaction, Verdict};
+pub use signing::{Outgoing, Signatures, Signer, signatures_of, vouches_for_author};
 pub use transport::{Transport, decide};
 
 /// What happened, for the metrics.
@@ -80,6 +89,9 @@ pub enum Event<'a> {
     /// An address was connected to, or a message went over a connection that
     /// was there, and this is how it was protected.
     Connected(&'a Protection),
+    /// A message whose author this server vouches for is about to leave with
+    /// these.
+    Signed(Signatures),
     /// An attempt panicked.
     Panicked,
     /// How many connections are open.
@@ -98,6 +110,8 @@ pub struct Site {
     pub sources: Box<dyn Fn() -> Sources + Send + Sync>,
     /// Whether this server hosts a domain now.
     pub is_hosted: Box<dyn Fn(&DomainName) -> bool + Send + Sync>,
+    /// Who signs the mail.
+    pub signer: Arc<Signer>,
     /// Told of each event.
     pub happened: Box<dyn Fn(Event<'_>) + Send + Sync>,
 }

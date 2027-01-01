@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use memory::private_memory;
-use peers::{END, Gate, MAIL_HOST, Net, Peer, Say, message, name, registry, works};
+use peers::{END, Gate, MAIL_HOST, Net, Peer, Say, message, name, nobody_signs, registry, works};
 use tabellarius_dns::rdata::MX;
 use tabellarius_dns::{Answer, Found, HostAddresses, RData};
 use tabellarius_queue::{OriginalRecipient, Outbound, TlsRequirement, submit};
@@ -31,10 +31,12 @@ use tabellarius_store::test_families::test_master_keys;
 use tabellarius_store::{DatabaseName, PausePoint, Store};
 use tabellarius_tls::{ClientTls, PolicyText};
 use tabellarius_types::actor::{Actor, Principal};
+use tabellarius_types::dkim::DkimKeyType;
 use tabellarius_types::host::DomainName;
 use tabellarius_types::limits::{
-    GLIBC_MALLOC_ARENAS, OUTBOUND_ANSWER_TEXT_MAX_BYTES, OUTBOUND_ATTEMPT_ROWS_BYTES,
-    OUTBOUND_RECIPIENTS_MAX, OUTBOUND_SPOOL_MEMORY_PER_MESSAGE_BYTES, OUTBOUND_TRANSACTION_BYTES,
+    DKIM_SIGNATURE_MAX_BYTES, GLIBC_MALLOC_ARENAS, OUTBOUND_ANSWER_TEXT_MAX_BYTES,
+    OUTBOUND_ATTEMPT_ROWS_BYTES, OUTBOUND_RECIPIENTS_MAX, OUTBOUND_SIGNING_BYTES,
+    OUTBOUND_SIGNINGS_MAX, OUTBOUND_SPOOL_MEMORY_PER_MESSAGE_BYTES, OUTBOUND_TRANSACTION_BYTES,
     OUTBOUND_TRANSACTIONS_BYTES, OUTBOUND_TRANSACTIONS_MAX,
 };
 use tabellarius_types::{Clock, SystemClock};
@@ -332,6 +334,7 @@ async fn measure(root: &Path) {
             is_on: Box::new(|| true),
             sources: Box::new(Sources::default),
             is_hosted: Box::new(|_| false),
+            signer: nobody_signs(),
             happened: Box::new(move |event| {
                 if let Event::Recipient { .. } = event {
                     committed.fetch_add(1, Ordering::Relaxed);
@@ -372,14 +375,18 @@ async fn measure(root: &Path) {
     let held =
         all.saturating_sub(before) / more as u64 + (peak - all) / OUTBOUND_TRANSACTIONS_MAX as u64;
     let of_the_spool = OUTBOUND_SPOOL_MEMORY_PER_MESSAGE_BYTES as u64;
+    // None of these messages has one: a signature is a text in the same head.
+    let of_the_signatures = (DkimKeyType::ALL.len() * DKIM_SIGNATURE_MAX_BYTES) as u64;
     println!("{held} bytes for each attempt, {OUTBOUND_TRANSACTION_BYTES} reserved");
     // The addresses of the recipients alone.
     assert!(held > 30_000, "nothing was measured");
     assert!(held <= OUTBOUND_TRANSACTION_BYTES, "{held}");
     assert_eq!(
         OUTBOUND_TRANSACTIONS_BYTES,
-        OUTBOUND_TRANSACTIONS_MAX as u64 * (OUTBOUND_TRANSACTION_BYTES + of_the_spool)
+        OUTBOUND_TRANSACTIONS_MAX as u64
+            * (OUTBOUND_TRANSACTION_BYTES + of_the_signatures + of_the_spool)
             + OUTBOUND_ATTEMPT_ROWS_BYTES as u64
+            + OUTBOUND_SIGNINGS_MAX as u64 * OUTBOUND_SIGNING_BYTES
     );
     store.release_pause(PausePoint::WriterCommit).expect("open");
     while results.load(Ordering::Relaxed) != OUTBOUND_TRANSACTIONS_MAX * OUTBOUND_RECIPIENTS_MAX {

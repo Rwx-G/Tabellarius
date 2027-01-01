@@ -309,6 +309,9 @@ coded! {
     /// A line of the message ends with a CR or an LF alone, where some servers
     /// see the end of a line and others do not.
     LineEnds = 13,
+    /// None of the DKIM keys that sign for the author can be used. The message
+    /// waits: unsigned, it could be refused for good.
+    DkimKeysUnusable = 16,
 }
 
 impl OwnCause {
@@ -330,6 +333,7 @@ impl OwnCause {
             Self::Utf8Missing => (6, 7),
             Self::Internal => (3, 0),
             Self::LineEnds => (6, 0),
+            Self::DkimKeysUnusable => (7, 5),
         };
         EnhancedCode {
             class: if is_final { 5 } else { 4 },

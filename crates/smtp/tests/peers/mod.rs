@@ -10,17 +10,19 @@ use std::time::Duration;
 
 use tabellarius_dns::rdata::MX;
 use tabellarius_dns::{Absence, Answer as Dns, Found, HostAddresses, RData};
+use tabellarius_identity::DkimKeys;
 use tabellarius_queue::{
     Attempt, DeliveryRecord, DeliveryStatus, Envelope, Findings, Outbound, OutboundMessage,
     OutboundRecipient, QueueFamily, Recipient, Route, Source, TlsRequirement, attempts,
     delivery_record, submit,
 };
-use tabellarius_smtp::outbound::{Delivery, Event, Network, Site, Sources};
+use tabellarius_smtp::outbound::{Delivery, Event, Network, Signer, Site, Sources};
 use tabellarius_store::{
     DatabaseName, IntentRegistry, JOURNAL_COMMIT_INTERVAL, KeyringFamily, Registry, SequenceFamily,
 };
 use tabellarius_tls::{Accepted, Certificates, ClientTls, PolicyText, ServerTls, Serves};
 use tabellarius_types::actor::{Actor, Principal};
+use tabellarius_types::alert::NoAlerts;
 use tabellarius_types::host::DomainName;
 use tabellarius_types::id::{AllocatedId, DeliveryId, SendingIdentityId};
 use tabellarius_types::peer::OriginalClient;
@@ -535,6 +537,7 @@ pub struct Stage {
     pub is_on: Arc<Mutex<bool>>,
     pub sources: Arc<Mutex<Sources>>,
     pub hosted: Arc<Mutex<BTreeSet<DomainName>>>,
+    pub signer: Arc<Signer>,
     stop: CancellationToken,
     patience: Arc<Mutex<Duration>>,
     worker: Option<JoinHandle<()>>,
@@ -549,6 +552,15 @@ pub fn registry() -> Registry {
         .family::<SequenceFamily>()
         .family::<QueueFamily>();
     registry.build().expect("a registry")
+}
+
+/// Who signs the mail where no domain has a key, and no message an author whose
+/// domain could be looked for.
+pub fn nobody_signs() -> Arc<Signer> {
+    Arc::new(Signer::new(
+        Arc::new(DkimKeys::default()),
+        Arc::new(NoAlerts),
+    ))
 }
 
 /// A message to `recipients` with `text`.
@@ -605,8 +617,13 @@ impl Stage {
     /// A queue nobody delivers from yet.
     pub async fn open(test: &str) -> Self {
         let intents = IntentRegistry::builder().build().expect("no handler");
+        Self::open_with(test, registry(), intents).await
+    }
+
+    /// The same, in a store with what `registry` holds.
+    pub async fn open_with(test: &str, registry: Registry, intents: IntentRegistry) -> Self {
         let directory = std::env::temp_dir();
-        let scratch = Scratch::open_with(directory, test, registry(), intents).await;
+        let scratch = Scratch::open_with(directory, test, registry, intents).await;
         let clock = Arc::new(ManualClock::new(SystemClock.now_unix_ms()));
         Self {
             scratch,
@@ -617,6 +634,7 @@ impl Stage {
             is_on: Arc::new(Mutex::new(true)),
             sources: Arc::default(),
             hosted: Arc::default(),
+            signer: nobody_signs(),
             stop: CancellationToken::new(),
             patience: Arc::default(),
             worker: None,
@@ -640,6 +658,7 @@ impl Stage {
             is_on: Box::new(move || *is_on.lock().unwrap()),
             sources: Box::new(move || *sources.lock().unwrap()),
             is_hosted: Box::new(move |domain| hosted.lock().unwrap().contains(domain)),
+            signer: Arc::clone(&self.signer),
             happened: Box::new(move |event| {
                 let event = match event {
                     Event::Open(_) | Event::Waiting(_) => return,

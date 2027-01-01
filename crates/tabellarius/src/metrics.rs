@@ -15,7 +15,7 @@ use tabellarius_delivery::Reception;
 use tabellarius_imap::Event as ImapEvent;
 use tabellarius_queue::{Answer as DeliveryAnswer, AttemptResult, Downgrade, OwnCause, Protection};
 use tabellarius_sandbox::Answer;
-use tabellarius_smtp::outbound::Event as OutboundEvent;
+use tabellarius_smtp::outbound::{Event as OutboundEvent, Signatures};
 use tabellarius_smtp::{Event, Guesses, SubmissionEvent};
 use tabellarius_spam::learning;
 use tabellarius_spam::reputation::Counted;
@@ -152,6 +152,16 @@ const fn own_cause_name(cause: OwnCause) -> &'static str {
         OwnCause::Utf8Missing => "utf8_missing",
         OwnCause::Internal => "internal",
         OwnCause::LineEnds => "line_ends",
+        OwnCause::DkimKeysUnusable => "dkim_keys_unusable",
+    }
+}
+
+/// The name of `signatures`, how many a message left with.
+const fn signatures_name(signatures: Signatures) -> &'static str {
+    match signatures {
+        Signatures::Both => "both",
+        Signatures::One => "one",
+        Signatures::None => "none",
     }
 }
 
@@ -318,6 +328,8 @@ pub(crate) struct Metrics {
     outbound_failures: Family<[(&'static str, &'static str); 1], Counter>,
     /// The addresses the attempts went to, by how the connection was protected.
     outbound_attempts: Family<[(&'static str, &'static str); 1], Counter>,
+    /// The messages that left, by how many DKIM signatures they had.
+    outbound_signatures: Family<[(&'static str, &'static str); 1], Counter>,
     /// The attempts that panicked.
     outbound_panics: Counter,
     /// The connections to mail servers that are open.
@@ -500,6 +512,12 @@ impl Metrics {
             "Addresses of mail servers the attempts went to, by how the connection was protected",
             outbound_attempts.clone(),
         );
+        let outbound_signatures = Family::default();
+        registry.register(
+            "outbound_signatures",
+            "Messages made ready for an attempt to deliver, by how many DKIM signatures they have, without those passed on for others",
+            outbound_signatures.clone(),
+        );
         let outbound_panics = Counter::default();
         registry.register(
             "outbound_panics",
@@ -555,6 +573,7 @@ impl Metrics {
             outbound_recipients,
             outbound_failures,
             outbound_attempts,
+            outbound_signatures,
             outbound_panics,
             outbound_connections,
             outbound_waiting,
@@ -704,6 +723,10 @@ impl Metrics {
             OutboundEvent::Connected(protection) => {
                 let protection = ("protection", protection_name(protection));
                 self.outbound_attempts.get_or_create(&[protection]).inc();
+            }
+            OutboundEvent::Signed(signatures) => {
+                let outcome = ("outcome", signatures_name(signatures));
+                self.outbound_signatures.get_or_create(&[outcome]).inc();
             }
             OutboundEvent::Panicked => {
                 self.outbound_panics.inc();
@@ -923,6 +946,14 @@ mod tests {
             });
         };
         assert_counted_under_their_names("outbound_failures", "cause", OwnCause::ALL, count);
+    }
+
+    #[test]
+    fn what_leaves_is_counted_by_its_signatures() {
+        let count = |metrics: &Metrics, signatures| {
+            metrics.count_outbound(OutboundEvent::Signed(signatures));
+        };
+        assert_counted_under_their_names("outbound_signatures", "outcome", Signatures::ALL, count);
     }
 
     #[test]

@@ -21,9 +21,10 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{sleep, timeout};
 
 use super::connections::{Connection, Found, Place, Way};
-use super::release::{Outgoing, release};
+use super::release::release;
 use super::route::{Network, Route, Server};
 use super::session::{ClientSession, Deadline, Failure, NotOpened, Opening, Verdict};
+use super::signing::Outgoing;
 use super::transport::{Transport, decide};
 use super::{Event, Shared};
 
@@ -312,7 +313,10 @@ impl<'a, N: Network> Attempt<'a, N> {
     /// its recipients have their result.
     async fn message(&mut self) -> Result<Option<Arc<Outgoing<'a>>>, Leave> {
         if self.message.is_none() {
-            match release(&self.shared.store, self.claim).await {
+            let Shared {
+                store, site, clock, ..
+            } = &**self.shared;
+            match release(store, site, clock.now_unix_ms(), self.claim).await {
                 Ok(message) => self.message = Some(Arc::new(message)),
                 Err(error) => {
                     let message = self.claim.message;

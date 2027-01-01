@@ -51,6 +51,7 @@ fn a_cause_and_what_an_attempt_met_keep_their_codes() {
             (11, OwnCause::Utf8Missing),
             (12, OwnCause::Internal),
             (13, OwnCause::LineEnds),
+            (16, OwnCause::DkimKeysUnusable),
         ]
     );
     assert_eq!(u8::from(Downgrade::NotOffered), 1);

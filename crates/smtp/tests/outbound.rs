@@ -26,8 +26,8 @@ use tabellarius_queue::{
     OwnCause, Protection, Returned, TlsRequirement,
 };
 use tabellarius_smtp::outbound::{
-    ClientSession, Deadline, Failure, Opening, Outgoing, Receiver, Sources, Transaction, Verdict,
-    decide,
+    ClientSession, Deadline, Failure, Opening, Outgoing, Receiver, Sources, Transaction, Unsigned,
+    Verdict, decide,
 };
 use tabellarius_store::DatabaseName;
 use tabellarius_tls::{ClientTls, PolicyText, versions_offered_to_mail_servers};
@@ -1476,7 +1476,7 @@ async fn a_server_that_cannot_get_rid_of_its_replies_has_the_commands_in_parts()
         notify: None,
         original: Some(&long),
     });
-    let message = Outgoing {
+    let message = Outgoing::unsigned(Unsigned {
         return_path: None,
         recipients: receivers.collect(),
         head: Vec::new(),
@@ -1485,7 +1485,7 @@ async fn a_server_that_cannot_get_rid_of_its_replies_has_the_commands_in_parts()
         has_utf8_header: false,
         returned: None,
         id: None,
-    };
+    });
     let peer = Peer::new(MODERN).but(|line| {
         let is_recipient = line.starts_with("RCPT");
         is_recipient.then(|| Say::Reply(format!("250 {}", "a".repeat(500))))
@@ -1548,7 +1548,7 @@ async fn each_command_can_fail_in_each_way() {
         notify: None,
         original: None,
     };
-    let message = Outgoing {
+    let message = Outgoing::unsigned(Unsigned {
         return_path: None,
         recipients: vec![receiver("a@example.net"), receiver("b@example.net")],
         head: Vec::new(),
@@ -1557,7 +1557,7 @@ async fn each_command_can_fail_in_each_way() {
         has_utf8_header: false,
         returned: None,
         id: None,
-    };
+    });
     // Nothing waits for the store any more.
     tokio::time::pause();
     for offers in [&[][..], &["PIPELINING"]] {

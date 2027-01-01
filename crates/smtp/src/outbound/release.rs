@@ -1,21 +1,27 @@
-//! What leaves of a message in the queue.
+//! What leaves of a message in the queue, but for its signatures.
 
 use std::borrow::Cow;
 use std::fmt;
+use std::sync::Arc;
 
+use tabellarius_crypto::CryptoError;
 use tabellarius_delivery::{TraceError, TraceHeader};
+use tabellarius_identity::ChangeError;
 use tabellarius_queue::{
     Answer, AttemptResult, Claim, Notify, OriginalRecipient, OwnCause, QueueError, Returned,
     spool_outbound_body,
 };
 use tabellarius_store::{Spooled, Store, StoreError};
 use tabellarius_types::host::DomainName;
-use tabellarius_types::limits::OUTBOUND_PIECE_BYTES;
 
-/// A message as it leaves. It borrows what its claim has: with a hundred long
-/// addresses a copy would take more than the message.
+use super::signing::{Outgoing, Signatures, origin_of};
+use super::{Event, Site};
+
+/// A message that is about to leave, and is signed next. It borrows what its
+/// claim has: with a hundred long addresses a copy would take more than the
+/// message.
 #[derive(Clone)]
-pub struct Outgoing<'a> {
+pub struct Unsigned<'a> {
     /// The sender of the envelope; `None` for the null reverse path.
     pub return_path: Option<Cow<'a, str>>,
     /// The recipients.
@@ -46,10 +52,10 @@ pub struct Receiver<'a> {
 }
 
 /// Shows no address.
-impl fmt::Debug for Outgoing<'_> {
+impl fmt::Debug for Unsigned<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("Outgoing")
+            .debug_struct("Unsigned")
             .field("recipients", &self.recipients.len())
             .field("size", &self.size())
             .finish_non_exhaustive()
@@ -70,7 +76,7 @@ impl Receiver<'_> {
     }
 }
 
-impl Outgoing<'_> {
+impl Unsigned<'_> {
     /// How many bytes leave, but for those the protocol adds.
     pub(super) fn size(&self) -> usize {
         self.head.len() + self.text.size()
@@ -102,6 +108,16 @@ pub(super) enum ReleaseError {
     /// could end the message, and begin another one.
     #[error("a line of it does not end with CR LF")]
     LineEnds,
+    /// The DKIM keys of its author cannot be read.
+    #[error("the DKIM keys of its author cannot be read: {0}")]
+    Keys(#[from] ChangeError),
+    /// None of those that sign can be used. Unsigned, it could be refused for
+    /// good.
+    #[error("none of the DKIM keys of its author can be used")]
+    DkimKeysUnusable,
+    /// A key that opened does not sign.
+    #[error("it cannot be signed: {0}")]
+    Signature(#[from] CryptoError),
 }
 
 impl ReleaseError {
@@ -115,8 +131,16 @@ impl ReleaseError {
                 true
             }
             Self::Queue(QueueError::MessageBody { source, .. }) => of_store(source),
-            Self::Queue(QueueError::Store(error)) | Self::Store(error) => of_store(error),
-            Self::Queue(_) | Self::Trace(_) | Self::Address | Self::LineEnds => false,
+            Self::Queue(QueueError::Store(error))
+            | Self::Store(error)
+            | Self::Keys(ChangeError::Store(error)) => of_store(error),
+            Self::Queue(_)
+            | Self::Trace(_)
+            | Self::Address
+            | Self::LineEnds
+            | Self::Keys(_)
+            | Self::DkimKeysUnusable
+            | Self::Signature(_) => false,
         }
     }
 
@@ -124,15 +148,21 @@ impl ReleaseError {
     pub(super) fn result(&self) -> AttemptResult {
         match self {
             Self::LineEnds => AttemptResult::Refused(Answer::Own(OwnCause::LineEnds)),
+            Self::DkimKeysUnusable => {
+                AttemptResult::Deferred(Answer::Own(OwnCause::DkimKeysUnusable))
+            }
             _ => AttemptResult::Deferred(Answer::Own(OwnCause::Internal)),
         }
     }
 }
 
-/// The message of `claim` as it leaves, to all its recipients. Its body was read
-/// whole and checked by then, so nothing begins that could not end.
+/// The message of `claim` as it leaves at `now_unix_ms`, to all its recipients.
+/// Its body was read whole and checked by then, so nothing begins that could not
+/// end. The signatures come last: they cover the bytes that leave.
 pub(super) async fn release<'a>(
-    store: &Store,
+    store: &Arc<Store>,
+    site: &Site,
+    now_unix_ms: i64,
     claim: &'a Claim,
 ) -> Result<Outgoing<'a>, ReleaseError> {
     let recipients = claim.recipients.iter().map(|claimed| {
@@ -152,17 +182,28 @@ pub(super) async fn release<'a>(
         false => TraceHeader::new("Received", &lines)?.as_text().into(),
     };
     let text = spool_outbound_body(store, claim.message).await?;
-    let has_utf8_header = check_text(&text).await? || !head.is_ascii();
-    Ok(Outgoing {
+    let message = Unsigned {
         return_path,
         recipients,
-        has_utf8_header,
+        has_utf8_header: !head.is_ascii(),
         has_eight_bit: envelope.has_eight_bit || !head.is_ascii(),
         head,
         text,
         returned: envelope.returned,
         id: envelope.id.as_deref(),
-    })
+    };
+    let origin = origin_of(&claim.source);
+    let (outgoing, signatures) = site
+        .signer
+        .finish(store, message, origin, now_unix_ms)
+        .await?;
+    if let Some(signatures) = signatures {
+        if signatures == Signatures::None {
+            tracing::debug!(message = %claim.message, "an outbound message leaves unsigned");
+        }
+        (site.happened)(Event::Signed(signatures));
+    }
+    Ok(outgoing)
 }
 
 /// `address` with its domain in the form the DNS has. An address literal, which
@@ -208,25 +249,9 @@ fn is_quoted_whole(quoted: &str) -> bool {
     !is_escaped
 }
 
-/// Reads `text` whole: each of its lines ends with CR LF. Returns whether a
-/// header of it has a byte past ASCII.
-async fn check_text(text: &Spooled) -> Result<bool, ReleaseError> {
-    let mut reader = text.reader();
-    let mut seen = Seen::default();
-    loop {
-        let (rest, piece, ()) = reader.piece(OUTBOUND_PIECE_BYTES, ()).await?;
-        if piece.is_empty() {
-            break;
-        }
-        seen.push(&piece)?;
-        reader = rest;
-    }
-    seen.end()
-}
-
 /// What was seen of a text, which comes in pieces.
 #[derive(Default)]
-struct Seen {
+pub(super) struct Seen {
     has_utf8_header: bool,
     is_past_headers: bool,
     /// Whether its line has anything so far. An empty one first is the end of
@@ -236,7 +261,8 @@ struct Seen {
 }
 
 impl Seen {
-    fn push(&mut self, piece: &[u8]) -> Result<(), ReleaseError> {
+    /// Each of its lines ends with CR LF, or this fails.
+    pub(super) fn push(&mut self, piece: &[u8]) -> Result<(), ReleaseError> {
         for &byte in piece {
             if (byte == b'\n') != self.is_after_cr {
                 return Err(ReleaseError::LineEnds);
@@ -257,7 +283,8 @@ impl Seen {
         Ok(())
     }
 
-    fn end(self) -> Result<bool, ReleaseError> {
+    /// Whether a header of it has a byte past ASCII.
+    pub(super) fn end(self) -> Result<bool, ReleaseError> {
         match self.is_after_cr {
             true => Err(ReleaseError::LineEnds),
             false => Ok(self.has_utf8_header),
