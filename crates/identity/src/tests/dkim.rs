@@ -85,8 +85,11 @@ impl Server {
     /// The selectors [`DOMAIN`] signs with, each of a key that is the one of
     /// its record.
     async fn sign_with(&self) -> Vec<String> {
-        let DkimSigning::With(signers) = self.signing(DOMAIN).await else {
-            return Vec::new();
+        let signers = match self.signing(DOMAIN).await {
+            DkimSigning::With(signers) | DkimSigning::Partly { signers, .. } => signers,
+            DkimSigning::NotHosted | DkimSigning::NoKey { .. } | DkimSigning::NoneOpens { .. } => {
+                return Vec::new();
+            }
         };
         let shown = self.shown(DOMAIN).await;
         for signer in signers.iter() {
@@ -700,6 +703,13 @@ async fn a_key_that_does_not_open_is_shown_signs_nothing_and_goes_by_a_rotation(
     server.stop().await;
     let server = site.start().await;
     assert_eq!(server.sign_with().await, FIRST[..1]);
+    assert!(matches!(
+        server.signing(DOMAIN).await,
+        DkimSigning::Partly {
+            has_waiting: false,
+            ..
+        }
+    ));
     let both = "UPDATE dkim_keys SET sealed_key = zeroblob(64)";
     server.store.tamper(GLOBAL, both).await.expect("written");
     server.stop().await;
@@ -749,7 +759,7 @@ async fn a_row_this_build_refuses_is_a_key_that_does_not_open() {
     };
     let damage = refuse(DkimKeyType::Rsa);
     server.store.tamper(GLOBAL, &damage).await.expect("written");
-    let DkimSigning::With(signers) = server.signing(DOMAIN).await else {
+    let DkimSigning::Partly { signers, .. } = server.signing(DOMAIN).await else {
         panic!("one key is left");
     };
     assert_eq!(signers[0].key.key_type(), DkimKeyType::Ed25519);
@@ -884,31 +894,108 @@ async fn a_row_this_build_refuses_does_not_keep_the_others_from_being_sealed_aga
     server.stop().await;
 }
 
+/// A server that goes back to an earlier release has such rows, and the command
+/// the alert names has to repair that.
 #[tokio::test]
-async fn a_stored_key_this_build_refuses_is_named() {
+async fn a_rotation_replaces_keys_that_cannot_be_read() {
     for (index, change) in [
-        "state = 'lost'",
-        "state = 'retired'",
+        "retired_at = 5",
         "type = 'dsa'",
         "selector = 'a_b'",
+        "selector = 'TAB20261206_x', type = 'dsa'",
     ]
     .into_iter()
     .enumerate()
     {
-        let site = Site::new(&format!("dkim-row-{index}"));
+        let site = Site::new(&format!("dkim-unread-{index}"));
         let server = site.first_start().await;
-        server
-            .import("s1", key(DkimKeyType::Ed25519))
-            .await
-            .expect("stored");
+        let imported = server.import("s1", key(DkimKeyType::Rsa)).await;
+        imported.expect("stored");
         let change = format!("UPDATE dkim_keys SET {change}");
-        server
-            .store
-            .tamper(GLOBAL, &*change)
-            .await
-            .expect("written");
-        let shown = server.dkim.shown(&server.store, vec![domain(DOMAIN)]).await;
-        let error = shown.expect_err(&change);
-        assert!(matches!(error, ChangeError::Row(_)), "{change}: {error:?}");
+        let changed = server.store.tamper(GLOBAL, &*change).await;
+        changed.expect("written");
+        server.stop().await;
+        let server = site.start().await;
+        let signing = server.signing(DOMAIN).await;
+        assert!(matches!(signing, DkimSigning::NoneOpens { .. }), "{change}");
+        assert_eq!(server.shown(DOMAIN).await, [], "{change}");
+
+        let made = server.rotate(AT).await.expect(&change);
+        assert_eq!(named_as(&made), FIRST, "{change}");
+        assert_eq!(server.count("dkim_keys").await, 3, "none is deleted");
+        server.confirm(AT).await.expect(&change);
+        let signing = server.signing(DOMAIN).await;
+        assert!(matches!(signing, DkimSigning::With(_)), "{change}");
+        // That of the same type is retired, as any is; of another nobody knows.
+        let is_known = !change.contains("dsa");
+        let kept = server.count("dkim_keys WHERE sealed_key IS NULL").await;
+        assert_eq!(kept, i64::from(is_known), "{change}");
+        server.stop().await;
     }
+}
+
+/// It can be had neither sign nor be passed over: the keys that wait sign
+/// together. It is deleted when somebody asks for that.
+#[tokio::test]
+async fn a_key_that_waits_and_cannot_be_read_goes_by_discard_alone() {
+    let site = Site::new("dkim-unread-waiting");
+    let server = site.first_start().await;
+    server.make().await.expect("made");
+    let change = "UPDATE dkim_keys SET selector = 'a_b' WHERE type = 'rsa'";
+    server.store.tamper(GLOBAL, change).await.expect("written");
+    let unreadable = DkimRefusal::Unreadable {
+        domain: domain(DOMAIN),
+        selector: "a_b".to_owned(),
+    };
+    assert_eq!(refused(server.make().await), unreadable);
+    assert_eq!(refused(server.rotate(AT).await), unreadable);
+    assert_eq!(refused(server.confirm(AT).await), unreadable);
+    assert_eq!(server.count("dkim_keys").await, 2);
+    let discarded = server.discard().await.expect("deleted");
+    assert_eq!(named_as(&discarded), FIRST[..1]);
+    assert_eq!(server.count("dkim_keys").await, 0);
+    server.make().await.expect("made");
+    server.confirm(AT).await.expect("confirmed");
+
+    let change = "UPDATE dkim_keys SET selector = 'a_b' WHERE type = 'rsa'";
+    server.store.tamper(GLOBAL, change).await.expect("written");
+    for name in ["s1", "a-b"] {
+        let imported = server.import(name, key(DkimKeyType::Rsa)).await;
+        assert_eq!(refused(imported), unreadable, "{name}");
+    }
+    server.stop().await;
+}
+
+/// The others are shown, and a rotation takes away those whose time is over with
+/// the rest.
+#[tokio::test]
+async fn a_key_that_cannot_be_read_hides_no_other() {
+    let site = Site::new("dkim-unread-beside");
+    let server = site.first_start().await;
+    server.make().await.expect("made");
+    server.confirm(AT).await.expect("confirmed");
+    server.rotate(AT).await.expect("rotated");
+    server.confirm(AT).await.expect("confirmed");
+    let change = "UPDATE dkim_keys SET selector = 'a_' || type WHERE state = 'retired'";
+    server.store.tamper(GLOBAL, change).await.expect("written");
+    let shown = server.shown(DOMAIN).await;
+    assert_eq!(named_as(&shown), SECOND);
+    server.rotate(AT + KEPT_MS + DAY_MS).await.expect("rotated");
+    let left = server.count("dkim_keys WHERE state = 'retired'").await;
+    assert_eq!(left, 0);
+    server.stop().await;
+}
+
+/// Another key under its name would have two records in one place.
+#[tokio::test]
+async fn the_name_of_a_key_that_cannot_be_read_stays_taken() {
+    let site = Site::new("dkim-unread-name");
+    let server = site.first_start().await;
+    server.make().await.expect("made");
+    server.confirm(AT).await.expect("confirmed");
+    let change = "UPDATE dkim_keys SET type = 'x' || type, selector = upper(selector)";
+    server.store.tamper(GLOBAL, change).await.expect("written");
+    let made = server.rotate(AT).await.expect("made");
+    assert_eq!(named_as(&made), SECOND);
+    server.stop().await;
 }

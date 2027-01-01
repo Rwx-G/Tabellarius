@@ -392,6 +392,7 @@ async fn what_the_server_checks_is_still_open_after_a_start() {
             effect: UnsignedEffect::Leaves,
             has_waiting: false,
         }),
+        AlertKind::DomainsUnsigned => Some(Alert::DomainsUnsigned { unnamed: 1 }),
     };
     let raised: Vec<Alert> = AlertKind::ALL.into_iter().filter_map(alert_of).collect();
     let site = Site::new();

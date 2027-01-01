@@ -99,10 +99,10 @@ context:
 
 ## Implementation Notes
 
-- **The types.** `release` builds an `Unsigned`, whose fields anybody may fill; the client sends an `Outgoing`, whose one field is private to `outbound::signing`. `Signer::finish` is the last call of `release`: it reads the text whole, as 5.4b did to look at its line ends, and takes what a signature covers in the same pass. 5.9b and 5.12 fill `Unsigned` before it. For several copies of one text, `Signer::sign` takes what was read once (`Covered`) and the head of each copy; a test signs three.
+- **The types.** `release` builds an `Unsigned`, whose fields anybody may fill; the client sends an `Outgoing`, whose one field is private to `outbound::signing`. `Signer::read` and `Signer::finish` are the last calls of `release`: the first reads the text whole, as 5.4b did to look at its line ends, and takes what a signature covers in the same pass; the second signs. 5.9b and 5.12 fill `Unsigned` before it. For several copies of one text, `Signer::read` is called once and `finish` for each; a test signs three.
 - **`mime::dkim`** reads the fields by pieces and keeps those of the two lists alone, in their relaxed form. `signatures_of` is the same signer without a store or a queue, for the fuzz target and the tests.
 - **`DkimKeys::signing`** tells a domain that is not hosted from one without a key and from one whose keys do not open, and says whether keys wait. A row this build refuses counts as a key that does not open, so the other key goes on signing.
-- **The alert** is raised and cleared through a map of what was last told of each domain, bounded by `DKIM_TOLD_DOMAINS_MAX`, so the sink is not called for each message. The job that keeps the DKIM keys looks again at the open alerts at the start, after each change of a key or of the Hosted domains, and at each interval.
+- **The alert** is raised and cleared through a map of what was last told of each domain, bounded by `DKIM_TOLD_DOMAINS_MAX`, so the sink is called once a minute for a domain at most, and not for each message. The job that keeps the DKIM keys looks again at the open alerts at the start, after each change of a key or of the Hosted domains, and at each interval.
 - **The deferral** is `OwnCause::DkimKeysUnusable`, code 16: story 5.6b takes 14 and 15.
 - **Memory.** `OUTBOUND_SIGNINGS_MAX` messages are read at once to be signed, and the others wait. `OUTBOUND_TRANSACTIONS_BYTES` counts them, the keys of one domain for each, and the signatures each attempt holds. The peak of the budget still holds by its own assertion; `tests/signing_memory.rs` measures the signer.
 - **The metric** is `tabellarius_outbound_signatures_total{outcome}`, for the mail the server vouches for. It counts at each attempt. A deferral for want of a key is counted with the other deferrals, under `dkim_keys_unusable`.
@@ -113,16 +113,31 @@ context:
 - **Each signature covers half of `SIGNED_HEADER_BYTES_MAX` at most** (`SIGNED_FIELDS_BYTES_MAX`), where the spec has the whole. The verifier adds up what all the signatures of a message cover, so two that cover more than half each would not be checked. The header limit of 5.3 has to stay under this one.
 - **A signature longer than `DKIM_SIGNATURE_MAX_BYTES` is not made.** The fields of the two lists may be there thousands of times, and `h=` names each. Such a message leaves unsigned and is counted, as one that is too large.
 - **Two faults of the fork were fixed**, which the spec did not foresee: a field with blanks before its colon was taken for absent, which fails what we sign and lets a second `From` written so pass beside a signed one; and a form feed counted as a blank. Both are in the README of the fork.
+- **By addition, decided by the coordinator after the review: one key of two that cannot be used raises the alert.** The spec has mail leave with the other signature and says nothing of an alert. It still leaves so, but receivers that do not verify Ed25519 find none, so `domain-unsigned` tells of it (`UnsignedEffect::LacksOne`) until both keys open or others took their place. A key of a type this build does not know counts as missing only while not every type it knows signs, or `rotate` and `confirm` could not end the alert.
+- **By addition: an alert for 64 domains, and one for the others** (`DKIM_ALERTS_MAX`, `domains-unsigned`), where the spec has one for each domain. Otherwise they take the room of every other alert. What was told is told again after a minute of mail (`DKIM_TOLD_AGAIN`), since a sink without room does not say so.
 - **A header with a line that is no field** is signed as it is, and readers disagree on where such a header ends. The target passes over it; 5.3 refuses such a message.
 
 ## Review Triage Log
+
+Independent review of 2027-01-01. It found no defect in the signature.
+
+| # | Finding | Verdict | What is done |
+|---|---|---|---|
+| 1 | The e2e harness reads an empty name in what `dkim show` prints, and publishes at the root | patch, high | The reader of the lines is a function of its own, with a unit test on the real report |
+| 2 | `domain-unsigned` can take every slot of the alerts, and a raise the sink refused is remembered as told | patch | 64 domains by name, the others counted in `domains-unsigned`, the sum in the const assertion. Told again after a minute |
+| 3 | One signing key of two that does not open tells nobody | patch | Alert, see Spec Change Log |
+| 4 | `covers` counts fields by their exact name, so a signed `From :` proves nobody | patch | It asks the verifier's own rule, `dkim::verify::is_name_of` of the fork. An unsigned second one is still caught |
+| 5 | `key_memory.rs` measures within the error of its count, and passes on 0 | patch | Another process stores the keys of 1,000 domains, so that none of their room is in the heap, and the one that measures has one processor, whose count is off by two hundred KB at most. With the keys held open it has to exceed the same bound, which is now 6 KiB: the former one let keys pass that were all open |
+| 6 | The command the alert names fails on the row this build refuses | patch | Every command passes over such a row. Its selector stays taken. `confirm` retires it with those of its type, `rotate` prunes it, `discard` deletes it, and the log names each. One that waits stops the others with `Unreadable`, which names `discard` |
+| 7 | A header of thousands of short fields takes more than its memory, and is signed before it is refused | patch | The names are added up first, in one bounded text. `fuzz/tests/signing_memory.rs` counts each allocation |
+| 8 | `Outgoing::unsigned` lets a later step pass the signer, and each call of `finish` reads the text | patch | It is gone: whoever wants an `Outgoing`, the tests and the fuzz target too, has it from `Signer::finish`, after saying what the origin of the text is. `Signer::read` reads once, and `finish` signs each copy of it |
 
 ## Design Notes
 
 - **Why a signer of our own.** That of the fork reads the clock, hashes the body for each key and cannot seal a field that is present. Above all, the fork would check its own canonicalisation. Ours is small, needs no new edge, and leaves the fork as a real second opinion.
 - **Why seal so few fields.** Sealing `List-` fields or `Sender` breaks each message a mailing list passes on without touching its text.
 - **With 5.4b:** it converts nothing for a server that lacks `8BITMIME`, so one signed form serves every server of an attempt. A deferral for want of a key goes through `finish` with a cause of our own, and has no attempt row.
-- **For 5.9b and 5.12:** they fill their steps before the signature. The two headers of RFC 8058 are in the lists already; 5.12 tests that both signatures cover them.
+- **For 5.9b and 5.12:** they fill their steps before the signature. With one message for each recipient, `Signer::read` comes once for the release and `finish` for each message: the headers that differ go in the head of the message, not in its text. The two headers of RFC 8058 are in the lists already; 5.12 tests that both signatures cover them.
 - **For epic 9:** the ARC seal reuses the canonicalisation and the handle.
 
 ## Verification

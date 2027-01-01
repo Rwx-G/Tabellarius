@@ -17,9 +17,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use peers::{
-    CONNECT, END, Gate, LIFE, MAIL_HOST, Net, Peer, Say, Stage, Tls, address, message, name, reply,
-    works,
+    CONNECT, END, Gate, LIFE, MAIL_HOST, Net, Peer, Say, Stage, Tls, address, message, name,
+    nobody_signs, reply, works,
 };
+use tabellarius_delivery::OutgoingOrigin;
 use tabellarius_dns::{Absence, Answer as Dns, Found};
 use tabellarius_queue::{
     Answer, AnsweredCommand, DeliveryRecord, DeliveryStatus, Downgrade, Notify, OriginalRecipient,
@@ -45,6 +46,18 @@ use tabellarius_types::{Clock, SystemClock};
 const TEXT: &str = "Subject: hello\r\n\r\nhello\r\n";
 /// What a server of today offers, but for TLS.
 const MODERN: &[&str] = &["PIPELINING", "SIZE 50000000", "8BITMIME", "SMTPUTF8", "DSN"];
+
+/// `message` as it leaves, when it is passed on for somebody else.
+async fn passed_on<'a>(stage: &Stage, message: Unsigned<'a>) -> Outgoing<'a> {
+    let (signer, store) = (nobody_signs(), &stage.scratch.store);
+    let origin = OutgoingOrigin::AliasForward;
+    let read = signer.read(store, message.text.clone(), origin).await;
+    let read = read.expect("lines");
+    let finished = signer.finish(store, message, &read, 0).await;
+    let (outgoing, signatures) = finished.expect("nothing is asked of a key");
+    assert_eq!(signatures, None);
+    outgoing
+}
 
 /// The answer that decided over the last try.
 fn answer(record: &DeliveryRecord) -> Answer {
@@ -1476,7 +1489,7 @@ async fn a_server_that_cannot_get_rid_of_its_replies_has_the_commands_in_parts()
         notify: None,
         original: Some(&long),
     });
-    let message = Outgoing::unsigned(Unsigned {
+    let message = Unsigned {
         return_path: None,
         recipients: receivers.collect(),
         head: Vec::new(),
@@ -1485,7 +1498,8 @@ async fn a_server_that_cannot_get_rid_of_its_replies_has_the_commands_in_parts()
         has_utf8_header: false,
         returned: None,
         id: None,
-    });
+    };
+    let message = passed_on(&stage, message).await;
     let peer = Peer::new(MODERN).but(|line| {
         let is_recipient = line.starts_with("RCPT");
         is_recipient.then(|| Say::Reply(format!("250 {}", "a".repeat(500))))
@@ -1548,7 +1562,7 @@ async fn each_command_can_fail_in_each_way() {
         notify: None,
         original: None,
     };
-    let message = Outgoing::unsigned(Unsigned {
+    let message = Unsigned {
         return_path: None,
         recipients: vec![receiver("a@example.net"), receiver("b@example.net")],
         head: Vec::new(),
@@ -1557,7 +1571,8 @@ async fn each_command_can_fail_in_each_way() {
         has_utf8_header: false,
         returned: None,
         id: None,
-    });
+    };
+    let message = passed_on(&stage, message).await;
     // Nothing waits for the store any more.
     tokio::time::pause();
     for offers in [&[][..], &["PIPELINING"]] {

@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::num::NonZeroU64;
 
+use tabellarius_admin::{DkimKeyView, DkimRecordView};
 use tabellarius_queue::{
     Answer, AppliedPolicy, DeliveryRecord, DeliveryStatus, Envelope, Findings, OutboundMessage,
     OutboundRecipient, Protection, Recipient, Route, Source, TlsRequirement, attempts,
@@ -13,13 +14,15 @@ use tabellarius_queue::{
 };
 use tabellarius_store::DatabaseName;
 use tabellarius_types::clock::DAY_MS;
-use tabellarius_types::dkim::DkimKeyType;
+use tabellarius_types::dkim::{DkimKeyType, DkimRecord, Selector};
+use tabellarius_types::host::DomainName;
 use tabellarius_types::id::{DeliveryId, SendingIdentityId};
 use tabellarius_types::limits::OUTBOUND_RETRY_PAUSES;
 
 use super::super::inbound::mail_in;
 use super::super::submission::{self, Desk};
 use super::*;
+use crate::admin_client::DkimKeyReport;
 
 /// The logs of the two mail servers of the harness.
 const LOG: &str = "TABELLARIUS_E2E_PEER_LOG";
@@ -223,23 +226,55 @@ fn mail_leaves_over_tls_and_without_and_each_recipient_has_its_answer() {
     }
 }
 
+/// The name and the strings of each record in what the command shows of keys.
+fn zone_records(shown: &str) -> Vec<(&str, Vec<&str>)> {
+    let lines = shown.lines().filter_map(|line| {
+        let line = line.trim_start().strip_prefix("zone ")?.trim_start();
+        let (name, strings) = line.split_once(' ')?;
+        let strings = strings.split('"').skip(1).step_by(2);
+        Some((name.trim_end_matches('.'), strings.collect()))
+    });
+    lines.collect()
+}
+
+/// The harness has the records the command shows, and not those of its root.
+#[test]
+fn the_records_are_found_in_what_the_command_shows() {
+    let selector = Selector::parse("s1").expect("a selector");
+    let domain = DomainName::parse(AUTHOR_DOMAIN).expect("a name");
+    let text = format!("v=DKIM1; k=rsa; p={}", "a".repeat(400));
+    let record = DkimRecord::new(&selector, &domain, text).expect("short");
+    let view = DkimKeyView {
+        selector: selector.to_string(),
+        key_type: DkimKeyType::Rsa.to_string(),
+        bits: 2_048,
+        state: "waiting".to_owned(),
+        usable: true,
+        created_at_unix_ms: 0,
+        record_until_unix_ms: None,
+        record: DkimRecordView {
+            name: record.name().to_owned(),
+            strings: Vec::new(),
+            value: record.value().to_owned(),
+            line: record.line(),
+        },
+    };
+    let shown = DkimKeyReport(&[view]).to_string();
+    let strings: Vec<&str> = record.strings().into_iter().collect();
+    assert!(strings.len() > 1, "{shown}");
+    assert_eq!(zone_records(&shown), [(record.name(), strings)], "{shown}");
+}
+
 /// Publishes the records of the keys of [`AUTHOR_DOMAIN`] as the command shows
 /// them for a zone.
 fn publish_its_keys(site: &Site) {
     let shown = site.administer(&["dkim", "show", AUTHOR_DOMAIN]);
-    let lines = shown.lines().filter_map(|line| {
-        let (name, strings) = line.trim_start().strip_prefix("zone ")?.split_once(" ")?;
-        Some((
-            name.trim_end_matches('.'),
-            strings.split('"').skip(1).step_by(2),
-        ))
-    });
     let mut published = 0;
-    for (name, strings) in lines {
+    for (name, strings) in zone_records(&shown) {
         for server in ITS_NAMESERVERS {
             let status = std::process::Command::new("perl")
                 .args(["/sut/publish.pl", server, AUTHOR_DOMAIN, name])
-                .args(strings.clone())
+                .args(&strings)
                 .status();
             assert!(status.expect("perl runs").success(), "{name} at {server}");
         }

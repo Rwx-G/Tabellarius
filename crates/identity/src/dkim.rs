@@ -26,6 +26,8 @@ use crate::{
 
 /// The state of a key that signs, as the table has it.
 const SIGNING: &str = "signing";
+/// That of a retired one.
+const RETIRED: &str = "retired";
 
 const RECORD_KEPT_MS: i64 = DKIM_RETIRED_RECORD_KEPT.as_millis() as i64;
 
@@ -81,8 +83,15 @@ pub enum DkimSigning {
         /// Whether others wait for their records.
         has_waiting: bool,
     },
-    /// These keys, one of a type at most. Those that do not open are left out.
+    /// These keys, one of a type at most.
     With(Arc<[DkimSigner]>),
+    /// The same, without another one that is to sign and cannot be used.
+    Partly {
+        /// The keys.
+        signers: Arc<[DkimSigner]>,
+        /// Whether others wait for their records.
+        has_waiting: bool,
+    },
 }
 
 /// The keys of a domain that wait, each with what tells whether its record is
@@ -125,6 +134,88 @@ type Columns = (
     Option<Vec<u8>>,
 );
 
+/// A row this build cannot read: an earlier or a later one may.
+struct UnreadRow {
+    selector: String,
+    key_type: String,
+    state: String,
+    retired_at_unix_ms: Option<i64>,
+}
+
+/// The keys of a domain, in the order they were made in. Those that cannot be
+/// read keep no command from the others, and no key that cannot be read goes
+/// unless the log says so.
+struct Rows {
+    read: Vec<Row>,
+    unread: Vec<UnreadRow>,
+}
+
+impl Rows {
+    fn of(columns: Vec<Columns>) -> Self {
+        let (mut read, mut unread) = (Vec::new(), Vec::new());
+        for columns in columns {
+            let of_unread = UnreadRow {
+                selector: columns.1.clone(),
+                key_type: columns.2.clone(),
+                state: columns.5.clone(),
+                retired_at_unix_ms: columns.7,
+            };
+            match Row::of(columns) {
+                Ok(row) => read.push(row),
+                Err(error) => {
+                    tracing::error!("{error}: it is passed over");
+                    unread.push(of_unread);
+                }
+            }
+        }
+        Self { read, unread }
+    }
+
+    fn unread_in(&self, state: DkimKeyState) -> impl Iterator<Item = &UnreadRow> {
+        let unread = self.unread.iter();
+        unread.filter(move |row| row.state == state.name())
+    }
+
+    /// Refuses when a key of `domain` that waits cannot be read: it cannot be had
+    /// sign, and those that wait sign together.
+    fn check_waiting(&self, domain: &DomainName) -> Result<(), DkimRefusal> {
+        let first = self.unread_in(DkimKeyState::Waiting).next();
+        first.map_or(Ok(()), |row| {
+            Err(DkimRefusal::Unreadable {
+                domain: domain.clone(),
+                selector: row.selector.clone(),
+            })
+        })
+    }
+
+    fn has_selector(&self, selector: &Selector) -> bool {
+        let is_it = |row: &UnreadRow| row.selector.eq_ignore_ascii_case(selector.as_str());
+        self.read.iter().any(|row| row.selector == *selector) || self.unread.iter().any(is_it)
+    }
+
+    /// Whether a key that is to sign does not, when those of `types` do. One
+    /// whose type this build does not know is not missed beside one of each type
+    /// it knows.
+    fn lacks_a_signer(&self, types: &[DkimKeyType]) -> bool {
+        let signing = self.read.iter();
+        let mut signing = signing.filter(|row| row.state == DkimKeyState::Signing);
+        signing.any(|row| !types.contains(&row.key_type()))
+            || self.unread_in(DkimKeyState::Signing).any(|row| {
+                match DkimKeyType::from_name(&row.key_type) {
+                    Ok(key_type) => !types.contains(&key_type),
+                    Err(_) => types.len() < DkimKeyType::ALL.len(),
+                }
+            })
+    }
+}
+
+/// Says that keys nobody could read, those of `selectors`, were given up.
+fn log_unread_gone(domain: &DomainName, selectors: &[String], what: &str) {
+    for selector in selectors {
+        tracing::warn!(%domain, ?selector, "a DKIM key that cannot be read was {what}");
+    }
+}
+
 impl Row {
     fn of(columns: Columns) -> Result<Self, ChangeError> {
         let (domain, selector, key_type, bits, public_key, state, created_at, retired_at, sealed) =
@@ -135,7 +226,7 @@ impl Row {
         let state = match (state.as_str(), retired_at) {
             ("waiting", None) => DkimKeyState::Waiting,
             (SIGNING, None) => DkimKeyState::Signing,
-            ("retired", Some(at)) => DkimKeyState::Retired {
+            (RETIRED, Some(at)) => DkimKeyState::Retired {
                 record_until_unix_ms: at.saturating_add(RECORD_KEPT_MS),
             },
             _ => return Err(refused(format!("`{state}` is none of its states"))),
@@ -296,8 +387,9 @@ impl DkimKeys {
         self.change(async move |state| {
             let _turn = state.turn().await;
             let (id, rows) = keys_of(&store, &domain).await?;
+            rows.check_waiting(&domain)?;
             let has = |key_type| {
-                let mut rows = rows.iter();
+                let mut rows = rows.read.iter();
                 rows.any(|row| row.key_type() == key_type && !row.is_retired())
             };
             let missing = DkimKeyType::ALL.into_iter().filter(|it| !has(*it));
@@ -328,30 +420,46 @@ impl DkimKeys {
         self.change(async move |state| {
             let _turn = state.turn().await;
             let (id, mut rows) = keys_of(&store, &domain).await?;
-            if rows.iter().any(|row| row.state == DkimKeyState::Waiting) {
+            rows.check_waiting(&domain)?;
+            let waits = |row: &Row| row.state == DkimKeyState::Waiting;
+            if rows.read.iter().any(waits) {
                 return Err(DkimRefusal::Waits { domain }.into());
             }
-            let count = rows.len();
-            rows.retain(|row| {
+            let count = rows.read.len();
+            rows.read.retain(|row| {
                 !matches!(row.state, DkimKeyState::Retired { record_until_unix_ms }
                     if record_until_unix_ms < at_unix_ms)
             });
+            let retired_before_unix_ms = at_unix_ms.saturating_sub(RECORD_KEPT_MS);
             let prune = IdentityOp::PruneDkimKeys(PruneDkimKeys {
                 domain: id,
-                retired_before_unix_ms: at_unix_ms.saturating_sub(RECORD_KEPT_MS),
+                retired_before_unix_ms,
             });
-            let before = if rows.len() < count {
+            let pruned: Vec<String> = rows
+                .unread
+                .iter()
+                .filter(|row| {
+                    let is_before = |at| at < retired_before_unix_ms;
+                    row.state == RETIRED && row.retired_at_unix_ms.is_some_and(is_before)
+                })
+                .map(|row| row.selector.clone())
+                .collect();
+            let before = if rows.read.len() < count || !pruned.is_empty() {
                 vec![prune]
             } else {
                 Vec::new()
             };
-            check_room(&domain, &rows, 0)?;
+            // Those the new ones take the place of are retired with the others.
+            let unread = rows.unread_in(DkimKeyState::Signing).count();
+            check_room(&domain, &rows.read, unread)?;
             let all = DkimKeyType::ALL.into();
             let by = By { actor, at_unix_ms };
             let new = make(&store, &domain, id, &rows, all, at_unix_ms).await?;
             let keys = named(&new.shown);
-            new.commit(&store, by, before, Action::DkimKeysRotate { keys })
-                .await
+            let action = Action::DkimKeysRotate { keys };
+            let shown = new.commit(&store, by, before, action).await?;
+            log_unread_gone(&domain, &pruned, "deleted, long retired");
+            Ok(shown)
         })
         .await
     }
@@ -362,7 +470,9 @@ impl DkimKeys {
         store: &Arc<Store>,
         domain: DomainName,
     ) -> Result<WaitingKeys, ChangeError> {
-        let (_, mut rows) = keys_of(store, &domain).await?;
+        let (_, rows) = keys_of(store, &domain).await?;
+        rows.check_waiting(&domain)?;
+        let mut rows = rows.read;
         rows.retain(|row| row.state == DkimKeyState::Waiting);
         if rows.is_empty() {
             return Err(DkimRefusal::NoneWaits { domain }.into());
@@ -398,7 +508,13 @@ impl DkimKeys {
             let _turn = state.turn().await;
             let WaitingKeys { domain, keys } = waiting;
             let (id, rows) = keys_of(&store, &domain).await?;
+            rows.check_waiting(&domain)?;
+            let signing = rows.unread_in(DkimKeyState::Signing);
+            let unread: Vec<(String, String)> = signing
+                .map(|row| (row.key_type.clone(), row.selector.clone()))
+                .collect();
             let (now, others): (Vec<Row>, Vec<Row>) = rows
+                .read
                 .into_iter()
                 .partition(|row| row.state == DkimKeyState::Waiting);
             let is_one = |row: &Row| {
@@ -437,13 +553,21 @@ impl DkimKeys {
                 is_checked,
             };
             commit(&store, By { actor, at_unix_ms }, [op], action, &domain).await?;
+            let is_replaced =
+                |key_type: &str| sign.iter().any(|key| key.key_type.name() == key_type);
+            let unread = unread
+                .into_iter()
+                .filter(|(key_type, _)| is_replaced(key_type));
+            let unread: Vec<String> = unread.map(|(_, selector)| selector).collect();
+            log_unread_gone(&domain, &unread, "retired, and its private key deleted");
             sign.append(&mut retired);
             Ok(sign)
         })
         .await
     }
 
-    /// Deletes the keys of `domain` that wait, and gives them.
+    /// Deletes the keys of `domain` that wait, and gives those that could be
+    /// read; the log names the others.
     pub async fn discard(
         &self,
         store: &Arc<Store>,
@@ -454,20 +578,25 @@ impl DkimKeys {
         let store = Arc::clone(store);
         self.change(async move |state| {
             let _turn = state.turn().await;
-            let (id, mut rows) = keys_of(&store, &domain).await?;
+            let (id, rows) = keys_of(&store, &domain).await?;
+            let unread = rows.unread_in(DkimKeyState::Waiting);
+            let unread: Vec<String> = unread.map(|row| row.selector.clone()).collect();
+            let mut rows = rows.read;
             rows.retain(|row| row.state == DkimKeyState::Waiting);
             let keys: Result<Vec<DkimKeyShown>, ChangeError> =
                 rows.iter().map(|row| row.shown(&domain, false)).collect();
             let keys = keys?;
-            if keys.is_empty() {
+            if keys.is_empty() && unread.is_empty() {
                 return Err(DkimRefusal::NoneWaits { domain }.into());
             }
+            let of_read = keys.iter().map(|key| key.selector.to_string());
             let op = IdentityOp::DiscardDkimKeys(DiscardDkimKeys {
                 domain: id,
-                selectors: selectors(&keys),
+                selectors: of_read.chain(unread.iter().cloned()).collect(),
             });
             let action = Action::DkimKeysDiscard { keys: named(&keys) };
             commit(&store, By { actor, at_unix_ms }, [op], action, &domain).await?;
+            log_unread_gone(&domain, &unread, "deleted");
             Ok(keys)
         })
         .await
@@ -489,16 +618,23 @@ impl DkimKeys {
         self.change(async move |state| {
             let _turn = state.turn().await;
             let (id, rows) = keys_of(&store, &domain).await?;
-            if let Some(row) = rows.iter().find(|row| row.selector == selector) {
+            if let Some(row) = rows.read.iter().find(|row| row.selector == selector) {
                 if row.public_key == *key.public_key() {
                     return Ok(Changed::AsItWas);
                 }
                 return Err(DkimRefusal::SelectorTaken { domain, selector }.into());
             }
             let key_type = key.key_type();
+            let mut unread = rows.unread_in(DkimKeyState::Signing);
+            let signs_unread = unread.find(|row| row.key_type == key_type.name());
+            if signs_unread.is_some() || rows.has_selector(&selector) {
+                let selector =
+                    signs_unread.map_or(selector.to_string(), |row| row.selector.clone());
+                return Err(DkimRefusal::Unreadable { domain, selector }.into());
+            }
             let signs =
                 |row: &&Row| row.state == DkimKeyState::Signing && row.key_type() == key_type;
-            if let Some(row) = rows.iter().find(signs) {
+            if let Some(row) = rows.read.iter().find(signs) {
                 let selector = row.selector.clone();
                 return Err(DkimRefusal::Signs {
                     domain,
@@ -508,7 +644,7 @@ impl DkimKeys {
                 .into());
             }
             selector.record_name(&domain).map_err(DkimRefusal::from)?;
-            check_room(&domain, &rows, 1)?;
+            check_room(&domain, &rows.read, 1)?;
             let op = IdentityOp::ImportDkimKey(AddDkimKeys {
                 domain: id,
                 keys: vec![stored(&store, id, selector.clone(), &key)?],
@@ -524,14 +660,14 @@ impl DkimKeys {
     }
 
     /// The keys of each of `domains`, in the order they were made in; a domain
-    /// that is not hosted has no entry.
+    /// that is not hosted has no entry. The log names those that cannot be read.
     pub async fn shown(
         &self,
         store: &Arc<Store>,
         domains: Vec<DomainName>,
     ) -> Result<BTreeMap<DomainName, Vec<DkimKeyShown>>, ChangeError> {
         let ids = hosted_ids(store, domains).await?;
-        let rows = rows_of(store, ids.values().copied().collect()).await?;
+        let rows = rows_of(store, ids.values().copied().collect()).await?.read;
         let names: BTreeMap<DomainId, &DomainName> =
             ids.iter().map(|(name, id)| (*id, name)).collect();
         let mut shown: BTreeMap<DomainName, Vec<DkimKeyShown>> =
@@ -565,30 +701,33 @@ impl DkimKeys {
         let Some(id) = id_of_hosted(store, domain).await? else {
             return Ok(DkimSigning::NotHosted);
         };
-        let (mut rows, mut is_one_refused, mut has_waiting) = (Vec::new(), false, false);
-        for columns in columns_of(store, [id].into()).await? {
-            let signs = columns.5 == SIGNING;
-            match Row::of(columns) {
-                Ok(row) if signs => rows.push(row),
-                Ok(row) => has_waiting |= row.state == DkimKeyState::Waiting,
-                // As a key that does not open: the others sign without it.
-                Err(error) => {
-                    tracing::error!("a stored DKIM key does not sign: {error}");
-                    is_one_refused |= signs;
-                }
-            }
-        }
-        if rows.is_empty() && !is_one_refused {
+        let mut rows = rows_of(store, [id].into()).await?;
+        let has_waiting = rows
+            .read
+            .iter()
+            .any(|row| row.state == DkimKeyState::Waiting);
+        rows.read.retain(|row| row.state == DkimKeyState::Signing);
+        // One that cannot be read is as one that does not open.
+        if rows.read.is_empty() && rows.unread_in(DkimKeyState::Signing).next().is_none() {
             return Ok(DkimSigning::NoKey { has_waiting });
         }
-        let opened = opened(store, rows, |key| key).await?.into_iter();
-        let signers = opened.filter_map(|(row, key)| {
-            let selector = row.selector;
-            key.map(|key| DkimSigner { selector, key })
-        });
-        let signers: Arc<[DkimSigner]> = signers.collect();
+        let mut signers = Vec::new();
+        let read = std::mem::take(&mut rows.read);
+        for (row, key) in opened(store, read, |key| key).await? {
+            let selector = row.selector.clone();
+            signers.extend(key.map(|key| DkimSigner { selector, key }));
+            rows.read.push(row);
+        }
+        let types: Vec<DkimKeyType> = signers.iter().map(|it| it.key.key_type()).collect();
+        let is_one_lacking = rows.lacks_a_signer(&types);
+        let signers: Arc<[DkimSigner]> = signers.into();
         let signing = if signers.is_empty() {
             DkimSigning::NoneOpens { has_waiting }
+        } else if is_one_lacking {
+            DkimSigning::Partly {
+                signers,
+                has_waiting,
+            }
         } else {
             DkimSigning::With(signers)
         };
@@ -714,7 +853,7 @@ async fn id_of_hosted(store: &Store, domain: &DomainName) -> Result<Option<Domai
 }
 
 /// The id of `domain` and its keys, or the refusal when it is not hosted.
-async fn keys_of(store: &Store, domain: &DomainName) -> Result<(DomainId, Vec<Row>), ChangeError> {
+async fn keys_of(store: &Store, domain: &DomainName) -> Result<(DomainId, Rows), ChangeError> {
     let Some(id) = id_of_hosted(store, domain).await? else {
         let domain = domain.clone();
         return Err(DkimRefusal::NotHosted { domain }.into());
@@ -723,17 +862,8 @@ async fn keys_of(store: &Store, domain: &DomainName) -> Result<(DomainId, Vec<Ro
 }
 
 /// The keys of `domains`, in the order they were made in.
-async fn rows_of(store: &Store, domains: BTreeSet<DomainId>) -> Result<Vec<Row>, ChangeError> {
-    let columns = columns_of(store, domains).await?;
-    columns.into_iter().map(Row::of).collect()
-}
-
-/// The same, each as SQLite has it.
-async fn columns_of(
-    store: &Store,
-    domains: BTreeSet<DomainId>,
-) -> Result<Vec<Columns>, StoreError> {
-    store
+async fn rows_of(store: &Store, domains: BTreeSet<DomainId>) -> Result<Rows, StoreError> {
+    let columns = store
         .read(DatabaseName::Global, move |connection| {
             let sql = format!("{SELECT} WHERE domain = ?1 ORDER BY created_at, type, selector");
             let mut statement = connection.prepare(&sql)?;
@@ -745,7 +875,8 @@ async fn columns_of(
             }
             Ok(columns)
         })
-        .await
+        .await?;
+    Ok(Rows::of(columns))
 }
 
 /// The first key after the domain and the selector `after` that is sealed under
@@ -842,14 +973,13 @@ async fn make(
     store: &Arc<Store>,
     domain: &DomainName,
     id: DomainId,
-    rows: &[Row],
+    rows: &Rows,
     types: Vec<DkimKeyType>,
     at_unix_ms: i64,
 ) -> Result<NewKeys, ChangeError> {
     let mut selectors = Vec::new();
     for &key_type in &types {
-        let is_taken = |selector: &Selector| rows.iter().any(|row| row.selector == *selector);
-        let selector = Selector::of_day(at_unix_ms, key_type, is_taken);
+        let selector = Selector::of_day(at_unix_ms, key_type, |it| rows.has_selector(it));
         selector.record_name(domain).map_err(DkimRefusal::from)?;
         selectors.push(selector);
     }

@@ -106,6 +106,14 @@ impl Hosted {
         confirmed.await.expect("confirmed");
     }
 
+    /// Deletes those that wait.
+    pub async fn discard(&self, domain: &str) {
+        let gone = self
+            .keys
+            .discard(&self.store, actor(), MADE_AT, name(domain));
+        gone.await.expect("deleted");
+    }
+
     /// Hosts `domain` with a key of each type that signs.
     pub async fn with_keys(&self, domain: &str) {
         self.host(domain).await;
@@ -124,9 +132,17 @@ impl Hosted {
     /// What `domain` signs with now.
     pub async fn signers(&self, domain: &str) -> Arc<[DkimSigner]> {
         match self.keys.signing(&self.store, &name(domain)).await {
-            Ok(DkimSigning::With(signers)) => signers,
+            Ok(DkimSigning::With(signers) | DkimSigning::Partly { signers, .. }) => signers,
             _ => panic!("{domain} has keys that sign"),
         }
+    }
+
+    /// Has every selector be none this build reads.
+    pub async fn make_unreadable(&mut self) {
+        let change = "UPDATE dkim_keys SET selector = 'a_' || selector";
+        let changed = self.store.tamper(DatabaseName::Global, change).await;
+        changed.expect("written");
+        self.keys = Arc::default();
     }
 
     /// Damages the sealed keys of `key_type`, every one without, and has them

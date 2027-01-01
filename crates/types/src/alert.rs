@@ -193,7 +193,8 @@ pub enum Alert {
         /// When the oldest thing was done that it did not read, UTC Unix milliseconds.
         since_unix_ms: i64,
     },
-    /// No DKIM key signs the mail of a Hosted domain.
+    /// The mail of a Hosted domain lacks the signature of one of its DKIM keys, or
+    /// every one.
     DomainUnsigned {
         /// The domain.
         domain: DomainName,
@@ -202,13 +203,20 @@ pub enum Alert {
         /// Whether keys of it wait for their records.
         has_waiting: bool,
     },
+    /// More domains are in that state than have an alert each.
+    DomainsUnsigned {
+        /// How many more.
+        unnamed: usize,
+    },
 }
 
-/// What becomes of the mail of a domain no DKIM key signs for.
+/// What becomes of the mail of a domain whose DKIM keys do not all sign.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnsignedEffect {
     /// It leaves without a signature: the domain has no key that signs.
     Leaves,
+    /// It leaves with the signature of the other key: one cannot be used.
+    LacksOne,
     /// It waits: none of the keys that sign can be used.
     Waits,
 }
@@ -279,6 +287,7 @@ impl Alert {
             Alert::SpamRestart { at_unix_ms } => AlertKey::spam_restart(*at_unix_ms),
             Alert::SpamNotLearning { .. } => AlertKey::spam_learning(),
             Alert::DomainUnsigned { domain, .. } => AlertKey::domain_unsigned(domain),
+            Alert::DomainsUnsigned { .. } => AlertKey::domains_unsigned(),
         }
     }
 
@@ -306,7 +315,8 @@ impl Alert {
             | Alert::ShadowEndsSoon { .. }
             | Alert::SpamLayerPanics { .. }
             | Alert::SpamRestart { .. }
-            | Alert::SpamNotLearning { .. } => false,
+            | Alert::SpamNotLearning { .. }
+            | Alert::DomainsUnsigned { .. } => false,
         }
     }
 }
@@ -495,6 +505,10 @@ impl fmt::Display for Alert {
                         "leaves without a DKIM signature, for the domain has no key that signs",
                         "`tabellarius admin dkim create` makes its keys",
                     ),
+                    UnsignedEffect::LacksOne => (
+                        "lacks a DKIM signature, for one of its keys cannot be used: the log of the server says why",
+                        "`tabellarius admin dkim rotate` makes others",
+                    ),
                     UnsignedEffect::Waits => (
                         "waits in the queue, for none of the DKIM keys that sign it can be used: the log of the server says why",
                         "`tabellarius admin dkim rotate` makes others",
@@ -507,6 +521,10 @@ impl fmt::Display for Alert {
                 };
                 write!(formatter, "the mail of {domain} {told}. {to_do}")
             }
+            Alert::DomainsUnsigned { unnamed } => write!(
+                formatter,
+                "the mail of other domains lacks a DKIM signature too, {unnamed} when this was found: each has an alert of its own once there is room. `tabellarius admin dkim show` lists the keys of every domain"
+            ),
         }
     }
 }
@@ -557,11 +575,13 @@ pub enum AlertKind {
     SpamLearning,
     /// [`Alert::DomainUnsigned`].
     DomainUnsigned,
+    /// [`Alert::DomainsUnsigned`].
+    DomainsUnsigned,
 }
 
 impl AlertKind {
     /// Every kind.
-    pub const ALL: [AlertKind; 19] = [
+    pub const ALL: [AlertKind; 20] = [
         AlertKind::OpLogGrowth,
         AlertKind::ConsumerLag,
         AlertKind::IntentOpen,
@@ -581,6 +601,7 @@ impl AlertKind {
         AlertKind::SpamRestart,
         AlertKind::SpamLearning,
         AlertKind::DomainUnsigned,
+        AlertKind::DomainsUnsigned,
     ];
 
     /// The stored name, never changed once an alert may carry it.
@@ -605,6 +626,7 @@ impl AlertKind {
             AlertKind::SpamRestart => "spam-restart",
             AlertKind::SpamLearning => "spam-learning",
             AlertKind::DomainUnsigned => "domain-unsigned",
+            AlertKind::DomainsUnsigned => "domains-unsigned",
         }
     }
 
@@ -768,6 +790,11 @@ impl AlertKey {
     pub fn unsigned_domain(&self) -> Option<DomainName> {
         let is_one = self.kind == AlertKind::DomainUnsigned;
         is_one.then(|| DomainName::parse(&self.subject).ok())?
+    }
+
+    /// The domains that lack a signature, past those named.
+    pub fn domains_unsigned() -> Self {
+        Self::new(AlertKind::DomainsUnsigned, "")
     }
 
     /// The key of [`Alert::SpamLayerPanics`] for `layer`.
@@ -1031,9 +1058,12 @@ mod tests {
             has_waiting,
         };
         let (leaves, waits) = (UnsignedEffect::Leaves, UnsignedEffect::Waits);
+        let lacks_one = UnsignedEffect::LacksOne;
         for (effect, has_waiting, command) in [
             (leaves, false, "create"),
             (leaves, true, "confirm"),
+            (lacks_one, false, "rotate"),
+            (lacks_one, true, "confirm"),
             (waits, false, "rotate"),
             (waits, true, "confirm"),
         ] {

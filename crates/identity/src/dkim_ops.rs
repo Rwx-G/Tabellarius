@@ -118,6 +118,16 @@ pub enum DkimRefusal {
         /// Its selector.
         selector: Selector,
     },
+    /// A key that is in the way cannot be read by this build.
+    #[error(
+        "the DKIM key {selector:?} of {domain} cannot be read by this server, and the log says why: if it waits for its record, `discard` deletes it; if it signs, `rotate` and `confirm` replace it"
+    )]
+    Unreadable {
+        /// The domain.
+        domain: DomainName,
+        /// Its selector, as it is stored.
+        selector: String,
+    },
     /// The DNS has no room for the record.
     #[error(transparent)]
     NameTooLong(#[from] RecordNameTooLong),
@@ -197,8 +207,9 @@ pub struct ConfirmDkimKeys {
 pub struct DiscardDkimKeys {
     /// The domain.
     pub domain: DomainId,
-    /// The selectors of all its keys that wait.
-    pub selectors: Vec<Selector>,
+    /// The selectors of all its keys that wait, as they are stored: also those
+    /// that are none for this build.
+    pub selectors: Vec<String>,
 }
 
 /// Replaces the sealed form of a private key with one under a newer generation.
@@ -258,14 +269,14 @@ fn check_is_hosted(prepare: &Prepare<'_>, domain: DomainId) -> Result<(), Identi
 fn check_wait(
     prepare: &Prepare<'_>,
     domain: DomainId,
-    selectors: &[Selector],
+    selectors: &[&str],
 ) -> Result<(), IdentityError> {
     let waiting: Vec<String> = prepare.query_rows(
         "SELECT selector FROM dkim_keys WHERE domain = ?1 AND state = ?2",
         (number(domain), DkimKeyState::Waiting.name()),
         |row| row.get(0),
     )?;
-    let is_named = |waiting: &String| selectors.iter().any(|named| named.as_str() == waiting);
+    let is_named = |waiting: &String| selectors.contains(&waiting.as_str());
     if waiting.len() == selectors.len() && waiting.iter().all(is_named) {
         Ok(())
     } else {
@@ -322,7 +333,8 @@ impl AddDkimKeys {
 impl ConfirmDkimKeys {
     pub(crate) fn check(&self, prepare: &Prepare<'_>) -> Result<(), IdentityError> {
         check_is_hosted(prepare, self.domain)?;
-        check_wait(prepare, self.domain, &self.selectors)
+        let selectors: Vec<&str> = self.selectors.iter().map(Selector::as_str).collect();
+        check_wait(prepare, self.domain, &selectors)
     }
 
     pub(crate) fn apply(&self, tx: &Tx<'_>) -> Result<(), IdentityError> {
@@ -346,14 +358,15 @@ impl ConfirmDkimKeys {
 impl DiscardDkimKeys {
     pub(crate) fn check(&self, prepare: &Prepare<'_>) -> Result<(), IdentityError> {
         check_is_hosted(prepare, self.domain)?;
-        check_wait(prepare, self.domain, &self.selectors)
+        let selectors: Vec<&str> = self.selectors.iter().map(String::as_str).collect();
+        check_wait(prepare, self.domain, &selectors)
     }
 
     pub(crate) fn apply(&self, tx: &Tx<'_>) -> Result<(), IdentityError> {
         for selector in &self.selectors {
             tx.execute(
                 "DELETE FROM dkim_keys WHERE domain = ?1 AND selector = ?2",
-                (number(self.domain), selector.as_str()),
+                (number(self.domain), selector),
             )?;
         }
         Ok(())
@@ -448,7 +461,10 @@ pub(crate) fn golden_samples() -> Vec<IdentityOp> {
             selectors: selectors.clone(),
             at_unix_ms: at,
         }),
-        IdentityOp::DiscardDkimKeys(DiscardDkimKeys { domain, selectors }),
+        IdentityOp::DiscardDkimKeys(DiscardDkimKeys {
+            domain,
+            selectors: selectors.iter().map(Selector::to_string).collect(),
+        }),
         IdentityOp::SealDkimKey(SealDkimKey {
             domain,
             selector: first.selector,
