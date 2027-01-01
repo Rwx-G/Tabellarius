@@ -131,7 +131,7 @@ mod resolver;
 mod service;
 mod short;
 
-pub use addresses::LookupError;
+pub use addresses::{HostAddresses, LookupError};
 pub use answer::{Absence, Answer, Found};
 pub use authoritative::{DkimRecordFound, PublishedText, ServerSays, ServerText};
 pub use blocklist::{Blocklist, BlocklistAnswer, TestResult, Unusable, self_test};

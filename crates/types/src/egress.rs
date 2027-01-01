@@ -70,6 +70,15 @@ impl Egress {
         discloses: "nothing more: the connection ends after their greeting, with QUIT alone",
     };
 
+    /// The mail servers `smtp` delivers to.
+    pub const MAIL_DELIVERY: Egress = Egress {
+        name: "mail-delivery",
+        owner: "smtp",
+        destination: "port 25 of the mail exchangers of each domain that mail is sent to, or of the addresses of a domain without one",
+        when: "once sending is on, while a message waits for a recipient of another server: when it is submitted, then at growing pauses until it is delivered, refused or expired",
+        discloses: "the message with its sender and its recipients in that domain, and the name of the mail host",
+    };
+
     /// Those that are no reputation service.
     const OTHERS: &'static [Egress] = &[
         Egress::DNS,
@@ -77,6 +86,7 @@ impl Egress {
         Egress::ACME_CA,
         Egress::MTA_STS_POLICY,
         Egress::PREFLIGHT_PORT_25,
+        Egress::MAIL_DELIVERY,
     ];
 
     /// Every class of destination.

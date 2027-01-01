@@ -1,6 +1,6 @@
 [package]
 name = "tabellarius-smtp"
-description = "The SMTP server of Tabellarius: the session of port 25"
+description = "The SMTP of Tabellarius: the session of port 25, and the delivery to other servers"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,12 +12,17 @@ publish = false
 [dependencies]
 smtp-proto-tab.workspace = true
 tabellarius-crypto.workspace = true
+tabellarius-delivery.workspace = true
 tabellarius-directory.workspace = true
+# The servers of a domain.
+tabellarius-dns.workspace = true
+tabellarius-queue.workspace = true
 tabellarius-spam.workspace = true
 tabellarius-store.workspace = true
 tabellarius-tls.workspace = true
 tabellarius-types.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "time"] }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-util.workspace = true
 tracing.workspace = true
 
@@ -26,13 +31,11 @@ tracing.workspace = true
 rcgen.workspace = true
 # A family the directory writes with.
 tabellarius-audit.workspace = true
-# What asks about a client, whose memory a test measures.
-tabellarius-dns.workspace = true
 # The checks of clients that end as a test says.
 tabellarius-spam = { workspace = true, features = ["test-addresses"] }
 # The keys of a store opened by a test.
 tabellarius-store = { workspace = true, features = ["test-families"] }
 # The peer that sends handshake messages of its own.
 tabellarius-tls = { workspace = true, features = ["test-verifier"] }
-tokio = { workspace = true, features = ["net", "rt", "sync", "test-util"] }
+tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber.workspace = true

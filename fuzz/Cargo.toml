@@ -221,6 +221,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "smtp_client"
+path = "fuzz_targets/smtp_client.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "smtp_session"
 path = "fuzz_targets/smtp_session.rs"
 test = false

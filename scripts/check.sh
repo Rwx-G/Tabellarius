@@ -99,11 +99,11 @@
 # The kills tier runs TABELLARIUS_KILLS forced kills (20 unless set) of
 # mixed writes, as many of account creations, of deliveries, of inbound
 # messages, of their fan-out, of submitted mail with the attempts to deliver
-# it, of an account that learns, of the learner that
-# reads what its User moves and of the server
-# while it receives mail on port 25, stops a learner anywhere in the
-# random commands of TABELLARIUS_LEARNER_SEEDS clients (400 unless set), and
-# times the recovery of an account of
+# it, of the deliveries to other servers, of an account that learns, of the
+# learner that reads what its User moves and of the server while it receives
+# mail on port 25, stops a learner anywhere in the random commands of
+# TABELLARIUS_LEARNER_SEEDS clients (400 unless set), and times the recovery of
+# an account of
 # TABELLARIUS_RECOVERY_BYTES of blobs (32 MiB unless set); the powerloss tier runs
 # TABELLARIUS_POWER_CUTS power cuts (5 unless set) of mixed writes, as many
 # of submitted mail, and as many of the server while it receives mail, in a privileged container of the
@@ -150,6 +150,8 @@ DELIVERY_KILLS=deliveries_survive_forced_kills
 SUBMISSION_KILLS_TEST='cargo test -p tabellarius-delivery --test submission_durability --locked -- --ignored --nocapture --exact'
 SUBMISSION_KILLS=submissions_survive_forced_kills
 SUBMISSION_POWER_CUTS=submissions_survive_power_cuts
+OUTBOUND_KILLS_TEST='cargo test -p tabellarius-smtp --test outbound_durability --locked -- --ignored --nocapture --exact'
+OUTBOUND_KILLS=outbound_mail_survives_forced_kills
 FAN_OUT_KILLS_TEST='cargo test -p tabellarius-delivery --test fan_out_durability --locked -- --ignored --nocapture --exact'
 FAN_OUT_KILLS=fanned_out_mail_survives_forced_kills
 # The room for the data set of the startup tier.
@@ -522,6 +524,7 @@ case $TIER in
       run_tests_named $DELIVERY_KILLS -- $DELIVERY_KILLS_TEST $DELIVERY_KILLS
       run_tests_named $FAN_OUT_KILLS -- $FAN_OUT_KILLS_TEST $FAN_OUT_KILLS
       run_tests_named $SUBMISSION_KILLS -- $SUBMISSION_KILLS_TEST $SUBMISSION_KILLS
+      run_tests_named $OUTBOUND_KILLS -- $OUTBOUND_KILLS_TEST $OUTBOUND_KILLS
       run_tests_named $LEARNING_KILLS -- $LEARNING_KILLS_TEST $LEARNING_KILLS
       run_tests_named $MOVES_KILLS -- $MOVES_KILLS_TEST $MOVES_KILLS
       export TABELLARIUS_LEARNER_SEEDS=$LEARNER_SEEDS

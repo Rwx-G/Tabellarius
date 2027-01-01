@@ -104,7 +104,8 @@ impl TraceHeader {
         Ok(Self(header))
     }
 
-    pub(crate) fn as_text(&self) -> &str {
+    /// Its lines, each with its end.
+    pub fn as_text(&self) -> &str {
         &self.0
     }
 }

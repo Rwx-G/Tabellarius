@@ -5,6 +5,7 @@
 
 use std::fmt;
 use std::num::NonZeroU64;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tabellarius_store::{CodecError, decode_payload};
@@ -65,17 +66,18 @@ macro_rules! coded {
         }
 
         impl TryFrom<u8> for $name {
-            type Error = DamagedRow;
+            type Error = $crate::DamagedRow;
 
-            fn try_from(code: u8) -> Result<Self, DamagedRow> {
+            fn try_from(code: u8) -> Result<Self, $crate::DamagedRow> {
                 match code {
                     $($code => Ok($name::$value),)*
-                    code => Err(DamagedRow::Code { what: $what, code }),
+                    code => Err($crate::DamagedRow::Code { what: $what, code }),
                 }
             }
         }
     };
 }
+pub(crate) use coded;
 
 coded! {
     /// Whether a message may leave over a connection without TLS.
@@ -222,7 +224,10 @@ const PARAMETERS_VERSION: u8 = 1;
 const DETAIL_VERSION: u8 = 1;
 
 /// The value of the one version there is so far.
-fn of_version<T: for<'de> Deserialize<'de>>(row: &[u8], version: u8) -> Result<T, EnvelopeError> {
+pub(crate) fn of_version<T: for<'de> Deserialize<'de>>(
+    row: &[u8],
+    version: u8,
+) -> Result<T, EnvelopeError> {
     match row.split_first() {
         None => Err(EnvelopeError::Empty),
         Some((&first, value)) if first == version => Ok(decode_payload(value)?),
@@ -276,32 +281,103 @@ coded! {
     /// Why this server ended an attempt without the reply of a receiver that
     /// decides.
     OwnCause, "cause":
-    /// No server of the domain answered, or the connection was lost.
+    /// No server of the domain took a connection.
     NotReached = 1,
-    /// The domain takes no mail, or does not exist.
+    /// The domain says that it takes no mail (RFC 7505).
     NoMx = 2,
-    /// Every server of the domain is this one.
+    /// The servers left of the domain are this one.
     OnlyOurselves = 3,
     /// The message is larger than the receiver takes.
     MessageTooLarge = 4,
-    /// The receiver lacks an extension the message needs.
+    /// The message has 8-bit text, and no receiver takes it.
     ExtensionMissing = 5,
+    /// The domain does not exist, or has neither a server nor an address.
+    DomainAbsent = 6,
+    /// No server of the domain has an address that can be reached.
+    NoAddress = 7,
+    /// The DNS did not say where the domain takes its mail.
+    NoDnsAnswer = 8,
+    /// The connection ended, was silent for too long, or had replies that are
+    /// none.
+    ConnectionLost = 9,
+    /// The message could not leave over TLS, and was not to leave without.
+    TlsFailed = 10,
+    /// An address or a header needs `SMTPUTF8`, and no receiver has it.
+    Utf8Missing = 11,
+    /// This server failed.
+    Internal = 12,
+    /// A line of the message ends with a CR or an LF alone, where some servers
+    /// see the end of a line and others do not.
+    LineEnds = 13,
+}
+
+impl OwnCause {
+    /// What a report says of it (RFC 3463, with RFC 7504 and RFC 7505). The
+    /// class is that of the result: `is_final` for one that is not tried
+    /// again.
+    pub const fn enhanced(self, is_final: bool) -> EnhancedCode {
+        let (subject, detail) = match self {
+            Self::NotReached => (4, 1),
+            Self::NoMx => (1, 10),
+            Self::OnlyOurselves => (4, 6),
+            Self::MessageTooLarge => (3, 4),
+            Self::ExtensionMissing => (6, 3),
+            Self::DomainAbsent => (1, 2),
+            Self::NoAddress => (4, 4),
+            Self::NoDnsAnswer => (4, 3),
+            Self::ConnectionLost => (4, 2),
+            Self::TlsFailed => (7, 5),
+            Self::Utf8Missing => (6, 7),
+            Self::Internal => (3, 0),
+            Self::LineEnds => (6, 0),
+        };
+        EnhancedCode {
+            class: if is_final { 5 } else { 4 },
+            subject,
+            detail,
+        }
+    }
 }
 
 /// What decided over an attempt.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Answer {
-    /// The reply of a receiver.
-    Reply(Reply),
+    /// The reply of a receiver. One that holds for many recipients is held once.
+    Reply(#[serde(with = "shared")] Arc<Reply>),
     /// A cause of our own.
     Own(OwnCause),
+}
+
+/// Writes what is shared as if it was not.
+mod shared {
+    use std::sync::Arc;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<T, S>(shared: &Arc<T>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        T: Serialize + ?Sized,
+        S: Serializer,
+    {
+        T::serialize(shared, serializer)
+    }
+
+    pub(super) fn deserialize<'de, T, D>(deserializer: D) -> Result<Arc<T>, D::Error>
+    where
+        T: ?Sized,
+        Box<T>: Deserialize<'de>,
+        D: Deserializer<'de>,
+    {
+        Box::<T>::deserialize(deserializer).map(Arc::from)
+    }
 }
 
 /// What a receiver replied.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reply {
     /// The host that replied. It is cut to [`OUTBOUND_HOST_MAX_BYTES`].
-    pub host: String,
+    #[serde(with = "shared")]
+    pub host: Arc<str>,
     /// What it answered to.
     pub command: AnsweredCommand,
     /// The code.
@@ -326,20 +402,37 @@ impl fmt::Debug for Reply {
     }
 }
 
+impl Reply {
+    fn is_within_limits(&self) -> bool {
+        let id = self.remote_id.as_deref().unwrap_or_default();
+        self.host.len() <= OUTBOUND_HOST_MAX_BYTES
+            && self.text.len() <= OUTBOUND_ANSWER_TEXT_MAX_BYTES
+            && id.len() <= OUTBOUND_REMOTE_ID_MAX_BYTES
+    }
+}
+
+impl From<Reply> for Answer {
+    fn from(reply: Reply) -> Self {
+        Self::Reply(Arc::new(reply))
+    }
+}
+
 impl Answer {
     /// Without what a stranger wrote past the limits.
-    fn cut(self) -> Self {
+    pub(crate) fn cut(self) -> Self {
         let cut = |text: &mut String, most| text.truncate(text.floor_char_boundary(most));
         match self {
-            Self::Reply(mut reply) => {
-                cut(&mut reply.host, OUTBOUND_HOST_MAX_BYTES);
+            Self::Reply(reply) if !reply.is_within_limits() => {
+                let mut reply = Arc::unwrap_or_clone(reply);
+                let host = reply.host.floor_char_boundary(OUTBOUND_HOST_MAX_BYTES);
+                reply.host = reply.host[..host].into();
                 cut(&mut reply.text, OUTBOUND_ANSWER_TEXT_MAX_BYTES);
                 if let Some(id) = &mut reply.remote_id {
                     cut(id, OUTBOUND_REMOTE_ID_MAX_BYTES);
                 }
-                Self::Reply(reply)
+                reply.into()
             }
-            own @ Self::Own(_) => own,
+            within => within,
         }
     }
 }
@@ -356,7 +449,8 @@ pub enum AttemptResult {
 }
 
 impl AttemptResult {
-    pub(crate) const fn answer(&self) -> &Answer {
+    /// What decided.
+    pub const fn answer(&self) -> &Answer {
         match self {
             Self::Delivered(answer) | Self::Deferred(answer) | Self::Refused(answer) => answer,
         }

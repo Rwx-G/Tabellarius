@@ -38,6 +38,7 @@ use crate::error::StoreError;
 use crate::ops::{BlobKind, BlobReference, DatabaseKind};
 use crate::pool::OnPool;
 use crate::registry::{Registry, quoted};
+use crate::spool::Spooled;
 use crate::tree::{self, FILE_MODE, FileAccess};
 use crate::{OpenState, Store};
 
@@ -1659,6 +1660,28 @@ impl Store {
                 let length =
                     open_queue_blob(&keyring, &id, file, &mut output).map_err(blob_error(&path))?;
                 Ok((length, output))
+            })
+            .await
+    }
+
+    /// Opens queue blob `id`, whole and checked, into
+    /// [`Store::outbound_spool`].
+    pub async fn spool_queue_blob(&self, id: QueueBlobId) -> Result<Spooled, StoreError> {
+        let state = Arc::clone(self.state()?);
+        let path = state
+            .data_directory
+            .join(tree::QUEUE_BLOBS)
+            .join(id.to_string());
+        let spool = self.outbound_spool().clone();
+        self.pool
+            .run(move |on_pool| {
+                let file = tree::open_private_file(on_pool, &path, state.user, FileAccess::Read)?;
+                let keyring = Arc::clone(&lock(&state.server_deks));
+                let mut sink = spool.sink(on_pool);
+                match open_queue_blob(&keyring, &id, file, &mut sink) {
+                    Ok(_) => sink.finish(),
+                    Err(error) => Err(sink.failure().unwrap_or_else(|| blob_error(&path)(error))),
+                }
             })
             .await
     }

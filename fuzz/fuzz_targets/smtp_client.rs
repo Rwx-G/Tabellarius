@@ -1,0 +1,259 @@
+//! What a mail server says to the delivery of outbound mail
+//! (`tabellarius-smtp`), from its greeting to the end of its connection. The
+//! same words are read whole and cut into reads: what was sent and what each
+//! recipient got of it is the same. Nobody has the message by word of a server
+//! that was not sent the whole of it, and none of it leaves when that is not
+//! said. A handshake never ends, whatever follows `STARTTLS`.
+
+#![no_main]
+
+use std::collections::VecDeque;
+use std::io;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::task::{Context, Poll};
+
+use libfuzzer_sys::fuzz_target;
+use tabellarius_fuzz::{StreamInput, master_keys, runtime, scratch_dir};
+use tabellarius_queue::{Answer, Notify, OriginalRecipient, Protection, Reply, TlsRequirement};
+use tabellarius_smtp::outbound::{
+    ClientSession, Deadline, Failure, NotOpened, Opening, Outgoing, Receiver, Transaction, Verdict,
+    decide,
+};
+use tabellarius_store::{Registry, Store};
+use tabellarius_tls::{ClientTls, PolicyText};
+use tabellarius_types::SystemClock;
+use tabellarius_types::host::DomainName;
+use tabellarius_types::limits::{OUTBOUND_ANSWER_TEXT_MAX_BYTES, OUTBOUND_REMOTE_ID_MAX_BYTES};
+use tabellarius_types::text::is_one_line;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::runtime::Runtime;
+
+const TEXT: &[u8] = b"Subject: hello\r\n\r\n.hello\r\n";
+/// The text as it is sent, with its end.
+const SENT: &[u8] = b"Subject: hello\r\n\r\n..hello\r\n.\r\n";
+const STARTTLS: &[u8] = b"STARTTLS\r\n";
+/// The messages one session sends, while it can.
+const MESSAGES: usize = 2;
+
+struct Client {
+    runtime: Runtime,
+    message: Outgoing<'static>,
+    tls: ClientTls,
+    _store: Store,
+}
+
+fn client() -> &'static Client {
+    static CLIENT: OnceLock<Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        let runtime = runtime();
+        let registry = Arc::new(Registry::builder().build().expect("an empty registry"));
+        let (store, text) = runtime.block_on(async {
+            let store = Store::open(
+                scratch_dir("smtp-client"),
+                Arc::new(master_keys()),
+                registry,
+                Arc::new(SystemClock),
+            );
+            let store = store.await.expect("a store");
+            let mut text = store.outbound_spool().receive();
+            text.append(TEXT).await.expect("room");
+            let text = text.finish().await.expect("whole");
+            (store, text)
+        });
+        static ORIGINAL: OnceLock<OriginalRecipient> = OnceLock::new();
+        let original = ORIGINAL.get_or_init(|| OriginalRecipient {
+            kind: "rfc822".to_owned(),
+            address: "list@example.org".to_owned(),
+        });
+        let receiver = |address: &'static str| Receiver {
+            address: address.into(),
+            notify: Some(Notify {
+                success: false,
+                failure: true,
+                delay: true,
+            }),
+            original: Some(original),
+        };
+        let addresses = [
+            "user01@example.net",
+            "us\u{e9}r@example.net",
+            "user03@example.net",
+        ];
+        Client {
+            runtime,
+            message: Outgoing {
+                return_path: Some("sender@example.org".into()),
+                recipients: addresses.map(receiver).into(),
+                head: Vec::new(),
+                text,
+                has_eight_bit: false,
+                has_utf8_header: false,
+                returned: None,
+                id: Some("a+b"),
+            },
+            tls: ClientTls::new(Arc::new(PolicyText::default), Arc::new(SystemClock)),
+            _store: store,
+        }
+    })
+}
+
+/// A server that says what the input has, and never looks at what it is sent.
+struct Scripted {
+    reads: VecDeque<Vec<u8>>,
+    sent: Arc<Mutex<Vec<u8>>>,
+}
+
+impl AsyncRead for Scripted {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if let Some(mut read) = self.reads.pop_front() {
+            let taken = read.len().min(buffer.remaining());
+            buffer.put_slice(&read[..taken]);
+            if taken < read.len() {
+                read.drain(..taken);
+                self.reads.push_front(read);
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for Scripted {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let mut sent = self.sent.lock().unwrap_or_else(PoisonError::into_inner);
+        sent.extend_from_slice(bytes);
+        Poll::Ready(Ok(bytes.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// What became of a session.
+#[derive(Debug, PartialEq)]
+struct Heard {
+    opened: Result<Protection, Box<NotOpened>>,
+    sent: Vec<u8>,
+    transactions: Vec<Transaction>,
+}
+
+async fn talk(client: &Client, reads: &[&[u8]]) -> Heard {
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let stream = Scripted {
+        // An empty read is the end of the connection.
+        reads: reads
+            .iter()
+            .filter(|read| !read.is_empty())
+            .map(|read| read.to_vec())
+            .collect(),
+        sent: Arc::clone(&sent),
+    };
+    let name = |text| DomainName::parse(text).expect("a name");
+    let transport = decide(TlsRequirement::Opportunistic);
+    let opening = Opening {
+        mail_host: &name("mail.example.org"),
+        server: &name("mx.example.net"),
+        transport: &transport,
+        tls: &client.tls,
+        may_be_ourselves: false,
+    };
+    let mut deadline = Deadline::start();
+    let taken = || std::mem::take(&mut *sent.lock().unwrap_or_else(PoisonError::into_inner));
+    let mut transactions = Vec::new();
+    let mut session = match ClientSession::open(stream, opening, &mut deadline).await {
+        Ok(session) => session,
+        Err(failed) => {
+            // What follows is the handshake, with random numbers.
+            let mut sent = taken();
+            if let Some(at) = sent
+                .windows(STARTTLS.len())
+                .position(|line| line == STARTTLS)
+            {
+                sent.truncate(at + STARTTLS.len());
+            }
+            return Heard {
+                opened: Err(failed),
+                sent,
+                transactions,
+            };
+        }
+    };
+    let mut all = taken();
+    for _ in 0..MESSAGES {
+        let chosen: Vec<usize> = (0..client.message.recipients.len()).collect();
+        let done = session.send(&client.message, &chosen, &mut deadline).await;
+        let sent = taken();
+        assert_sound(&done, &sent, chosen.len());
+        all.extend(sent);
+        let is_over = done.broken.is_some();
+        transactions.push(done);
+        if is_over {
+            break;
+        }
+    }
+    Heard {
+        opened: Ok(session.protection().clone()),
+        sent: all,
+        transactions,
+    }
+}
+
+fn assert_sound(done: &Transaction, sent: &[u8], recipients: usize) {
+    assert_eq!(done.verdicts.len(), recipients);
+    assert_eq!(done.was_sent, sent.ends_with(SENT));
+    for verdict in &done.verdicts {
+        match verdict {
+            Verdict::Delivered(reply) => {
+                assert!(done.was_sent, "nobody was sent the whole");
+                assert_eq!(reply.code / 100, 2);
+                assert_shown(reply);
+            }
+            Verdict::Refused(Answer::Reply(reply)) => {
+                assert_eq!(reply.code / 100, 5);
+                assert_shown(reply);
+            }
+            Verdict::InAnother(reply) | Verdict::Later(Failure::Refused(reply)) => {
+                assert!(reply.code >= 400);
+                assert_shown(reply);
+            }
+            Verdict::Refused(Answer::Own(_)) | Verdict::Lacks(_) | Verdict::Later(_) => {}
+        }
+    }
+}
+
+fn assert_shown(reply: &Reply) {
+    assert!(is_one_line(&reply.text));
+    assert!(reply.text.capacity() <= OUTBOUND_ANSWER_TEXT_MAX_BYTES);
+    let id = reply.remote_id.as_ref().map_or(0, String::capacity);
+    assert!(id <= OUTBOUND_REMOTE_ID_MAX_BYTES);
+}
+
+fuzz_target!(|input: StreamInput<'_>| {
+    let client = client();
+    let whole = client.runtime.block_on(talk(client, &[input.stream]));
+    let cut = client.runtime.block_on(talk(client, &input.reads()));
+    let asks_for_tls = |heard: &Heard| heard.sent.ends_with(STARTTLS);
+    if let (Err(_), Err(_)) = (&whole.opened, &cut.opened)
+        && asks_for_tls(&whole)
+        && asks_for_tls(&cut)
+    {
+        // What came with the reply to STARTTLS ends the session before the
+        // handshake, and what comes after it is the handshake's.
+        assert!(whole.transactions.is_empty() && cut.transactions.is_empty());
+        return;
+    }
+    assert_eq!(cut, whole);
+});

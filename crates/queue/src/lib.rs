@@ -62,6 +62,9 @@
 //! - What remains is the Delivery history: [`delivery_record`] reads what
 //!   happened to one recipient, and [`prune_history`] deletes what is older than
 //!   the Operator wants it.
+//! - Where each try went, and how the connection was protected, is in a journal
+//!   beside it ([`record_attempts`], [`attempts()`]), which goes with it
+//!   ([`AttemptSweep`]).
 //!
 //! Nothing here speaks SMTP, and nothing here checks who may send what.
 //!
@@ -78,6 +81,7 @@
 
 #![forbid(unsafe_code)]
 
+mod attempts;
 mod claims;
 mod inbound;
 mod message;
@@ -89,6 +93,10 @@ mod sql;
 #[cfg(test)]
 mod tests;
 
+pub use attempts::{
+    AppliedPolicy, Attempt, AttemptDetail, AttemptSweep, Downgrade, Protection, attempts,
+    record_attempts,
+};
 pub use claims::{Claim, ClaimedRecipient, Outbound, WaitingRecipients};
 pub use inbound::{
     InboundMessage, InboundRecord, OpenRecord, QueueError, RecordState, RecordedTarget, Waiting,
@@ -103,7 +111,9 @@ pub use ops::{
     AcceptInbound, OutcomeRefused, Position, PruneInbound, QueueFamily, QueueOp, QueueOpError,
     SetInboundOutcome,
 };
-pub use outbound::{delivery_record, prune_history, read_outbound_body, submit};
+pub use outbound::{
+    delivery_record, prune_history, read_outbound_body, spool_outbound_body, submit,
+};
 pub use outbound_message::{
     Answer, AnsweredCommand, AttemptResult, DamagedRow, DeliveryEvent, DeliveryRecord,
     DeliveryStatus, EnhancedCode, EventDetail, OutboundEnvelope, OutboundMessage,

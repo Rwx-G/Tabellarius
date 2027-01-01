@@ -40,6 +40,7 @@ use tabellarius_http::SecureWeb;
 use tabellarius_identity::{DkimKeys, Identities};
 use tabellarius_queue::Outbound;
 use tabellarius_sandbox::{Program, Role, Sandbox};
+use tabellarius_smtp::outbound::{self as outbound_mail, Delivery, Internet};
 use tabellarius_spam::learning::Learner;
 use tabellarius_spam::reputation::{self, Reputation};
 use tabellarius_spam::{ClientChecks, SenderChecks};
@@ -627,8 +628,19 @@ impl Server {
             uid: self.uid,
         };
         let mut serving = JoinSet::new();
-        serving.spawn(service.run(admin_socket, stop.child_token(), patience));
+        serving.spawn(service.run(admin_socket, stop.child_token(), patience.clone()));
         listeners.start(web, smtp, imap, &mut serving, &stop);
+        let sent = Delivery::new(
+            Arc::clone(store),
+            Arc::clone(&outbound),
+            Arc::clone(&self.clock),
+            ClientTls::new(self.tls.source(), Arc::clone(&self.clock)),
+            Internet::new(Arc::clone(&dns)),
+            self.outbound_site(&settings, &directory, &ipv6),
+        );
+        // Not a `job`, which a stop cuts: what a server took is committed.
+        let span = tracing::error_span!("job", job = "outbound");
+        background.spawn(sent.run(stop.child_token(), patience).instrument(span));
         background.spawn(job(
             "maintenance",
             stop.child_token(),
@@ -639,6 +651,10 @@ impl Server {
                     auth: Arc::clone(&auth),
                     outbound,
                     history_retention: self.outbound.history_retention(),
+                    expired: {
+                        let metrics = Arc::clone(&self.metrics);
+                        Box::new(move |ended| metrics.count_expired(ended))
+                    },
                 },
                 {
                     let directory = Arc::clone(&directory);
@@ -755,6 +771,28 @@ impl Server {
             background,
             refused_listeners,
         })
+    }
+
+    /// What the delivery of mail to other servers asks of this one.
+    fn outbound_site(
+        &self,
+        settings: &Arc<Settings>,
+        directory: &Arc<Directory>,
+        ipv6: &Arc<Ipv6Watch>,
+    ) -> outbound_mail::Site {
+        let [gate, sources] = [(); 2].map(|()| self.outbound.clone());
+        let (settings, directory) = (Arc::clone(settings), Arc::clone(directory));
+        let (ipv6, metrics) = (Arc::clone(ipv6), Arc::clone(&self.metrics));
+        outbound_mail::Site {
+            mail_host: self.bootstrap.hosts.mail_host().clone(),
+            is_on: Box::new(move || gate.sending(&settings).is_on()),
+            sources: Box::new(move || outbound_mail::Sources {
+                ipv4: sources.sources().ipv4,
+                ipv6: ipv6.allowed(),
+            }),
+            is_hosted: Box::new(move |domain| directory.snapshot().domains().contains_key(domain)),
+            happened: Box::new(move |event| metrics.count_outbound(event)),
+        }
     }
 
     /// Whether mail may leave over IPv6, found out through `dns`.

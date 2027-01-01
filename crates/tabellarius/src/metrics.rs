@@ -13,7 +13,9 @@ use prometheus_client::registry::Registry;
 use tabellarius_auth::{LimitedBy, Protocol};
 use tabellarius_delivery::Reception;
 use tabellarius_imap::Event as ImapEvent;
+use tabellarius_queue::{Answer as DeliveryAnswer, AttemptResult, Downgrade, OwnCause, Protection};
 use tabellarius_sandbox::Answer;
+use tabellarius_smtp::outbound::Event as OutboundEvent;
 use tabellarius_smtp::{Event, Guesses};
 use tabellarius_spam::learning;
 use tabellarius_spam::reputation::Counted;
@@ -95,6 +97,38 @@ const fn lookup_name(counted: Counted) -> &'static str {
         Counted::Undocumented => "undocumented",
         Counted::NoAnswer => "no_answer",
         Counted::NoTurn => "no_turn",
+    }
+}
+
+/// The name of `cause`, why an attempt to deliver ended without the reply of a
+/// server, in the metrics.
+const fn own_cause_name(cause: OwnCause) -> &'static str {
+    match cause {
+        OwnCause::NotReached => "not_reached",
+        OwnCause::NoMx => "no_mx",
+        OwnCause::OnlyOurselves => "only_ourselves",
+        OwnCause::MessageTooLarge => "message_too_large",
+        OwnCause::ExtensionMissing => "extension_missing",
+        OwnCause::DomainAbsent => "domain_absent",
+        OwnCause::NoAddress => "no_address",
+        OwnCause::NoDnsAnswer => "no_dns_answer",
+        OwnCause::ConnectionLost => "connection_lost",
+        OwnCause::TlsFailed => "tls_failed",
+        OwnCause::Utf8Missing => "utf8_missing",
+        OwnCause::Internal => "internal",
+        OwnCause::LineEnds => "line_ends",
+    }
+}
+
+/// The name of `protection`, how the connection to a mail server was protected,
+/// in the metrics.
+const fn protection_name(protection: &Protection) -> &'static str {
+    match protection {
+        Protection::Undecided => "undecided",
+        Protection::Plaintext(Downgrade::NotOffered) => "plaintext_not_offered",
+        Protection::Plaintext(Downgrade::NoExtensions) => "plaintext_no_extensions",
+        Protection::Tls { .. } => "tls",
+        Protection::Failed { .. } => "tls_failed",
     }
 }
 
@@ -237,6 +271,19 @@ pub(crate) struct Metrics {
     /// What would have become of them, by verdict.
     shadow_verdicts: Family<[(&'static str, &'static str); 1], Counter>,
     inbound_usage: InboundUsage,
+    /// What the attempts to deliver gave, by recipient, never by domain.
+    outbound_recipients: Family<[(&'static str, &'static str); 1], Counter>,
+    /// Why those that did not deliver did not.
+    outbound_failures: Family<[(&'static str, &'static str); 1], Counter>,
+    /// The addresses the attempts went to, by how the connection was protected.
+    outbound_attempts: Family<[(&'static str, &'static str); 1], Counter>,
+    /// The attempts that panicked.
+    outbound_panics: Counter,
+    /// The connections to mail servers that are open.
+    outbound_connections: Gauge,
+    /// The external recipients that wait, and those of them that are due.
+    outbound_waiting: Gauge,
+    outbound_due: Gauge,
 }
 
 impl Metrics {
@@ -382,6 +429,48 @@ impl Metrics {
         );
         let inbound_usage = InboundUsage::default();
         registry.register_collector(Box::new(inbound_usage.clone()));
+        let outbound_recipients = Family::default();
+        registry.register(
+            "outbound_recipients",
+            "Results of the attempts to deliver to mail servers, one for each recipient",
+            outbound_recipients.clone(),
+        );
+        let outbound_failures = Family::default();
+        registry.register(
+            "outbound_failures",
+            "Results that are no delivery, by what decided",
+            outbound_failures.clone(),
+        );
+        let outbound_attempts = Family::default();
+        registry.register(
+            "outbound_attempts",
+            "Addresses of mail servers the attempts went to, by how the connection was protected",
+            outbound_attempts.clone(),
+        );
+        let outbound_panics = Counter::default();
+        registry.register(
+            "outbound_panics",
+            "Attempts to deliver that panicked",
+            outbound_panics.clone(),
+        );
+        let outbound_connections = Gauge::default();
+        registry.register(
+            "outbound_connections",
+            "Connections to mail servers that are open",
+            outbound_connections.clone(),
+        );
+        let outbound_waiting = Gauge::default();
+        registry.register(
+            "outbound_waiting_recipients",
+            "Recipients on other servers that wait in the queue",
+            outbound_waiting.clone(),
+        );
+        let outbound_due = Gauge::default();
+        registry.register(
+            "outbound_due_recipients",
+            "Recipients on other servers whose next attempt is due or under way",
+            outbound_due.clone(),
+        );
         Self {
             registry,
             internal_failures,
@@ -408,6 +497,13 @@ impl Metrics {
             shadow_copies,
             shadow_verdicts,
             inbound_usage,
+            outbound_recipients,
+            outbound_failures,
+            outbound_attempts,
+            outbound_panics,
+            outbound_connections,
+            outbound_waiting,
+            outbound_due,
         }
     }
 
@@ -534,6 +630,60 @@ impl Metrics {
                 .get_or_create(&[("service", service.name()), answer])
                 .inc();
         }
+    }
+
+    /// Counts what happens to the mail that leaves.
+    pub(crate) fn count_outbound(&self, event: OutboundEvent<'_>) {
+        let shown = |count: u64| i64::try_from(count).unwrap_or(i64::MAX);
+        match event {
+            OutboundEvent::Recipient { result, is_expired } => {
+                self.count_result(result, is_expired);
+            }
+            OutboundEvent::Connected(protection) => {
+                let protection = ("protection", protection_name(protection));
+                self.outbound_attempts.get_or_create(&[protection]).inc();
+            }
+            OutboundEvent::Panicked => {
+                self.outbound_panics.inc();
+            }
+            OutboundEvent::Open(open) => {
+                let open = i64::try_from(open).unwrap_or(i64::MAX);
+                self.outbound_connections.set(open);
+            }
+            OutboundEvent::Waiting(recipients) => {
+                self.outbound_waiting.set(shown(recipients.waiting));
+                self.outbound_due.set(shown(recipients.due));
+            }
+        }
+    }
+
+    /// Counts `ended` recipients whose time was over while nobody tried.
+    pub(crate) fn count_expired(&self, ended: u64) {
+        self.outbound_recipients
+            .get_or_create(&[("outcome", "expired")])
+            .inc_by(ended);
+    }
+
+    fn count_result(&self, result: &AttemptResult, is_expired: bool) {
+        let outcome = match result {
+            _ if is_expired => "expired",
+            AttemptResult::Delivered(_) => "delivered",
+            AttemptResult::Deferred(_) => "deferred",
+            AttemptResult::Refused(_) => "refused",
+        };
+        self.outbound_recipients
+            .get_or_create(&[("outcome", outcome)])
+            .inc();
+        let cause = match result {
+            AttemptResult::Delivered(_) => return,
+            AttemptResult::Deferred(answer) | AttemptResult::Refused(answer) => match answer {
+                DeliveryAnswer::Reply(_) => "reply",
+                DeliveryAnswer::Own(cause) => own_cause_name(*cause),
+            },
+        };
+        self.outbound_failures
+            .get_or_create(&[("cause", cause)])
+            .inc();
     }
 
     /// Shows from now on what `inbound` holds.
@@ -697,5 +847,80 @@ mod tests {
         let known = [Answer::Plain, Answer::Faint];
         let count = |metrics: &Metrics, answer| metrics.pictures()(answer);
         assert_counted_under_their_names("sandbox_pictures", "answer", &known, count);
+        let count = |metrics: &Metrics, cause| {
+            let result = AttemptResult::Deferred(DeliveryAnswer::Own(cause));
+            metrics.count_outbound(OutboundEvent::Recipient {
+                result: &result,
+                is_expired: false,
+            });
+        };
+        assert_counted_under_their_names("outbound_failures", "cause", OwnCause::ALL, count);
+    }
+
+    #[test]
+    fn what_leaves_is_counted_by_outcome_and_by_protection() {
+        let metrics = Metrics::new();
+        let reply = || {
+            DeliveryAnswer::from(tabellarius_queue::Reply {
+                host: "mx.example.net".into(),
+                command: tabellarius_queue::AnsweredCommand::RcptTo,
+                code: 550,
+                enhanced: None,
+                text: "nobody".to_owned(),
+                remote_id: None,
+            })
+        };
+        for result in [
+            AttemptResult::Delivered(reply()),
+            AttemptResult::Deferred(reply()),
+            AttemptResult::Refused(reply()),
+        ] {
+            metrics.count_outbound(OutboundEvent::Recipient {
+                result: &result,
+                is_expired: false,
+            });
+        }
+        metrics.count_outbound(OutboundEvent::Recipient {
+            result: &AttemptResult::Deferred(reply()),
+            is_expired: true,
+        });
+        metrics.count_expired(2);
+        let tls = Protection::Tls {
+            version: "TLSv1.3".to_owned(),
+            group: None,
+        };
+        let failed = Protection::Failed {
+            offered: Vec::new(),
+        };
+        let plaintext = Downgrade::ALL.iter().copied().map(Protection::Plaintext);
+        let mut protections: Vec<_> = plaintext.collect();
+        protections.extend([tls, failed, Protection::Undecided]);
+        for protection in &protections {
+            metrics.count_outbound(OutboundEvent::Connected(protection));
+        }
+        metrics.count_outbound(OutboundEvent::Panicked);
+        metrics.count_outbound(OutboundEvent::Open(3));
+        let waiting = tabellarius_queue::WaitingRecipients { waiting: 5, due: 4 };
+        metrics.count_outbound(OutboundEvent::Waiting(waiting));
+        let text = metrics.exposed();
+        for line in [
+            "tabellarius_outbound_recipients_total{outcome=\"delivered\"} 1",
+            "tabellarius_outbound_recipients_total{outcome=\"deferred\"} 1",
+            "tabellarius_outbound_recipients_total{outcome=\"refused\"} 1",
+            "tabellarius_outbound_recipients_total{outcome=\"expired\"} 3",
+            "tabellarius_outbound_failures_total{cause=\"reply\"} 3",
+            "tabellarius_outbound_panics_total 1",
+            "tabellarius_outbound_connections 3",
+            "tabellarius_outbound_waiting_recipients 5",
+            "tabellarius_outbound_due_recipients 4",
+        ] {
+            assert!(text.lines().any(|shown| shown == line), "{line}: {text}");
+        }
+        // No two of them share a name.
+        let counted = text.lines();
+        let counted = counted.filter(|line| line.contains("outbound_attempts_total{"));
+        let counted: Vec<_> = counted.collect();
+        assert_eq!(counted.len(), protections.len(), "{text}");
+        assert!(!text.contains("example.net"));
     }
 }

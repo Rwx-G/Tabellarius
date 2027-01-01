@@ -153,6 +153,21 @@ statements! {
                 LEFT JOIN outbound_messages ON position = message
          WHERE delivery_records.id = ?1 ORDER BY number";
 
+    /// Adds the next address of a try.
+    ADD_ATTEMPT = "INSERT INTO outbound_attempts (delivery, try, number, at, detail)
+         SELECT ?1, ?2, coalesce(max(number), 0) + 1, ?3, ?4
+         FROM outbound_attempts WHERE delivery = ?1 AND try = ?2";
+    /// The addresses the tries of a Delivery record went to.
+    ATTEMPTS_OF = "SELECT try, at, detail FROM outbound_attempts WHERE delivery = ?1
+         ORDER BY try, number";
+    /// The Delivery records after another that have such rows, and whether each
+    /// is still there.
+    ATTEMPTED_AFTER = "SELECT delivery,
+                EXISTS (SELECT 1 FROM delivery_records WHERE id = delivery)
+         FROM outbound_attempts WHERE delivery > ?1
+         GROUP BY delivery ORDER BY delivery LIMIT ?2";
+    PRUNE_ATTEMPTS = "DELETE FROM outbound_attempts WHERE delivery = ?1";
+
     /// The messages closed before a time, in the order they closed, each with
     /// the number of its events, counted as its row is read.
     MESSAGES_CLOSED_BEFORE = "SELECT closed_at, position,

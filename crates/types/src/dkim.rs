@@ -7,7 +7,7 @@ use std::hash::{Hash, Hasher};
 
 use serde::{Deserialize, Serialize};
 
-use crate::host::{DomainName, LABEL_MAX_LEN, check_label};
+use crate::host::{DomainName, LABEL_MAX_LEN, check_label, is_of_a_host};
 use crate::limits::{DKIM_RECORD_TTL_SECONDS, DNS_STRING_MAX_BYTES};
 use crate::utc::civil;
 
@@ -100,7 +100,7 @@ impl Selector {
     /// domain, which [`Selector::record_name`] looks at.
     pub fn parse(text: &str) -> Result<Self, InvalidSelector> {
         if text.len() > DomainName::MAX_LEN
-            || text.split('.').any(|label| check_label(label).is_err())
+            || text.split('.').any(|label| check_label(label, is_of_a_host).is_err())
         {
             return Err(InvalidSelector);
         }
