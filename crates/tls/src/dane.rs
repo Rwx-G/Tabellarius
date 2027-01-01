@@ -48,7 +48,7 @@ use crate::policy::Policy;
 
 /// Whatever the floor of the settings: a server with TLS 1.2 alone would get
 /// no mail over TLS at all.
-const VERSIONS: &[&SupportedProtocolVersion] = &[&TLS13, &TLS12];
+pub(crate) const VERSIONS: &[&SupportedProtocolVersion] = &[&TLS13, &TLS12];
 
 /// The TLSA records a certificate is checked against, at least one.
 #[derive(Clone, Debug, PartialEq, Eq)]

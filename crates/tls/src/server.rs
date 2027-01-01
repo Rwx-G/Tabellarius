@@ -10,7 +10,7 @@ use rustls::pki_types::UnixTime;
 use rustls::server::{Acceptor, ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use rustls::time_provider::TimeProvider;
-use rustls::{CipherSuite, ProtocolVersion, ServerConfig};
+use rustls::{CipherSuite, CommonState, ProtocolVersion, ServerConfig};
 use tabellarius_types::Clock;
 use tabellarius_types::host::DomainName;
 use tabellarius_types::limits::TLS_HANDSHAKE_TIMEOUT;
@@ -18,6 +18,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio_rustls::LazyConfigAcceptor;
 
 use crate::certificates::{Certificate, Certificates};
+use crate::client::ClientStream;
 use crate::faults::LoggedFaults;
 use crate::policy::{InvalidPolicy, Policy, PolicySource, PolicyText};
 
@@ -111,7 +112,15 @@ pub struct Negotiated {
 impl Negotiated {
     /// What the handshake of `stream` settled; nothing before it is over.
     pub fn of<S>(stream: &ServerStream<S>) -> Option<Self> {
-        let (_, connection) = stream.get_ref();
+        Self::of_connection(stream.get_ref().1)
+    }
+
+    /// What the handshake of `stream`, with another server, settled.
+    pub fn of_client<S>(stream: &ClientStream<S>) -> Option<Self> {
+        Self::of_connection(stream.get_ref().1)
+    }
+
+    fn of_connection(connection: &CommonState) -> Option<Self> {
         Some(Self {
             version: version_name(connection.protocol_version()?)?,
             cipher: cipher_name(connection.negotiated_cipher_suite()?.suite())?,
@@ -123,7 +132,7 @@ impl Negotiated {
 }
 
 /// The name of a version this crate negotiates.
-fn version_name(version: ProtocolVersion) -> Option<&'static str> {
+pub(crate) fn version_name(version: ProtocolVersion) -> Option<&'static str> {
     match version {
         ProtocolVersion::TLSv1_2 => Some("TLSv1.2"),
         ProtocolVersion::TLSv1_3 => Some("TLSv1.3"),

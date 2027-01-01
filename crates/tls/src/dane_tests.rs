@@ -33,21 +33,21 @@ use crate::{ClientStream, ClientTls, ConnectError, MatchesNoRecord, PolicyText, 
 
 /// In December 2026.
 const AT: i64 = 1_796_515_200_000;
-const BASE: &str = "mx.example.org";
+pub(crate) const BASE: &str = "mx.example.org";
 const DANE_TA: u8 = 2;
 const DANE_EE: u8 = 3;
 const VERSIONS: [&SupportedProtocolVersion; 2] = [&TLS12, &TLS13];
 
 /// A certificate with its key.
-struct Made {
+pub(crate) struct Made {
     params: CertificateParams,
-    key: KeyPair,
-    der: CertificateDer<'static>,
+    pub(crate) key: KeyPair,
+    pub(crate) der: CertificateDer<'static>,
 }
 
 impl Made {
     /// One called `called`, for the host `host`, which `by` signs, or itself.
-    fn new(
+    pub(crate) fn new(
         called: &str,
         host: &str,
         by: Option<&Self>,
@@ -65,14 +65,14 @@ impl Made {
         Self { params, key, der }
     }
 
-    fn authority(called: &str, by: Option<&Self>) -> Self {
+    pub(crate) fn authority(called: &str, by: Option<&Self>) -> Self {
         Self::new(called, "ca.example.org", by, |params| {
             params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         })
     }
 
     /// The certificate of a server called [`BASE`].
-    fn server(by: Option<&Self>) -> Self {
+    pub(crate) fn server(by: Option<&Self>) -> Self {
         Self::new("server", BASE, by, |_| {})
     }
 
@@ -95,7 +95,7 @@ impl Made {
     }
 }
 
-fn expired(params: &mut CertificateParams) {
+pub(crate) fn expired(params: &mut CertificateParams) {
     params.not_before = date_time_ymd(2025, 1, 1);
     params.not_after = date_time_ymd(2025, 2, 1);
 }
@@ -127,7 +127,7 @@ impl ResolvesServerCert for Shows {
 }
 
 /// A server that shows `chain`, whose key it may not have, with `key`.
-struct Server {
+pub(crate) struct Server {
     shows: Arc<Shows>,
     config: Arc<ServerConfig>,
 }
@@ -137,7 +137,11 @@ impl Server {
         clippy::disallowed_methods,
         reason = "a server that shows what no policy of the crate would"
     )]
-    fn new(version: &'static SupportedProtocolVersion, chain: &[&Made], key: &KeyPair) -> Self {
+    pub(crate) fn new(
+        version: &'static SupportedProtocolVersion,
+        chain: &[&Made],
+        key: &KeyPair,
+    ) -> Self {
         let key = PrivateKeyDer::try_from(key.serialize_der()).expect("a key");
         let shows = Arc::new(Shows {
             chain: Arc::new(CertifiedKey::new(
@@ -172,7 +176,7 @@ impl Server {
     }
 
     /// The connection `connect` makes to this server.
-    async fn shake<E>(
+    pub(crate) async fn shake<E>(
         &self,
         connect: impl AsyncFnOnce(DuplexStream) -> Result<ClientStream<DuplexStream>, E>,
     ) -> Result<ClientStream<DuplexStream>, E> {
@@ -197,7 +201,7 @@ impl Server {
     }
 }
 
-fn client_with(policy: PolicyText) -> ClientTls {
+pub(crate) fn client_with(policy: PolicyText) -> ClientTls {
     ClientTls::new(
         Arc::new(move || policy.clone()),
         Arc::new(ManualClock::new(AT)),
