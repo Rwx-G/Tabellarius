@@ -22,18 +22,20 @@ use tabellarius_admin::{
     PlaintextReason, ProtectionView, SENDING_IDENTITIES_PATH, for_local_peer, router,
 };
 use tabellarius_config::SettingsBuilder;
-use tabellarius_identity::{Failure, Identities, SuppressionCause, SuppressionPeriod};
+use tabellarius_identity::{
+    Failure, Identities, SuppressionCause, SuppressionPeriod, UnsubscribeKeys,
+};
 use tabellarius_queue::{
     Answer, AnsweredCommand, AppliedPolicy, Attempt, AttemptDetail, AttemptResult, BounceReport,
     DeliveryStatus, Downgrade, EnhancedCode, Envelope, FallbackCause, Findings, Outbound,
     OutboundMessage, OutboundRecipient, OwnCause, PolicyMode, Protection, Recipient, Reply, Route,
     Source, SuppressedBy, SuppressedRecipient, TlsFailure, TlsFailureKind, TlsRequirement, TlsWay,
-    record_attempts, record_suppressed, submit,
+    UnsubscribeWay, Unsubscribes, record_attempts, record_suppressed, submit,
 };
 use tabellarius_store::{Batch, DatabaseName, JOURNAL_COMMIT_INTERVAL, Store};
 use tabellarius_types::ManualClock;
 use tabellarius_types::actor::{Actor, Origin, Principal};
-use tabellarius_types::id::{AllocatedId, DeliveryId, SendingIdentityId};
+use tabellarius_types::id::{AllocatedId, DeliveryId, SendingIdentityId, SendingRecipientId};
 use tabellarius_types::limits::{
     ADMIN_REPLY_MAX_BYTES, DANE_RECORD_TEXT_MAX_CHARS, DANE_RECORDS_RECORDED_MAX,
     DELIVERIES_PER_PAGE, DELIVERIES_READ_PER_PAGE, DELIVERY_STEPS_PER_PAGE, DOMAIN_NAME_MAX_BYTES,
@@ -41,6 +43,8 @@ use tabellarius_types::limits::{
     OUTBOUND_HOST_MAX_BYTES, OUTBOUND_REMOTE_ID_MAX_BYTES, SUPPRESSION_LIST_RETENTION,
 };
 use tabellarius_types::peer::OriginalClient;
+use tabellarius_types::sending::SendingIdentityType;
+use tabellarius_types::unsubscribe::{UnsubscribeOutcome, Unsubscriber};
 
 const AT: i64 = 1_796_515_200_000;
 const UNPROCESSABLE: StatusCode = StatusCode::UNPROCESSABLE_ENTITY;
@@ -118,8 +122,15 @@ impl Api {
 
     /// Queues a message of the identity `from` to `recipient`.
     async fn queue(&self, from: u64, recipient: &str) {
+        let kind = SendingIdentityType::Transactional;
+        self.queue_of(from, kind, recipient).await;
+    }
+
+    /// The same of what an identity of `kind` sends.
+    async fn queue_of(&self, from: u64, kind: SendingIdentityType, recipient: &str) {
         let message = OutboundMessage {
             source: Source::Identity(identity(from)),
+            kind,
             envelope: Envelope {
                 peer: Ipv4Addr::new(192, 0, 2, 10).into(),
                 hello: String::new(),
@@ -762,7 +773,7 @@ async fn a_record_says_whether_its_recipient_is_suppressed_now() {
     );
     assert_eq!(found.answer.as_deref(), Some("No such user"));
     let lasts = i64::try_from(SUPPRESSION_LIST_RETENTION.as_millis()).expect("small");
-    assert_eq!(found.expires_at_unix_ms, AT + lasts);
+    assert_eq!(found.expires_at_unix_ms, Some(AT + lasts));
     assert!(api.record(2).await.suppression.is_none());
 
     // One refused at `RCPT`, which never got into a message.
@@ -798,6 +809,48 @@ async fn a_record_says_whether_its_recipient_is_suppressed_now() {
     assert_eq!(shown.cause, SuppressionCause::InvalidAddress.name());
     assert_eq!(shown.delivery, delivery(7).to_string());
     assert_eq!(shown.expires_at_unix_ms, by.expires_at_unix_ms);
+}
+
+/// How they asked, that the list has them for it, and where the message stands.
+#[tokio::test]
+async fn a_record_says_that_its_recipient_unsubscribed_and_how() {
+    let api = Api::new("unsubscribed").await;
+    let identities = Arc::new(Identities::load(&api.store).await.expect("loaded"));
+    let keys = UnsubscribeKeys::load(&api.store, AT).await.expect("loaded");
+    let outbound = Arc::new(Outbound::new(Arc::clone(&api.clock) as _));
+    let unsubscribes = Arc::new(Unsubscribes::new(identities, Arc::new(keys), outbound));
+    for (number, way, expected) in [
+        (1, UnsubscribeWay::Link, "delivery.unsubscribed.link"),
+        (2, UnsubscribeWay::Mail, "delivery.unsubscribed.mail"),
+    ] {
+        let address = format!("user0{number}@example.net");
+        let list = SendingIdentityType::List;
+        api.queue_of(1, list, &address).await;
+        let accepted = reply("mx.example.net", 250, (2, 0, 0), "ok");
+        api.attempt(AttemptResult::Delivered(accepted)).await;
+        let recipient = NonZeroU64::new(number).expect("from 1");
+        let of = Unsubscriber {
+            recipient: SendingRecipientId::from_allocated(recipient),
+            delivery: delivery(number),
+        };
+        let outcome = unsubscribes.unsubscribe(&api.store, of, way, AT, |_| ());
+        let outcome = outcome.await;
+        assert_eq!(outcome, UnsubscribeOutcome::Unsubscribed);
+
+        let record = api.record(number).await;
+        assert_eq!(record.delivery.status, "delivered");
+        let (events, _) = steps(&record);
+        let last = events.last().expect("one");
+        assert_eq!(last.status, "unsubscribed");
+        assert_eq!(code(&last.cause), Some(expected));
+        let found = record.suppression.expect("on the list");
+        assert_eq!(found.cause, SuppressionCause::Unsubscribed.name());
+        assert_eq!(found.delivery, delivery(number).to_string());
+        assert_eq!((found.code, found.expires_at_unix_ms), (None, None));
+    }
+    let search = json!({ "status": "unsubscribed" });
+    let (status, text) = api.send(Method::POST, DELIVERY_RECORDS_PATH, &search).await;
+    assert_eq!(status, UNPROCESSABLE, "no record stands there: {text}");
 }
 
 /// The longest texts there can be, each character of them the worst for JSON.

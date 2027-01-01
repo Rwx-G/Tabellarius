@@ -22,7 +22,7 @@ use tabellarius_types::limits::{
     SUBMISSIONS_ACCEPTED_AT_ONCE, SUBMISSIONS_LARGE_ACCEPTED_AT_ONCE,
     SUPPRESSED_RECORDS_WAITING_MAX,
 };
-use tabellarius_types::sending::SendingLimits;
+use tabellarius_types::sending::{SendingIdentityType, SendingLimits};
 use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore};
 
 use crate::content::{Announced, MayBeStored};
@@ -36,6 +36,8 @@ use crate::turns::is_large;
 pub struct SubmittedMail<S> {
     /// Who submits it.
     pub source: Source,
+    /// What sort of mail they send.
+    pub kind: SendingIdentityType,
     /// What they may send. The message takes a place for each recipient, those
     /// of this server too, when it is asked whether it may be stored. It has
     /// them back if nothing of it is stored, and keeps them if that is not
@@ -465,6 +467,7 @@ where
     let asked = Arc::clone(&permit);
     let message = OutboundMessage {
         source,
+        kind: mail.kind,
         envelope: mail.envelope,
         recipients,
         findings: kept(&ServerFindings::default()),

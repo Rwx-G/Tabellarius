@@ -23,7 +23,9 @@ pub const SEALED_FIELDS: &[&str] = &[
 ];
 
 /// The fields signed as often as a message has them: a mailing list that passes
-/// it on may add its own, and the signature holds.
+/// it on may add its own, and the signature holds. Those that each copy of List
+/// mail has for its recipient are the last: whoever signs the copies hashes the
+/// others once.
 pub const COVERED_FIELDS: &[&str] = &[
     "Sender",
     "In-Reply-To",
@@ -39,11 +41,11 @@ pub const COVERED_FIELDS: &[&str] = &[
     "List-Id",
     "List-Help",
     "List-Subscribe",
-    "List-Unsubscribe",
-    "List-Unsubscribe-Post",
     "List-Post",
     "List-Owner",
     "List-Archive",
+    "List-Unsubscribe",
+    "List-Unsubscribe-Post",
 ];
 
 const CRLF: &[u8] = b"\r\n";

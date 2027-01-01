@@ -47,6 +47,8 @@ pub const SENDER_OF_A_PATTERN: &str = "news-1@example.net";
 /// An address on the Suppression list of the identity, as every one that begins
 /// so.
 pub const GONE: &str = "gone@elsewhere.example";
+/// An address on that list because its recipient asked for it.
+pub const UNSUBSCRIBED: &str = "unsubscribed@elsewhere.example";
 /// The name the host of the client gives itself.
 const HELLO: &str = "app.example";
 /// What stands for the id of a message.
@@ -250,6 +252,7 @@ impl SubmissionSite for FakeSubmissionSite {
         &'a self,
         asked: SendingIdentityId,
         recipient: &'a AddressKey,
+        is_local: bool,
     ) -> Pin<Box<dyn Future<Output = Result<Option<SuppressedBy>, SuppressionUnread>> + Send + 'a>>
     {
         Box::pin(async move {
@@ -257,11 +260,17 @@ impl SubmissionSite for FakeSubmissionSite {
             if !self.is_list_read.load(Ordering::Relaxed) {
                 return Err(SuppressionUnread);
             }
+            assert_eq!(is_local, recipient.as_str().ends_with("@example.org"));
             let is_gone = recipient.as_str().starts_with("gone");
-            Ok(is_gone.then_some(SuppressedBy {
-                cause: SuppressionCause::InvalidAddress,
+            let has_unsubscribed = recipient.as_str() == UNSUBSCRIBED;
+            let cause = match has_unsubscribed {
+                true => SuppressionCause::Unsubscribed,
+                false => SuppressionCause::InvalidAddress,
+            };
+            Ok((is_gone || has_unsubscribed).then_some(SuppressedBy {
+                cause,
                 failure: DeliveryId::from_allocated(NonZeroU64::MIN),
-                expires_at_unix_ms: Some(0),
+                expires_at_unix_ms: cause.expires().then_some(0),
             }))
         })
     }

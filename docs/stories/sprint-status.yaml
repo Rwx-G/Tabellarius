@@ -120,7 +120,7 @@ development_status:
   5-9-attribute-every-bounce-to-its-message-and-recipient: done
   5-10-classify-bounces-and-keep-a-suppression-list-per-identity: done
   5-11-search-the-delivery-history-and-read-a-decoded-delivery-reco: done
-  5-12-add-one-click-unsubscribe-for-list-identities: ready-for-dev
+  5-12-add-one-click-unsubscribe-for-list-identities: done
   epic-5-retrospective: optional
 
   epic-6: backlog

@@ -200,6 +200,7 @@ An application, a shop or a list for instance, gets a Sending identity in the pl
 - `535 5.7.8` is said of a wrong secret, an unknown name, a suspended identity and an application outside of `--source` alike.
 - `suspend` stops an identity at once and keeps its credentials for `resume`; `delete` takes them with it.
 - Mail that leaves for another server has a return path made for each recipient, `b+` and a token at the domain of `From`. A server that took a message and could not deliver it reports it there, and the Delivery history says so. **Until the Cutover these reports are lost**: the `MX` of the domain is still the other server, which has no such address. They put nobody on a [Suppression list](bounces.md) either. What a server refuses at once is known all the same. A suspended identity still gets its bounces, a deleted one does not.
+- The mail of an identity of the type `list` leaves with a link and an address to unsubscribe ([List mail](list-identities.md)). Until the Cutover the link works, on the host name of this server, and the address does not, for the same reason.
 - `tabellarius admin bounce-key show` lists the keys behind these addresses. After a leak, `tabellarius admin bounce-key rotate --reason "..."` makes another one at once; bounces to the addresses made before are taken for 7 days more. When `show` says that no key signs, the server could not store its first one, for a full disk as a rule: mail still comes in, and what is to leave waits until there is room.
 
 ### Mail clients

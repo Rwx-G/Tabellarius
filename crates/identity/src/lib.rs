@@ -51,7 +51,9 @@
 //!   while no identity can go, so none appears once its identity did. The first
 //!   one of a recipient stays until it ends.
 //! - It counts for as long as a setting says from when it was made
-//!   ([`SuppressionPeriod`]), whether or not [`prune_suppressions`] deleted it.
+//!   ([`SuppressionPeriod`]), if it is one that ends
+//!   ([`SuppressionCause::expires`]), whether or not [`prune_suppressions`]
+//!   deleted it.
 //! - [`Identities::suppression`] finds the one of a recipient by an index.
 //!   Nothing holds a list in memory.
 //! - The deletion of an identity starts a flow ([`RemoveSuppressionList`]). The
@@ -67,6 +69,21 @@
 //! server DEK it is derived from, which the row holds back. So a rotation of that
 //! DEK is followed by another key ([`BounceKeys::keep`]), and the older
 //! generation is free once the bounces of the key before are taken no more.
+//!
+//! # List mail
+//!
+//! Each copy of the mail of an identity of the type List carries an
+//! [`UnsubscribeToken`](tabellarius_types::unsubscribe::UnsubscribeToken). It
+//! names the recipient by a row of `queue.db`, which the commit of the message
+//! writes ([`KnowRecipients`]) and which outlives the Delivery record
+//! ([`prune_known_recipients`]).
+//!
+//! [`UnsubscribeKeys`] signs them. Its keys are random and stored sealed, unlike
+//! those of the bounces: a link works for half a year, and a key derived from a
+//! generation of the server DEK would hold that back as long.
+//!
+//! [`Identities::unsubscribe`] puts a recipient on the list for good: that entry
+//! has no end, takes the place of one a bounce made, and never the reverse.
 
 #![forbid(unsafe_code)]
 
@@ -77,6 +94,8 @@ mod dkim;
 mod dkim_ops;
 mod load;
 mod ops;
+mod recipient_ops;
+mod recipients;
 mod service;
 mod snapshot;
 mod suppression;
@@ -85,6 +104,10 @@ mod suppression_ops;
 mod suppression_tests;
 #[cfg(test)]
 mod tests;
+mod unsubscribe;
+mod unsubscribe_ops;
+#[cfg(test)]
+mod unsubscribe_tests;
 
 pub use bounce::{BounceKeyShown, BounceKeys, BounceTokenCheck};
 pub use bounce_ops::{BounceKeyRefusal, MakeBounceKey, PruneBounceKeys};
@@ -98,6 +121,8 @@ pub use ops::{
     Attributes, ChangeIdentity, CreateIdentity, IdentityError, IdentityFamily, IdentityOp,
     OfIdentity, Refusal, uses_of_domain,
 };
+pub use recipient_ops::{DeleteKnownRecipients, KnowRecipients, PruneKnownRecipients};
+pub use recipients::{KnownRecipient, ListRecipients, known_recipient, prune_known_recipients};
 pub use service::{
     ChangeError, CredentialError, Identities, LimitsAsked, NewIdentity, Replacement,
 };
@@ -109,4 +134,8 @@ pub use suppression::{
 pub use suppression_ops::{
     DeleteSuppressionList, PruneSuppressions, RemoveSuppression, RemoveSuppressionList,
     SuppressRecipient, SuppressionCause,
+};
+pub use unsubscribe::{UnsubscribeKeys, Unsubscribed};
+pub use unsubscribe_ops::{
+    MakeUnsubscribeKey, PruneUnsubscribeKeys, SealUnsubscribeKey, UnsubscribeRecipient,
 };

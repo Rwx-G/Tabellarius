@@ -1,10 +1,11 @@
 //! What the two web listeners serve.
 
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::rejection::PathRejection;
-use axum::extract::{Path, Request, State};
+use axum::extract::{Extension, Path, Request, State};
 use axum::http::uri::Authority;
 use axum::http::{HeaderMap, StatusCode, Version, header};
 use axum::middleware::{Next, from_fn, from_fn_with_state, map_response};
@@ -16,8 +17,10 @@ use tabellarius_types::host::{DomainName, Host, HostRole, HostSet};
 use tabellarius_types::mta_sts::{POLICY_PATH, POLICY_TYPE};
 use tokio::sync::watch;
 
+use crate::guard::GuardedRouter;
 use crate::mta_sts::MtaStsPolicies;
 use crate::problem;
+use crate::unsubscribe::ClientAddress;
 
 /// Port 80: the answers to the HTTP-01 challenges in progress, which
 /// `challenges` holds, and for the names of `hosts` a redirection of
@@ -37,13 +40,15 @@ pub fn plain_web(challenges: Arc<HttpChallenges>, hosts: watch::Receiver<Arc<Hos
 /// domain holds because of that certificate (RFC 8461, section 3.3).
 ///
 /// The names `mta-sts` of the Hosted domains serve their MTA-STS policy, and
-/// the content host the content of messages, which no other name serves. No
+/// the content host the content of messages, which no other name serves. The
+/// host of the web, which is the mail host, serves the links to unsubscribe. No
 /// other page is served yet.
 #[derive(Clone)]
 pub struct SecureWeb {
     hosts: watch::Receiver<Arc<HostSet>>,
     policies: MtaStsPolicies,
     content: Option<Content>,
+    unsubscribe: Option<GuardedRouter>,
 }
 
 /// The name of the handshake a request came after.
@@ -59,6 +64,7 @@ impl SecureWeb {
             hosts,
             policies,
             content: None,
+            unsubscribe: None,
         }
     }
 
@@ -70,9 +76,18 @@ impl SecureWeb {
         }
     }
 
-    /// What a connection serves whose handshake named `server_name`; nothing
-    /// but refusals when it named no host.
-    pub fn after_handshake(&self, server_name: Option<&str>) -> Router {
+    /// The same with `links` on the host of the web, whose origin
+    /// [`crate::UnsubscribeLinks::routes`] was given.
+    pub fn with_unsubscribe(self, links: GuardedRouter) -> Self {
+        Self {
+            unsubscribe: Some(links),
+            ..self
+        }
+    }
+
+    /// What a connection from `client` serves whose handshake named `server_name`;
+    /// nothing but refusals when it named no host.
+    pub fn after_handshake(&self, server_name: Option<&str>, client: IpAddr) -> Router {
         let named = server_name.and_then(|name| DomainName::parse(name).ok());
         let Some(named) = named else {
             return Router::new()
@@ -92,6 +107,15 @@ impl SecureWeb {
                 .layer(from_fn_with_state(served, of_the_handshake))
                 .layer(from_fn(of_one_host))
                 .layer(map_response(async |response: Response| protected(response)));
+        }
+        if role == Some(HostRole::Mail)
+            && let Some(links) = self.unsubscribe.clone()
+        {
+            return links
+                .into_router()
+                .layer(Extension(ClientAddress(client)))
+                .layer(from_fn_with_state(served, of_the_handshake))
+                .layer(from_fn(of_one_host));
         }
         Router::new()
             .route(POLICY_PATH, get(policy))

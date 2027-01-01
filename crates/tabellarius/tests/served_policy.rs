@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,6 +17,8 @@ use tabellarius_types::limits::{FETCH_BODY_MAX_BYTES, MTA_STS_MAX_AGE_MAX};
 use tabellarius_types::mta_sts::{MtaStsMode, POLICY_PATH, POLICY_TYPE, policy_host};
 use tokio::sync::watch;
 use tower::ServiceExt;
+
+const CLIENT: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
 
 fn name(text: &str) -> DomainName {
     DomainName::parse(text).expect("a name")
@@ -40,7 +43,7 @@ async fn the_policy_that_is_served_is_read_as_the_one_it_was_made_from() {
                 .header(HOST, policy_host.as_str())
                 .body(Body::empty())
                 .expect("a request");
-            let router = web.after_handshake(Some(policy_host.as_str()));
+            let router = web.after_handshake(Some(policy_host.as_str()), CLIENT);
             let response = router.oneshot(request).await.expect("answered");
             assert_eq!(response.status(), StatusCode::OK);
             assert_eq!(response.headers()[CONTENT_TYPE], POLICY_TYPE);

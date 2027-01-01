@@ -937,6 +937,18 @@ impl Authority {
         host: &str,
         path: &str,
     ) -> Option<String> {
+        self.asked_by("GET", address, server_name, host, path)
+    }
+
+    /// The same by another method, without a body.
+    fn asked_by(
+        &self,
+        method: &str,
+        address: SocketAddr,
+        server_name: &str,
+        host: &str,
+        path: &str,
+    ) -> Option<String> {
         let stream = dial(address);
         stream.set_nonblocking(true).expect("set");
         current_thread().block_on(async {
@@ -947,7 +959,7 @@ impl Authority {
                 .await
                 .ok()?;
             let request =
-                format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+                format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
             stream.write_all(request.as_bytes()).await.expect("sent");
             let mut answer = String::new();
             stream.read_to_string(&mut answer).await.expect("read");
@@ -3091,7 +3103,7 @@ fn create_sending_credential(site: &Site, label: &str) -> (String, String) {
 }
 
 /// No mail leaves here, so the list stays empty. The tests of outbound mail fill
-/// one.
+/// one, and `outbound::unsubscribed` another.
 #[test]
 fn the_suppression_list_of_an_identity_is_read_and_its_time_set() {
     let site = Site::new();

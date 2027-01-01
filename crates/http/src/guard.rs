@@ -4,8 +4,10 @@
 //! change needs two things that a page of somebody else cannot have a browser
 //! send: the header [`REQUEST_HEADER`], and an `Origin` that is that of the
 //! server. They are asked for before the cookie is looked at, and of every
-//! change, with a cookie or without. A server that has several origins takes a
-//! change from the one that its `Host` names, and not from another of them.
+//! change, with a cookie or without, but of one whose address is signed
+//! ([`RouteClass::SignedUrl`]): that one takes no cookie. A server that has
+//! several origins takes a change from the one that its `Host` names, and not
+//! from another of them.
 //!
 //! A route is added with its [`RouteClass`] or not at all, and
 //! [`GuardedRoutes::routes`] lists them for the test that asks each of them for
@@ -16,7 +18,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use axum::Router;
-use axum::extract::{Request, State};
+use axum::extract::{DefaultBodyLimit, MatchedPath, Request, State};
 use axum::handler::Handler;
 use axum::http::{Extensions, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{Next, from_fn_with_state, map_response};
@@ -44,6 +46,10 @@ pub enum RouteClass {
     PreSession,
     /// Anybody. It shows nothing of anybody.
     Public,
+    /// Whoever has the address, in which a token of this server says what it is
+    /// for. A page of somebody else can have a browser ask for it, a change too:
+    /// the token alone counts, and no cookie is looked at.
+    SignedUrl,
 }
 
 /// A route that was added.
@@ -115,7 +121,7 @@ impl<S: Clone + Send + Sync + 'static> GuardedRoutes<S> {
             RouteClass::Session => {
                 answers.route_layer(from_fn_with_state(Arc::clone(&self.find), with_session))
             }
-            RouteClass::PreSession | RouteClass::Public => answers,
+            RouteClass::PreSession | RouteClass::Public | RouteClass::SignedUrl => answers,
         };
         self.router = self.router.route(path, answers);
         self.routes.push(GuardedRoute {
@@ -126,6 +132,14 @@ impl<S: Clone + Send + Sync + 'static> GuardedRoutes<S> {
         self
     }
 
+    /// Has the bodies of the requests to the routes there are by now follow
+    /// `limit`, below that of their connection.
+    #[must_use]
+    pub(crate) fn with_bodies_of(mut self, limit: DefaultBodyLimit) -> Self {
+        self.router = self.router.route_layer(limit);
+        self
+    }
+
     /// Every route there is.
     pub fn routes(&self) -> &[GuardedRoute] {
         &self.routes
@@ -133,11 +147,15 @@ impl<S: Clone + Send + Sync + 'static> GuardedRoutes<S> {
 
     /// The routes, behind their guard.
     pub fn router(self, state: S) -> GuardedRouter {
+        let guarded = Guarded {
+            origins: self.origins,
+            routes: self.routes,
+        };
         let router = self
             .router
             .fallback(async || problem(StatusCode::NOT_FOUND, None))
             .method_not_allowed_fallback(async || problem(StatusCode::METHOD_NOT_ALLOWED, None))
-            .layer(from_fn_with_state(self.origins.into(), guard))
+            .layer(from_fn_with_state(Arc::new(guarded), guard))
             .layer(map_response(async |response: Response| private(response)))
             .with_state(state);
         GuardedRouter(router)
@@ -169,6 +187,26 @@ impl Service<Request> for GuardedRouter {
     }
 }
 
+/// What the guard knows.
+struct Guarded {
+    origins: Vec<WebOrigin>,
+    routes: Vec<GuardedRoute>,
+}
+
+impl Guarded {
+    /// Whether `request` is for a path whose every route is a signed address.
+    fn is_signed(&self, request: &Request) -> bool {
+        let Some(path) = request.extensions().get::<MatchedPath>() else {
+            return false;
+        };
+        let routes = self.routes.iter();
+        let mut routes = routes
+            .filter(|route| route.path == path.as_str())
+            .peekable();
+        routes.peek().is_some() && routes.all(|route| route.class == RouteClass::SignedUrl)
+    }
+}
+
 /// The one value of the header `name`, when there is one and no more.
 fn only<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Option<&'a [u8]> {
     let mut values = headers.get_all(name).iter();
@@ -176,7 +214,7 @@ fn only<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Option<&'a [u8]> {
     values.next().is_none().then(|| value.as_bytes())
 }
 
-async fn guard(State(origins): State<Arc<[WebOrigin]>>, request: Request, next: Next) -> Response {
+async fn guard(State(guarded): State<Arc<Guarded>>, request: Request, next: Next) -> Response {
     let headers = request.headers();
     // A name that leads here is not ours for that (DNS rebinding), and a proxy may
     // read two of them for another one than we do.
@@ -184,14 +222,14 @@ async fn guard(State(origins): State<Arc<[WebOrigin]>>, request: Request, next: 
         Some(_) => None,
         None => only(headers, &header::HOST),
     };
-    let Some(host) = host else {
+    let Some(host) = host.and_then(|host| std::str::from_utf8(host).ok()) else {
         return problem(StatusCode::BAD_REQUEST, None);
     };
-    let named = |origin: &&WebOrigin| origin.authority().as_bytes() == host;
-    let Some(origin) = origins.iter().find(named) else {
+    let named = |origin: &&WebOrigin| origin.is_named_by(host);
+    let Some(origin) = guarded.origins.iter().find(named) else {
         return problem(StatusCode::MISDIRECTED_REQUEST, None);
     };
-    if !request.method().is_safe() {
+    if !request.method().is_safe() && !guarded.is_signed(&request) {
         let is_asked = only(headers, &REQUEST_HEADER) == Some(REQUEST_HEADER_VALUE.as_bytes());
         let is_ours = only(headers, &header::ORIGIN) == Some(origin.as_str().as_bytes());
         if !is_asked || !is_ours {

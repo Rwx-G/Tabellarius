@@ -13,6 +13,7 @@ use tabellarius_types::id::{AllocatedId, DeliveryId, SendingIdentityId};
 use tabellarius_types::limits::{
     OUTBOUND_ANSWER_TEXT_MAX_BYTES, OUTBOUND_HOST_MAX_BYTES, OUTBOUND_REMOTE_ID_MAX_BYTES,
 };
+use tabellarius_types::sending::SendingIdentityType;
 
 use crate::bounces::BounceReport;
 use crate::message::{
@@ -21,6 +22,7 @@ use crate::message::{
 };
 use crate::ops::stored;
 use crate::suppressed::SuppressedBy;
+use crate::unsubscribes::UnsubscribeWay;
 
 /// Why a row of the messages that leave cannot be read.
 #[derive(Debug, thiserror::Error)]
@@ -92,7 +94,7 @@ coded! {
 
 coded! {
     /// What happened to a message on its way to one recipient, and thus where
-    /// it stands: the last event is the status.
+    /// it stands: the last event is the status, but for those that say never.
     DeliveryStatus, "status of a delivery":
     /// It was submitted. Never the status, for [`Self::Queued`] comes with it.
     Submitted = 1,
@@ -113,6 +115,9 @@ coded! {
     /// The Suppression list of its identity had the recipient, so nothing was
     /// sent to it.
     Suppressed = 9,
+    /// The recipient asked for no more mail of its sender, by this message. Never
+    /// the status, which stays what it was.
+    Unsubscribed = 10,
 }
 
 impl DeliveryStatus {
@@ -136,6 +141,7 @@ impl DeliveryStatus {
             Self::Dropped => "dropped",
             Self::BouncedAsync => "bounced-async",
             Self::Suppressed => "suppressed",
+            Self::Unsubscribed => "unsubscribed",
         }
     }
 
@@ -144,10 +150,11 @@ impl DeliveryStatus {
         Self::ALL.iter().copied().find(|it| it.name() == name)
     }
 
-    /// Those a record can have: a submission is only ever its first event.
+    /// Those a record can have: a submission is only ever its first event, and an
+    /// unsubscribe changes none.
     pub fn of_records() -> impl Iterator<Item = Self> {
         let all = Self::ALL.iter().copied();
-        all.filter(|it| *it != Self::Submitted)
+        all.filter(|it| !matches!(it, Self::Submitted | Self::Unsubscribed))
     }
 }
 
@@ -207,6 +214,9 @@ pub(crate) fn id_of<I: AllocatedId>(value: i64) -> Result<I, DamagedRow> {
 pub struct OutboundMessage<S> {
     /// Who has it sent.
     pub source: Source,
+    /// What they send. The external recipients of List mail are noted in the same
+    /// commit, for the links its copies have.
+    pub kind: SendingIdentityType,
     /// What the submitter said of it. The address of the client goes into the
     /// inbound record of the local recipients alone. Its own list of
     /// recipients is not looked at.
@@ -269,6 +279,8 @@ const DETAIL_VERSION: u8 = 1;
 const REPORT_VERSION: u8 = 2;
 /// What suppressed the recipient, alone too.
 const SUPPRESSED_VERSION: u8 = 3;
+/// The way in alone: an unsubscribe has nothing else.
+const UNSUBSCRIBE_VERSION: u8 = 4;
 
 /// The value of `row`, which has `version`.
 pub(crate) fn of_version<T: for<'de> Deserialize<'de>>(
@@ -547,14 +559,18 @@ pub struct EventDetail {
     /// is nothing else then.
     #[serde(skip)]
     pub suppressed_by: Option<SuppressedBy>,
+    /// How the recipient asked, for an unsubscribe, which has nothing else.
+    #[serde(skip)]
+    pub unsubscribed_by: Option<UnsubscribeWay>,
 }
 
 impl EventDetail {
     pub(crate) fn to_row(&self) -> Result<Vec<u8>, CodecError> {
-        match (&self.report, &self.suppressed_by) {
-            (Some(report), _) => versioned(REPORT_VERSION, report),
-            (None, Some(by)) => versioned(SUPPRESSED_VERSION, by),
-            (None, None) => versioned(DETAIL_VERSION, self),
+        match (&self.report, &self.suppressed_by, &self.unsubscribed_by) {
+            (Some(report), _, _) => versioned(REPORT_VERSION, report),
+            (None, Some(by), _) => versioned(SUPPRESSED_VERSION, by),
+            (None, None, Some(way)) => versioned(UNSUBSCRIBE_VERSION, way),
+            (None, None, None) => versioned(DETAIL_VERSION, self),
         }
     }
 
@@ -566,6 +582,10 @@ impl EventDetail {
             }),
             Some(&SUPPRESSED_VERSION) => Ok(Self {
                 suppressed_by: Some(of_version(row, SUPPRESSED_VERSION)?),
+                ..Self::default()
+            }),
+            Some(&UNSUBSCRIBE_VERSION) => Ok(Self {
+                unsubscribed_by: Some(of_version(row, UNSUBSCRIBE_VERSION)?),
                 ..Self::default()
             }),
             _ => of_version(row, DETAIL_VERSION),

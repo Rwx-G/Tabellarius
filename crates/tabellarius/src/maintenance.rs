@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use tabellarius_alert::Alerts;
 use tabellarius_auth::Auth;
-use tabellarius_identity::{SuppressionPeriod, prune_suppressions, remove_deleted_lists};
+use tabellarius_identity::{
+    SuppressionPeriod, prune_known_recipients, prune_suppressions, remove_deleted_lists,
+};
 use tabellarius_queue::{AttemptSweep, MtaStsPolicies, Outbound, SendingCounts, TlsFallbacks};
 use tabellarius_store::{
     IntentFailed, IntentId, IntentSweep, MaintenanceReport, Store, StoreError,
@@ -41,8 +43,8 @@ pub(crate) struct Tended {
 
 /// Calls [`Store::maintain`] every `interval` until the store is closed,
 /// follows the intents the startup sweep and that call leave open, and
-/// ends the outbound mail past its time, removes the Suppression lists that a
-/// deletion left, and prunes what is past its retention.
+/// ends the outbound mail past its time, removes the Suppression lists and the
+/// known recipients that a deletion left, and prunes what is past its retention.
 /// Once a day it goes through the accounts, of which `account_after` gives the
 /// first or the one after another, and prunes the records of their changes.
 /// `scrubber` makes what the alerts quote fit to be stored and shown.
@@ -115,6 +117,10 @@ pub(crate) async fn run(
                 (
                     "entries of the Suppression lists",
                     prune_suppressions(&store, suppressed).await,
+                ),
+                (
+                    "recipients of List mail",
+                    prune_known_recipients(&store, now).await,
                 ),
                 (
                     "rows of the attempts to deliver",
@@ -484,6 +490,7 @@ pub(crate) mod tests {
         ALERT_RETENTION, ALERTS_OPEN_MAX, CHANGE_LOG_RETENTION, INBOUND_RECORD_RETENTION,
     };
     use tabellarius_types::peer::OriginalClient;
+    use tabellarius_types::sending::SendingIdentityType;
 
     use super::*;
     use crate::bootstrap::LogLevel;
@@ -735,6 +742,7 @@ pub(crate) mod tests {
             let nobody = tabellarius_types::id::SendingIdentityId::from_allocated;
             let message = OutboundMessage {
                 source: Source::Identity(nobody(std::num::NonZeroU64::MIN)),
+                kind: SendingIdentityType::Transactional,
                 envelope: Envelope {
                     peer: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
                     hello: String::new(),

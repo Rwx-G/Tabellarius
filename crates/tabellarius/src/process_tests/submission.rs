@@ -5,6 +5,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use tabellarius_tls::ClientStream;
 use tabellarius_types::limits::SENDING_RECIPIENTS_RATE_MAX;
+use tabellarius_types::sending::SendingIdentityType;
 use tokio::io::AsyncBufReadExt;
 
 use super::inbound::mail_in;
@@ -160,14 +161,13 @@ pub(super) fn add_the_shop(site: &Site) -> String {
 
 /// The same for one that may send as `sender`.
 pub(super) fn add_the_shop_sending_as(site: &Site, sender: &str) -> String {
+    add_the_shop_of(site, sender, SendingIdentityType::Transactional)
+}
+
+/// The same for one of `kind`.
+pub(super) fn add_the_shop_of(site: &Site, sender: &str, kind: SendingIdentityType) -> String {
     let most = SENDING_RECIPIENTS_RATE_MAX.to_string();
-    let line = [
-        "sending-identity",
-        "create",
-        SHOP,
-        "--type",
-        "transactional",
-    ];
+    let line = ["sending-identity", "create", SHOP, "--type", kind.name()];
     let limits = [
         "--per-minute",
         &most,

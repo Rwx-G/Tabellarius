@@ -129,9 +129,11 @@ async fn one_in_any_other_state_stays_as_it_is() {
         store.tamper(QUEUE, &sql).await.expect("written");
         let expected = match status {
             DeliveryStatus::Delivered => None,
-            DeliveryStatus::Submitted | DeliveryStatus::Queued | DeliveryStatus::Deferred => {
-                Some(BounceRefused::Waits)
-            }
+            // The last one is no state either.
+            DeliveryStatus::Submitted
+            | DeliveryStatus::Queued
+            | DeliveryStatus::Deferred
+            | DeliveryStatus::Unsubscribed => Some(BounceRefused::Waits),
             _ => Some(BounceRefused::FailedAlready),
         };
         let outcome = outbound()

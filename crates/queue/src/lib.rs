@@ -75,6 +75,10 @@
 //! that address is of, and [`Outbound::record_bounce`] adds the event, once, and only to a
 //! record that was delivered.
 //!
+//! A recipient of List mail may ask for no more of it: [`Unsubscribes`] puts them
+//! on the Suppression list of the identity, adds an event that changes no status,
+//! and ends the copies that wait for them.
+//!
 //! [`SendingCounts`] says whether a Sending identity may write to that many
 //! recipients now: whoever submits takes the places first. Nothing else here
 //! checks who may send what, and nothing here speaks SMTP.
@@ -84,13 +88,15 @@
 //! [`Judgment`] says what a failure is about, from the codes in
 //! [`FAILURE_CLASSES`] and the known answers in [`KNOWN_ANSWERS`]. An address
 //! that is none goes on the Suppression list of the identity, which `identity`
-//! keeps in the same database, in the commit that ends the recipient
-//! ([`Outbound::finish`]). `docs/operations/bounces.md` has the table.
+//! keeps in the same database, as it does the recipients of List mail. It gets there
+//! in the commit that ends the recipient ([`Outbound::finish`]).
+//! `docs/operations/bounces.md` has the table.
 //!
 //! - Who is on the list is refused as a message is submitted: [`Outbound::suppression`]
 //!   looks there. The Delivery record of the refusal is added with the message the
 //!   others have ([`suppressed_op`]), or without one ([`record_suppressed`]).
-//! - Who waits already ends before the next attempt ([`Outbound::end_suppressed`]).
+//! - Who waits already ends before the next attempt, or just before their turn in
+//!   it ([`Outbound::look_up`]).
 //! - What the policy of a receiver refused is for the Administrator:
 //!   [`policy_failures`] reads it from the history.
 //!
@@ -133,13 +139,14 @@ mod sql;
 mod suppressed;
 #[cfg(test)]
 mod tests;
+mod unsubscribes;
 
 pub use attempts::{
     AppliedPolicy, Attempt, AttemptDetail, AttemptSweep, Downgrade, FallbackCause, PolicyMode,
     Protection, TlsFailure, TlsFailureKind, TlsWay, attempts, record_attempts,
 };
 pub use bounces::{BounceRefused, BounceReport, RecordBounce, SentDelivery, sent_delivery};
-pub use claims::{Claim, ClaimedRecipient, Outbound, WaitingRecipients};
+pub use claims::{Claim, ClaimedRecipient, LookedUp, Outbound, WaitingRecipients};
 pub use failure_classes::{ClassRow, Codes, FAILURE_CLASSES, FailureClass, Judgment};
 pub use fallbacks::{FallbackNotKept, TlsFallback, TlsFallbacks};
 pub use history::{
@@ -179,3 +186,4 @@ pub use suppressed::{
     EndSuppressed, PruneSuppressed, RecordSuppressed, SuppressedBy, SuppressedRecipient,
     record_suppressed, suppressed_op,
 };
+pub use unsubscribes::{RecordUnsubscribe, UnsubscribeWay, Unsubscribes};

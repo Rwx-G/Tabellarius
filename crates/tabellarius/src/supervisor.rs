@@ -37,12 +37,14 @@ use tabellarius_dns::{Dns, TrustAnchor};
 use tabellarius_dnscheck::outbound::{Ipv6Site, Ipv6Watch};
 use tabellarius_dnscheck::{Lookup, Verifier, published_dkim_through};
 use tabellarius_fetch::{Fetcher, Policies};
-use tabellarius_http::SecureWeb;
-use tabellarius_identity::{BounceKeys, DkimKeys, Identities};
-use tabellarius_queue::{MtaStsPolicies, Outbound, SendingCounts, TlsFallbacks};
+use tabellarius_http::{SecureWeb, UnsubscribeLinks};
+use tabellarius_identity::{BounceKeys, DkimKeys, Identities, UnsubscribeKeys};
+use tabellarius_queue::{
+    MtaStsPolicies, Outbound, SendingCounts, TlsFallbacks, UnsubscribeWay, Unsubscribes,
+};
 use tabellarius_sandbox::{Program, Role, Sandbox};
 use tabellarius_smtp::outbound::{self as outbound_mail, Delivery, Internet, KeptInQueue};
-use tabellarius_smtp::{Bounces, SubmissionServer};
+use tabellarius_smtp::{Bounces, MailedUnsubscribes, SubmissionServer};
 use tabellarius_spam::learning::Learner;
 use tabellarius_spam::reputation::{self, Reputation};
 use tabellarius_spam::{ClientChecks, SenderChecks};
@@ -56,6 +58,7 @@ use tabellarius_types::limits::{
     DRAIN_DEADLINE_DEFAULT, DRAIN_EXIT_RESERVE, DRAIN_HOLDER_WAIT, DRAIN_STORE_RESERVE,
     MAINTENANCE_INTERVAL, RUNTIME_WORKER_THREADS_MAX,
 };
+use tabellarius_types::origin::WebOrigin;
 use tabellarius_types::{Clock, SystemClock};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::Notify;
@@ -82,6 +85,7 @@ use crate::settings::{
 use crate::shadow::{Shadow, Turns, Writing};
 use crate::spam::{self, RejectionLog};
 use crate::submission::{StoredIdentities, SubmissionPorts};
+use crate::unsubscribes::WebUnsubscribes;
 use crate::web_pages;
 use crate::{dns_status, exit_status, logging, maintenance, policy_refusals, secrets, watchdog};
 
@@ -245,6 +249,13 @@ struct Server {
     metrics: Arc<Metrics>,
 }
 
+/// What makes the addresses and links in mail that leaves by which others come
+/// back to this server.
+struct Returning {
+    bounce_keys: Arc<BounceKeys>,
+    unsubscribes: Arc<Unsubscribes>,
+}
+
 /// What a running server is made of, apart from the store.
 struct Running {
     stop: CancellationToken,
@@ -254,6 +265,8 @@ struct Running {
     directory: Arc<Directory>,
     identities: Arc<Identities>,
     bounce_keys: Arc<BounceKeys>,
+    unsubscribe_keys: Arc<UnsubscribeKeys>,
+    unsubscribes: Arc<Unsubscribes>,
     dkim: Arc<DkimKeys>,
     auth: Arc<Auth>,
     reception: Arc<Reception>,
@@ -467,12 +480,50 @@ impl Server {
                 describe(&error)
             )
         })?);
+        let identities = Identities::load(store)
+            .await
+            .map_err(|error| format!("cannot load the Sending identities: {}", describe(&error)))?;
+        let identities = Arc::new(identities);
+        let outbound = Outbound::new(Arc::clone(&self.clock)).with_suppressions(
+            Arc::clone(&identities),
+            self.outbound.suppression_retention(),
+        );
+        let outbound = Arc::new(outbound);
+        let unsubscribe_keys = UnsubscribeKeys::load(store, self.clock.now_unix_ms())
+            .await
+            .map_err(|error| {
+                format!(
+                    "cannot load the keys of the links to unsubscribe: {}",
+                    describe(&error)
+                )
+            })?;
+        let unsubscribe_keys = Arc::new(unsubscribe_keys);
+        let unsubscribes = Unsubscribes::new(
+            Arc::clone(&identities),
+            Arc::clone(&unsubscribe_keys),
+            Arc::clone(&outbound),
+        );
+        let metrics = Arc::clone(&self.metrics);
+        let count_ended = move |ended| metrics.count_suppressed(ended);
+        let unsubscribes = Arc::new(unsubscribes.with_ended(Box::new(count_ended)));
+        let web_host = directory.hosts().borrow().web_host().clone();
+        let links = UnsubscribeLinks::routes(WebOrigin::of(&web_host));
+        let links = links.router(Arc::new(UnsubscribeLinks::new(
+            Arc::new(WebUnsubscribes {
+                store: Arc::clone(store),
+                unsubscribes: Arc::clone(&unsubscribes),
+                clock: Arc::clone(&self.clock),
+                metrics: Arc::clone(&self.metrics),
+            }),
+            Arc::clone(&self.clock),
+        )));
         let web = Web {
             secure: SecureWeb::new(
                 directory.hosts(),
                 self.mta_sts.policies(Arc::clone(&directory)),
             )
-            .with_content(content),
+            .with_content(content)
+            .with_unsubscribe(links),
             plain: tabellarius_http::plain_web(issuance.http_challenges(), directory.hosts()),
             admin: admin_origins
                 .map(|origins| labeling.routes(origins).router(Arc::clone(&labeling))),
@@ -492,15 +543,6 @@ impl Server {
             Arc::clone(&delivery),
             Arc::clone(&directory),
         ));
-        let identities = Identities::load(store)
-            .await
-            .map_err(|error| format!("cannot load the Sending identities: {}", describe(&error)))?;
-        let identities = Arc::new(identities);
-        let outbound = Outbound::new(Arc::clone(&self.clock)).with_suppressions(
-            Arc::clone(&identities),
-            self.outbound.suppression_retention(),
-        );
-        let outbound = Arc::new(outbound);
         let sending_counts = SendingCounts::load(store, Arc::clone(&self.clock))
             .await
             .map_err(|error| {
@@ -539,6 +581,14 @@ impl Server {
             clock: Arc::clone(&self.clock),
             happened: Box::new(move |outcome| metrics.count_bounce(outcome)),
         };
+        let metrics = Arc::clone(&self.metrics);
+        let mailed = MailedUnsubscribes {
+            store: Arc::clone(store),
+            unsubscribes: Arc::clone(&unsubscribes),
+            happened: Arc::new(move |outcome| {
+                metrics.count_unsubscribe(UnsubscribeWay::Mail, outcome);
+            }),
+        };
         let smtp = Smtp::new(
             InboundSite {
                 directory: Arc::clone(&directory),
@@ -558,6 +608,7 @@ impl Server {
                 )),
             },
             Arc::new(bounces),
+            Arc::new(mailed),
             smtp_tls,
             Arc::clone(&self.clock),
             patience.clone(),
@@ -715,8 +766,11 @@ impl Server {
                 &settings,
                 &directory,
                 &ipv6,
-                &bounce_keys,
                 Arc::clone(&signer),
+                Returning {
+                    bounce_keys: Arc::clone(&bounce_keys),
+                    unsubscribes: Arc::clone(&unsubscribes),
+                },
             ),
         );
         // Not a `job`, which a stop cuts: what a server took is committed.
@@ -855,6 +909,16 @@ impl Server {
             ),
         ));
         background.spawn(job(
+            "unsubscribe-keys",
+            stop.child_token(),
+            secrets::keep_unsubscribe_keys(
+                Arc::clone(&unsubscribe_keys),
+                Arc::clone(store),
+                Arc::clone(&self.clock),
+                MAINTENANCE_INTERVAL,
+            ),
+        ));
+        background.spawn(job(
             "dkim-keys",
             stop.child_token(),
             secrets::keep_dkim_keys(
@@ -874,6 +938,8 @@ impl Server {
             directory,
             identities,
             bounce_keys,
+            unsubscribe_keys,
+            unsubscribes,
             dkim,
             auth,
             reception,
@@ -909,10 +975,14 @@ impl Server {
         settings: &Arc<Settings>,
         directory: &Arc<Directory>,
         ipv6: &Arc<Ipv6Watch>,
-        bounce_keys: &Arc<BounceKeys>,
         signer: Arc<outbound_mail::Signer>,
+        returning: Returning,
     ) -> outbound_mail::Site {
-        let (store, bounce_keys) = (Arc::clone(store), Arc::clone(bounce_keys));
+        let store = Arc::clone(store);
+        let Returning {
+            bounce_keys,
+            unsubscribes,
+        } = returning;
         let [gate, sources] = [(); 2].map(|()| self.outbound.clone());
         let (settings, directory) = (Arc::clone(settings), Arc::clone(directory));
         let (ipv6, metrics) = (Arc::clone(ipv6), Arc::clone(&self.metrics));
@@ -926,6 +996,8 @@ impl Server {
             is_hosted: Box::new(move |domain| directory.snapshot().domains().contains_key(domain)),
             signer,
             bounce_token: Box::new(move |delivery| bounce_keys.token(&store, delivery)),
+            unsubscribes,
+            web_host: self.bootstrap.hosts.web_host().clone(),
             happened: Box::new(move |event| metrics.count_outbound(event)),
         }
     }
@@ -1019,11 +1091,13 @@ impl Server {
                 while running.background.join_next().await.is_some() {}
                 running.sandbox.finish().await;
                 running.submissions.finish().await;
+                running.unsubscribes.finish().await;
                 running.reception.finish().await;
                 running.settings.finish().await;
                 running.directory.finish().await;
                 running.identities.finish().await;
                 running.bounce_keys.finish().await;
+                running.unsubscribe_keys.finish().await;
                 running.dkim.finish().await;
                 running.auth.finish().await;
                 if let Err(error) = running.auth.flush(&store).await {

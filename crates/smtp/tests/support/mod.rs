@@ -19,7 +19,7 @@ use tabellarius_directory::{AccountState, Recipient, Recipients, Resolution, Ste
 use tabellarius_smtp::{
     BounceMail, BounceRefusal, BounceTaken, Bounced, CopiedRecipient, CopyOutcome, Deliver,
     Envelope, Event, Guesses, Message, OpenSessions, Outcome, RefusedRecipients, Server,
-    ShadowCopy, Site, TakeBounces, serve,
+    ShadowCopy, Site, TakeBounces, TakeUnsubscribes, serve,
 };
 use tabellarius_spam::{ClientCheck, SenderCheck};
 use tabellarius_store::Spool;
@@ -27,10 +27,13 @@ use tabellarius_tls::{Certificates, PolicyText, ServerTls};
 use tabellarius_types::address_key::AddressKey;
 use tabellarius_types::bounce::BounceToken;
 use tabellarius_types::host::DomainName;
-use tabellarius_types::id::{AccountId, AllocatedId, DeliveryId};
+use tabellarius_types::id::{
+    AccountId, AllocatedId, DeliveryId, SendingIdentityId, SendingRecipientId,
+};
 use tabellarius_types::limits::SMTP_GUESSES_MAX;
 use tabellarius_types::peer::{OriginalClient, Peer, TrustedRelays};
 use tabellarius_types::shadow::unmarked;
+use tabellarius_types::unsubscribe::{IdHolder, UnsubscribeToken, Unsubscriber};
 use tabellarius_types::{Clock, ManualClock};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_util::sync::CancellationToken;
@@ -158,6 +161,27 @@ pub const DIALOGUES: &[(&str, &str)] = &[
          RCPT TO:<b+aeaaeaaaaaaaaaaaags2ljnfuws2ljnfuws2ljnfuwsq@example.org>\r\n\
          RCPT TO:<b+news@example.org>\r\nDATA\r\nQUIT\r\n",
     ),
+    (
+        "unsubscribes",
+        "EHLO a\r\nMAIL FROM:<>\r\n\
+         RCPT TO:<u+aeaacaaaaaaaaaaabeaaaaaaaaaaaanfuws2ljnfuws2ljnfuws2ljnf@example.org>\r\n\
+         RCPT TO:<u+aeaacaaaaaaaaaaabeaaaaaaaaaaaanfuws2ljnfuws2ljnfuws2ljnf@example.org>\r\n\
+         RCPT TO:<user01@example.org>\r\nRCPT TO:<user01@example.org.shadow.invalid>\r\n\
+         DATA\r\n.\r\nMAIL FROM:<a@example.net>\r\n\
+         RCPT TO:<user01@example.org>\r\n\
+         RCPT TO:<u+aeaacaaaaaaaaaaabeaaaaaaaaaaaanfuws2ljnfuws2ljnfuws2ljnf@example.org>\r\nBDAT 3 LAST\r\na\r\n\
+         MAIL FROM:<>\r\nRCPT TO:<u+aeaacaaaaaaaaaaabeaaaaaaaaaaabffuws2ljnfuws2ljnfuws2ljnf@example.org>\r\n\
+         BDAT 3 LAST\r\na\r\nQUIT\r\n",
+    ),
+    (
+        "refused-unsubscribes",
+        "EHLO a\r\nMAIL FROM:<>\r\n\
+         RCPT TO:<u+aeaacaaaaaaaaaaabeaaaaaaaaaaaaiaaaaaaaaaaaaaaaaaaaaaaaaa@example.org>\r\n\
+         RCPT TO:<u+aeaacaaaaaaaaaaabeaaaaaaaaaaaavfuws2ljnfuws2ljnfuws2ljnf@example.org>\r\n\
+         RCPT TO:<u+aeaacaaaaaaaaaaabeaaaaaaaaaaaa5fuws2ljnfuws2ljnfuws2ljnf@example.org>\r\n\
+         RCPT TO:<u+aeaasaaaaaaaaaaabeaaaaaaaaaaaanfuws2ljnfuws2ljnfuws2ljnf@example.org>\r\n\
+         RCPT TO:<u+news@example.org>\r\nDATA\r\nQUIT\r\n",
+    ),
 ];
 
 /// The key of the tokens of a [`Stage`] has this version, and this MAC for each.
@@ -177,6 +201,30 @@ pub fn return_path(number: u64) -> String {
     let delivery = NonZeroU64::new(number).expect("not 0");
     let token = BounceToken::signed(KEY_VERSION, DeliveryId::from_allocated(delivery), |_| MAC);
     format!("{token}@example.org")
+}
+
+/// The address by which the recipient of the delivery `number` of a [`Stage`]
+/// unsubscribes.
+pub fn unsubscribe_address(number: u64) -> String {
+    let of = Unsubscriber {
+        recipient: SendingRecipientId::from_allocated(NonZeroU64::new(9).expect("not 0")),
+        delivery: DeliveryId::from_allocated(NonZeroU64::new(number).expect("not 0")),
+    };
+    let token = UnsubscribeToken::signed(KEY_VERSION, of, id_holder(&listed()), |_| MAC);
+    format!("{}@example.org", token.local_part())
+}
+
+/// Who gets the List mail of a [`Stage`].
+fn listed() -> AddressKey {
+    AddressKey::of("user01@example.net").expect("an address")
+}
+
+/// Who has the id of the recipient in each token.
+pub fn id_holder(address: &AddressKey) -> IdHolder<'_> {
+    IdHolder {
+        identity: SendingIdentityId::from_allocated(NonZeroU64::MIN),
+        address,
+    }
 }
 
 /// The account `number`.
@@ -515,6 +563,57 @@ impl TakeBounces for FakeBounces {
     }
 }
 
+/// Unsubscribes those whose address a peer of a [`Stage`] writes to, and keeps
+/// them. The number of a delivery says what is known of it, as for the bounces.
+#[derive(Default)]
+pub struct FakeUnsubscribes {
+    pub taken: Mutex<Vec<(u64, i64)>>,
+    /// The tokens that were looked up.
+    pub sought: Mutex<Vec<String>>,
+    /// Those whose message was refused before it was there.
+    pub not_received: Mutex<Vec<u64>>,
+}
+
+impl TakeUnsubscribes for FakeUnsubscribes {
+    fn find(
+        &self,
+        token: UnsubscribeToken,
+    ) -> Pin<Box<dyn Future<Output = Result<Unsubscriber, BounceRefusal>> + Send + '_>> {
+        Box::pin(async move {
+            self.sought.lock().unwrap().push(token.to_string());
+            tokio::task::yield_now().await;
+            let is_right = |_: &[u8], mac: &_| token.key_version() == KEY_VERSION && *mac == MAC;
+            let of = token.verified(Some(id_holder(&listed())), is_right);
+            let of = of.ok_or(BounceRefusal::Unknown)?;
+            match of.delivery.allocated().get() {
+                SENT | EARLY => Ok(of),
+                NOT_FOUND_NOW => Err(BounceRefusal::NotNow),
+                _ => Err(BounceRefusal::Unknown),
+            }
+        })
+    }
+
+    fn not_received(&self, of: Unsubscriber) {
+        let number = of.delivery.allocated().get();
+        self.not_received.lock().unwrap().push(number);
+    }
+
+    fn take(
+        &self,
+        of: Unsubscriber,
+        at_unix_ms: i64,
+    ) -> Pin<Box<dyn Future<Output = BounceTaken> + Send + '_>> {
+        Box::pin(async move {
+            let number = of.delivery.allocated().get();
+            if number == EARLY {
+                return BounceTaken::NotNow;
+            }
+            self.taken.lock().unwrap().push((number, at_unix_ms));
+            BounceTaken::Taken
+        })
+    }
+}
+
 /// What a peer heard of a session, and what the session left.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Heard {
@@ -526,6 +625,8 @@ pub struct Heard {
     pub judged: Vec<Copied>,
     /// The bounces taken, with ids masked.
     pub bounced: Vec<TakenBounce>,
+    /// The deliveries whose recipients unsubscribed, and when.
+    pub unsubscribed: Vec<(u64, i64)>,
     /// What was counted.
     pub events: Vec<Event>,
 }
@@ -560,6 +661,7 @@ pub struct Stage {
     pub site: Arc<FakeSite>,
     pub delivery: Arc<FakeDelivery>,
     pub bounces: Arc<FakeBounces>,
+    pub unsubscribes: Arc<FakeUnsubscribes>,
     pub clock: Arc<ManualClock>,
     /// What the server has: one for [`MAIL_HOST`], that of `certificate`.
     pub certificates: Arc<Certificates>,
@@ -583,6 +685,7 @@ impl Stage {
             copy_outcome: Mutex::new(CopyOutcome::Judged),
         });
         let bounces = Arc::new(FakeBounces::default());
+        let unsubscribes = Arc::new(FakeUnsubscribes::default());
         let clock = Arc::new(ManualClock::new(NOW_UNIX_MS));
         let certificates = Arc::new(Certificates::default());
         let mail_host = DomainName::parse(MAIL_HOST).expect("a domain name");
@@ -592,6 +695,7 @@ impl Stage {
             site: site.clone(),
             delivery: delivery.clone(),
             bounces: bounces.clone(),
+            unsubscribes: unsubscribes.clone(),
             spool,
             clock: clock.clone(),
             tls: Arc::new(ServerTls::new(
@@ -606,6 +710,7 @@ impl Stage {
             site,
             delivery,
             bounces,
+            unsubscribes,
             clock,
             certificates,
             certificate,
@@ -695,11 +800,22 @@ impl Stage {
             }
             bounce.id = SOME_ID.to_owned();
         }
+        // What takes them is not told the id of their message.
+        let unsubscribed = std::mem::take(&mut *self.unsubscribes.taken.lock().unwrap());
+        for line in &mut lines {
+            let id = line
+                .strip_prefix("250 2.0.0 Message ")
+                .and_then(|rest| rest.strip_suffix(" taken"));
+            if let Some(id) = id.map(str::to_owned) {
+                *line = line.replace(&id, SOME_ID);
+            }
+        }
         Heard {
             lines,
             delivered,
             judged,
             bounced,
+            unsubscribed,
             events: std::mem::take(&mut *self.site.events.lock().unwrap()),
         }
     }
@@ -711,6 +827,7 @@ impl Stage {
             site: self.server.site.clone(),
             delivery: self.server.delivery.clone(),
             bounces: self.server.bounces.clone(),
+            unsubscribes: self.server.unsubscribes.clone(),
             spool: self.server.spool.clone(),
             clock: self.server.clock.clone(),
             tls: self.server.tls.clone(),
@@ -743,7 +860,10 @@ impl Stage {
             assert!(is_reply, "{line}");
         }
         let acknowledged = heard.lines.iter().filter(|line| line.contains(SOME_ID));
-        let taken = heard.delivered.len() + heard.judged.len() + heard.bounced.len();
+        let taken = heard.delivered.len()
+            + heard.judged.len()
+            + heard.bounced.len()
+            + heard.unsubscribed.len();
         assert_eq!(acknowledged.count(), taken, "{shown}");
         if peer != RELAY {
             assert_eq!(heard.judged, [], "{shown}");
@@ -755,6 +875,9 @@ impl Stage {
         for bounce in &heard.bounced {
             assert_eq!(bounce.bounced.delivery.allocated().get(), SENT, "{shown}");
             assert!(bounce.text.len() <= self.site.max_message_size());
+        }
+        for (number, _) in &heard.unsubscribed {
+            assert_eq!(*number, SENT, "{shown}");
         }
         for message in &heard.delivered {
             // Whatever a relay says, and nothing anybody else does.

@@ -29,12 +29,12 @@ use tokio::time::{sleep, timeout};
 
 use super::connections::{Connection, Found, Place, Way};
 use super::order::{Fault, Order, groups_of};
-use super::release::release;
+use super::release::{ReleaseError, Released, release};
 use super::route::{Group, Network, Nowhere, Route, Server};
 use super::session::{ClientSession, Deadline, Failure, NotOpened, Opening, Transaction, Verdict};
 use super::signing::Outgoing;
 use super::transport::{Asked, Basis, Choice, Demands, Known, Tlsa, Unmet, decide};
-use super::{Event, Shared};
+use super::{Event, Shared, look_up};
 
 /// Why an attempt stops before its recipients have a result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,12 +81,21 @@ struct Standing {
     /// next one.
     waits_for_turn: bool,
     is_committed: bool,
+    /// Whether it gets nothing now, and no result: a Suppression list had it when
+    /// its turn came, or its entry could not be read.
+    is_out: bool,
 }
 
 impl Standing {
+    /// Whether a server may still be tried for it.
+    fn is_left(&self) -> bool {
+        self.ended.is_none() && !self.is_out
+    }
+
     /// Whether it has a result that no later attempt changes.
     fn is_final(&self) -> bool {
-        self.is_committed && !matches!(self.ended, Some(AttemptResult::Deferred(_)))
+        use AttemptResult::{Delivered, Refused};
+        self.is_committed && matches!(self.ended, Some(Delivered(_) | Refused(_)))
     }
 
     /// Notes `answer`. What a server said is not forgotten for a reason of our
@@ -231,7 +240,7 @@ pub(super) struct Attempt<'a, N: Network> {
     authorities: Option<TrustAnchors>,
     is_hosted: bool,
     deadline: Deadline,
-    message: Option<Arc<Outgoing<'a>>>,
+    message: Option<Released<'a>>,
     standings: Vec<Standing>,
     dialed: Vec<Dialed>,
     /// How many addresses were connected to, and how many servers took a
@@ -311,7 +320,7 @@ impl<'a, N: Network> Attempt<'a, N> {
             Err(Leave::Full) if self.waits => return Ended::Full,
             Err(Leave::Full | Leave::Crowded) => return Ended::Crowded,
             Err(Leave::NotNow) => false,
-            Ok(()) => self.standings.iter().any(|one| one.ended.is_none()),
+            Ok(()) => self.standings.iter().any(Standing::is_left),
         };
         self.shared.connections.stop_waiting(&self.claim.domain);
         self.write_rows().await;
@@ -399,7 +408,9 @@ impl<'a, N: Network> Attempt<'a, N> {
                 }
             }
         }
-        if self.is_full && self.addresses == 0 && self.standings.iter().all(|s| s.ended.is_none()) {
+        let has_none_ended = self.standings.iter().all(|one| one.ended.is_none());
+        let is_any_left = self.standings.iter().any(Standing::is_left);
+        if self.is_full && self.addresses == 0 && has_none_ended && is_any_left {
             return Err(Leave::Full);
         }
         self.end_turns();
@@ -640,7 +651,7 @@ impl<'a, N: Network> Attempt<'a, N> {
     /// The recipients that are left.
     fn left(&self) -> Arc<[usize]> {
         let left = self.standings.iter().enumerate();
-        let left = left.filter(|(_, standing)| standing.ended.is_none());
+        let left = left.filter(|(_, standing)| standing.is_left());
         let left: Vec<usize> = left.map(|(index, _)| index).collect();
         match self.dialed.last().map(|last| &last.recipients) {
             Some(Concerned::Alike(last)) if **last == *left => Arc::clone(last),
@@ -679,10 +690,7 @@ impl<'a, N: Network> Attempt<'a, N> {
         self.addresses < OUTBOUND_ADDRESSES_PER_TRY_MAX
             && self.sessions < OUTBOUND_SESSIONS_PER_TRY_MAX
             && !self.deadline.is_over()
-            && self
-                .standings
-                .iter()
-                .any(|standing| standing.ended.is_none())
+            && self.standings.iter().any(Standing::is_left)
     }
 
     async fn try_server(&mut self, server: &Server, has_next: bool) -> Result<Tried, Leave> {
@@ -762,7 +770,7 @@ impl<'a, N: Network> Attempt<'a, N> {
             return Ok(Tried::Server);
         }
         for (at, way) in ways.into_iter().enumerate() {
-            if !self.may_go_on() {
+            if !self.may_go_on() || !self.is_still_awaited().await? {
                 break;
             }
             if at > 0 {
@@ -808,6 +816,9 @@ impl<'a, N: Network> Attempt<'a, N> {
                 let Some(next) = next.filter(|_| !self.deadline.is_over()) else {
                     break;
                 };
+                if !self.is_still_awaited().await? {
+                    break;
+                }
                 terms.way = next;
                 let is_kept = match next {
                     TlsWay::Offered => false,
@@ -822,6 +833,37 @@ impl<'a, N: Network> Attempt<'a, N> {
             }
         }
         Ok(Tried::Server)
+    }
+
+    /// Whether anybody is left to make a connection for. Those before it took their
+    /// time, and who unsubscribed meanwhile needs no other.
+    async fn is_still_awaited(&mut self) -> Result<bool, Leave> {
+        if !self.dialed.is_empty() {
+            let left = self.left();
+            self.look_again(&left).await?;
+        }
+        Ok(self.standings.iter().any(Standing::is_left))
+    }
+
+    /// Looks up the recipients at `chosen` once more, and notes who gets nothing
+    /// now. Whether that is any of them.
+    async fn look_again(&mut self, chosen: &[usize]) -> Result<bool, Leave> {
+        let claimed = &self.claim.recipients;
+        let is_chosen = |delivery| chosen.iter().any(|at| claimed[*at].delivery == delivery);
+        let looked = look_up(self.shared, self.claim, is_chosen).await;
+        let looked = looked.ok_or(Leave::NotNow)?;
+        let mut is_any_out = false;
+        for &index in chosen {
+            let delivery = claimed[index].delivery;
+            if looked.is_out(delivery) {
+                let standing = &mut self.standings[index];
+                standing.is_committed = looked.is_over(delivery);
+                standing.is_out = true;
+                standing.waits_for_turn = false;
+                is_any_out = true;
+            }
+        }
+        Ok(is_any_out)
     }
 
     /// The order of the connections to an address of `server`, for a message that
@@ -880,27 +922,47 @@ impl<'a, N: Network> Attempt<'a, N> {
 
     /// The message, which is read when a server has room for it. Without one
     /// its recipients have their result.
-    async fn message(&mut self) -> Result<Option<Arc<Outgoing<'a>>>, Leave> {
+    async fn message(&mut self) -> Result<Option<Released<'a>>, Leave> {
         if self.message.is_none() {
             let Shared {
                 store, site, clock, ..
             } = &**self.shared;
             match release(store, site, clock.now_unix_ms(), self.claim).await {
-                Ok(message) => self.message = Some(Arc::new(message)),
-                Err(error) => {
-                    let message = self.claim.message;
-                    if error.is_of_the_moment() {
-                        tracing::info!(%message, %error, "an outbound message does not leave now");
-                        return Err(Leave::NotNow);
-                    }
-                    tracing::error!(%message, %error, "an outbound message cannot leave");
-                    for standing in &mut self.standings {
-                        standing.ended.get_or_insert_with(|| error.result());
-                    }
-                }
+                Ok(message) => self.message = Some(message),
+                Err(error) => self.cannot_leave(&error)?,
             }
         }
         Ok(self.message.clone())
+    }
+
+    /// What of `message` leaves for the recipient at `place`. Without it those
+    /// that are left have their result.
+    async fn copy_of(
+        &mut self,
+        message: &Released<'a>,
+        place: usize,
+    ) -> Result<Option<Arc<Outgoing<'a>>>, Leave> {
+        let Shared { store, site, .. } = &**self.shared;
+        match message.for_recipient(store, site, place).await {
+            Ok(copy) => Ok(Some(copy)),
+            Err(error) => self.cannot_leave(&error).map(|()| None),
+        }
+    }
+
+    /// Gives the recipients that are left the result of `error`, unless it is of
+    /// the moment.
+    fn cannot_leave(&mut self, error: &ReleaseError) -> Result<(), Leave> {
+        let message = self.claim.message;
+        if error.is_of_the_moment() {
+            tracing::info!(%message, %error, "an outbound message does not leave now");
+            return Err(Leave::NotNow);
+        }
+        tracing::error!(%message, %error, "an outbound message cannot leave");
+        let left = self.standings.iter_mut();
+        for standing in left.filter(|standing| standing.is_left()) {
+            standing.ended = Some(error.result());
+        }
+        Ok(())
     }
 
     /// Opens a session by `way`, which is as `terms` ask. What fails is recorded
@@ -1036,19 +1098,23 @@ impl<'a, N: Network> Attempt<'a, N> {
         };
         let (mut left, mut dialed) = (Vec::new(), None);
         for (index, standing) in self.standings.iter_mut().enumerate() {
-            standing.waits_for_turn = standing.ended.is_none();
+            standing.waits_for_turn = standing.is_left();
             if standing.waits_for_turn {
                 left.push(index);
             }
         }
         let mut connection = loop {
-            let path_of = |index: &usize| &message.recipients[*index].return_path;
-            let path = left.first().map(path_of);
-            let of_one_path = left.iter().filter(|index| Some(path_of(index)) == path);
-            let chosen: Vec<usize> = of_one_path.copied().collect();
+            let chosen = self.next_turn(&message, &mut left).await?;
+            let Some(first) = chosen.first().copied() else {
+                break connection;
+            };
+            let Some(copy) = self.copy_of(&message, first).await? else {
+                return Ok(Used::Well);
+            };
             let session = &mut connection.session;
             let may_want_tls = is_plaintext(terms.way) && !session.has_taken_sender();
-            let sent = session.send(&message, &chosen, &mut self.deadline).await;
+            let sent = session.send(&copy, &chosen, &mut self.deadline).await;
+            drop(copy);
             let lesson = Lesson::of(&sent, terms.way).filter(|_| may_want_tls);
             let took_sender = session.is_in_transaction() || sent.was_sent;
             let is_over = self.deadline.is_over();
@@ -1132,6 +1198,30 @@ impl<'a, N: Network> Attempt<'a, N> {
             drop(connection.end().await);
         }
         Ok(Used::Well)
+    }
+
+    /// Those of `left` whose turn it is, with one return path. Each is looked up once
+    /// more: a server may have taken its time over those before, and who
+    /// unsubscribed meanwhile gets nothing. They are out of `left` then. Empty when
+    /// nobody is left.
+    async fn next_turn(
+        &mut self,
+        message: &Released<'a>,
+        left: &mut Vec<usize>,
+    ) -> Result<Vec<usize>, Leave> {
+        loop {
+            let path_of = |index: &usize| &message.recipients()[*index].return_path;
+            let path = left.first().map(path_of);
+            let of_one_path = left.iter().filter(|index| Some(path_of(index)) == path);
+            let chosen: Vec<usize> = of_one_path.copied().collect();
+            if chosen.is_empty() {
+                return Ok(chosen);
+            }
+            if !self.look_again(&chosen).await? {
+                return Ok(chosen);
+            }
+            left.retain(|index| self.standings[*index].is_left());
+        }
     }
 
     /// Notes what a transaction gave the recipient `index`, and returns it when
@@ -1221,7 +1311,7 @@ impl<'a, N: Network> Attempt<'a, N> {
     ) -> Result<(), Leave> {
         for index in 0..self.standings.len() {
             let standing = &self.standings[index];
-            if standing.ended.is_none() && !goes_on && !standing.waits_for_turn {
+            if standing.is_left() && !goes_on && !standing.waits_for_turn {
                 self.standings[index].ended = Some(self.conclude(standing));
             }
         }

@@ -483,7 +483,7 @@ impl Web {
         connections.spawn(
             async move {
                 let time = AnswerTime::default();
-                let served = web.serve(scheme, stream, goodbye.clone(), time.clone());
+                let served = web.serve(scheme, stream, peer, goodbye.clone(), time.clone());
                 for_a_life(served, goodbye, &time).await;
                 drop(admitted);
             }
@@ -495,6 +495,7 @@ impl Web {
         &self,
         scheme: Scheme,
         stream: TcpStream,
+        peer: SocketAddr,
         goodbye: CancellationToken,
         time: AnswerTime,
     ) {
@@ -515,7 +516,7 @@ impl Web {
                     Ok(Accepted::Stream(stream)) => {
                         let secure = self
                             .secure
-                            .after_handshake(stream.get_ref().1.server_name());
+                            .after_handshake(stream.get_ref().1.server_name(), peer.ip());
                         converse(stream, secure, LIMITS, goodbye, time).await;
                     }
                     Ok(Accepted::Challenge) => {
@@ -809,9 +810,9 @@ mod tests {
                         .is_ok()
                 };
                 let serve = async {
-                    let (stream, _) = listener.accept().await.expect("accepted");
+                    let (stream, peer) = listener.accept().await.expect("accepted");
                     let time = AnswerTime::default();
-                    web.serve(Scheme::Https, stream, CancellationToken::new(), time)
+                    web.serve(Scheme::Https, stream, peer, CancellationToken::new(), time)
                         .await;
                 };
                 let (is_connected, ()) = tokio::join!(connect, serve);

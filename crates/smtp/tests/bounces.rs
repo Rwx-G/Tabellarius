@@ -144,6 +144,7 @@ impl Site {
             site: server.site.clone(),
             delivery: server.delivery.clone(),
             bounces: Arc::new(bounces),
+            unsubscribes: server.unsubscribes.clone(),
             spool: server.spool.clone(),
             clock: server.clock.clone(),
             tls: server.tls.clone(),
@@ -177,6 +178,7 @@ impl Site {
         };
         let message = OutboundMessage {
             source: Source::Identity(SendingIdentityId::from_allocated(NonZeroU64::MIN)),
+            kind: SendingIdentityType::Transactional,
             envelope: Envelope {
                 peer: PEER,
                 hello: "client.example.org".to_owned(),
@@ -250,7 +252,9 @@ impl Site {
     async fn suppressed_by(&self, address: &str) -> Option<DeliveryId> {
         let identity = Source::Identity(SendingIdentityId::from_allocated(NonZeroU64::MIN));
         let address = AddressKey::of(address).expect("an address");
-        let found = self.queue.suppression(self.store(), identity, &address);
+        let found = self
+            .queue
+            .suppression(self.store(), identity, &address, false);
         found.await.expect("read").map(|entry| entry.failure)
     }
 

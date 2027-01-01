@@ -15,6 +15,7 @@ use crate::bounces::BounceReport;
 use crate::failure_classes::Judgment;
 use crate::outbound_message::{EnhancedCode, OwnCause, Reply};
 use crate::suppressed::SuppressedBy;
+use crate::unsubscribes::UnsubscribeWay;
 
 /// What a known answer is about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -402,11 +403,22 @@ impl AttemptDetail {
     }
 }
 
+impl UnsubscribeWay {
+    /// What people are told of it.
+    pub const fn message(self) -> CatalogMessage<'static> {
+        match self {
+            Self::Link => CatalogMessage::UnsubscribedByLink,
+            Self::Mail => CatalogMessage::UnsubscribedByMail,
+        }
+    }
+}
+
 impl SuppressedBy {
     /// What people are told of it.
     pub const fn message(&self) -> CatalogMessage<'static> {
         match self.cause {
             SuppressionCause::InvalidAddress => CatalogMessage::SuppressedInvalidAddress,
+            SuppressionCause::Unsubscribed => CatalogMessage::SuppressedUnsubscribed,
         }
     }
 }

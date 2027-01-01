@@ -2,6 +2,7 @@
 
 use std::future::poll_fn;
 use std::io::{BufRead, BufReader, Cursor, Read, Write};
+use std::net::{IpAddr, Ipv4Addr};
 use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -59,6 +60,7 @@ use support::{Rng, add_account, change, domain, mailbox_of, start, system};
 
 const AT: i64 = 1_796_515_200_000;
 const HOST: &str = "content.mail.example.com";
+const CLIENT: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
 /// Of the pages that frame those of the sample.
 const ADMIN_PORTS: [u16; 2] = [325, 8725];
 /// The longest wait of a test. It is no measure of speed.
@@ -1415,7 +1417,7 @@ async fn no_other_name_serves_the_content() {
             request = request.header(header::HOST, *host);
         }
         let request = request.body(Body::empty()).expect("a request");
-        let router = web.after_handshake(Some(handshake));
+        let router = web.after_handshake(Some(handshake), CLIENT);
         router.oneshot(request).await.expect("answered")
     };
     let response = ask(HOST, &[HOST]).await;
@@ -1451,7 +1453,7 @@ async fn no_other_name_serves_the_content() {
     ] {
         let request = Request::builder().uri(path).header(header::HOST, host);
         let request = request.body(Body::empty()).expect("a request");
-        let router = web.after_handshake(Some(host));
+        let router = web.after_handshake(Some(host), CLIENT);
         let response = router.oneshot(request).await.expect("answered");
         assert_eq!(response.status(), status, "{host}");
     }

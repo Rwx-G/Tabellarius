@@ -64,7 +64,7 @@ ENV TABELLARIUS_SERVER_BINARY=/usr/local/bin/tabellarius
 # One at a time: each has port 25.
 CMD ["tabellarius-tests", "--ignored", "--nocapture", "--test-threads=1", \
     "process_tests::inbound::relayed::", "process_tests::outbound::sent::", \
-    "process_tests::outbound::bounced::"]
+    "process_tests::outbound::bounced::", "process_tests::outbound::unsubscribed::"]
 
 # The same on a host with an OpenSSH server, which leads to its loopback address.
 FROM mail AS labeling

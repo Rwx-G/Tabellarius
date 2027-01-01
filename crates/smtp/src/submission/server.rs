@@ -19,7 +19,7 @@ use tabellarius_types::host::DomainName;
 use tabellarius_types::id::SendingIdentityId;
 use tabellarius_types::limits::{OUTGOING_HEADERS_BYTES, SUBMISSION_SESSIONS_PER_IDENTITY_MAX};
 use tabellarius_types::peer::Peer;
-use tabellarius_types::sending::SendingLimits;
+use tabellarius_types::sending::{SendingIdentityType, SendingLimits};
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 use zeroize::Zeroizing;
@@ -135,11 +135,13 @@ pub trait SubmissionSite: Send + Sync {
     fn is_sending(&self) -> bool;
 
     /// What keeps `identity` from writing to `recipient` now, if its Suppression
-    /// list has it.
+    /// list has it. For one in a domain of this server (`is_local`) a list counts
+    /// as [`Outbound::suppression`](tabellarius_queue::Outbound::suppression) says.
     fn suppression<'a>(
         &'a self,
         identity: SendingIdentityId,
         recipient: &'a AddressKey,
+        is_local: bool,
     ) -> Pin<Box<dyn Future<Output = Result<Option<SuppressedBy>, SuppressionUnread>> + Send + 'a>>;
 
     /// Records `recipients`, each address once, which were refused to `identity`
@@ -237,6 +239,8 @@ pub struct Submission {
     pub id: String,
     /// Who submits it.
     pub identity: SendingIdentityId,
+    /// What sort of mail they send.
+    pub kind: SendingIdentityType,
     /// What they may send, as it was when the message began.
     pub limits: SendingLimits,
     /// Where they are. It is in no header.

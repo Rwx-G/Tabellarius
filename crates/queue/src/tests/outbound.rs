@@ -12,6 +12,7 @@ use tabellarius_types::limits::{
     OUTBOUND_EXPIRED_PER_COMMIT, OUTBOUND_MESSAGES_PER_PRUNE, OUTBOUND_RECIPIENTS_MAX,
     OUTBOUND_RETRY_PAUSES, outbound_retry_pause,
 };
+use tabellarius_types::sending::SendingIdentityType;
 
 use super::*;
 use crate::{
@@ -34,7 +35,7 @@ pub(super) fn external(address: &str) -> OutboundRecipient {
     }
 }
 
-fn local(address: &str, accounts: &[u64]) -> OutboundRecipient {
+pub(super) fn local(address: &str, accounts: &[u64]) -> OutboundRecipient {
     OutboundRecipient {
         recipient: recipient(address),
         route: Route::Local(accounts.iter().copied().map(target).collect()),
@@ -48,6 +49,7 @@ pub(super) fn leaving(
     let body = body.to_vec();
     OutboundMessage {
         source: Source::Identity(SendingIdentityId::from_allocated(NonZeroU64::MIN)),
+        kind: SendingIdentityType::Transactional,
         envelope: envelope(),
         recipients,
         findings: Findings::default(),
@@ -119,7 +121,7 @@ pub(super) fn delivered() -> AttemptResult {
     AttemptResult::Delivered(reply(250))
 }
 
-fn deferred() -> AttemptResult {
+pub(super) fn deferred() -> AttemptResult {
     AttemptResult::Deferred(reply(450))
 }
 
@@ -162,6 +164,7 @@ async fn is_open(store: &Store, message: OutboundId) -> bool {
 
 use DeliveryStatus::{
     BouncedAsync, BouncedSync, Deferred, Delivered, Dropped, Expired, Queued, Submitted,
+    Unsubscribed,
 };
 
 /// The rows of every server hold these codes.
@@ -182,6 +185,7 @@ fn a_status_keeps_its_code() {
             (7, Dropped),
             (8, BouncedAsync),
             (9, DeliveryStatus::Suppressed),
+            (10, Unsubscribed),
         ]
     );
 }

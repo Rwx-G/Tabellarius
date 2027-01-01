@@ -40,15 +40,16 @@ use tabellarius_delivery::{
 };
 use tabellarius_directory::{AccountChange, AliasChange, Directory, Snapshot};
 use tabellarius_identity::{
-    BounceKeys, DkimKeys, Failure, Identities, LimitsAsked, NewIdentity, Replacement,
-    SuppressionCause, SuppressionPeriod, prune_suppressions,
+    BounceKeys, DkimKeys, Failure, Identities, LimitsAsked, ListRecipients, NewIdentity,
+    Replacement, SuppressionCause, SuppressionPeriod, UnsubscribeKeys, prune_known_recipients,
+    prune_suppressions,
 };
 use tabellarius_pim::{AddressKey, PimFamily, PimOp, Recipient as Correspondent};
 use tabellarius_queue::{
     Answer, AttemptResult, BounceReport, DropReason, Envelope, Findings, InboundId, InboundMessage,
     Notify, OriginalRecipient, Outbound, OutboundMessage, OutboundRecipient, Outcome, OwnCause,
     Recipient as EnvelopeRecipient, Returned, Route, SuppressedBy, SuppressedRecipient,
-    TlsRequirement,
+    TlsRequirement, UnsubscribeWay, Unsubscribes,
 };
 use tabellarius_spam::content::Content;
 use tabellarius_spam::statistics::{
@@ -73,18 +74,20 @@ use tabellarius_types::egress::reputation::Provider;
 use tabellarius_types::host::{DomainName, HostSet};
 use tabellarius_types::id::{
     AccountId, AliasId, AllocatedId, AppPasswordId, DeliveryId, MailboxId, MessageId,
-    SendingCredentialId, SendingIdentityId,
+    SendingCredentialId, SendingIdentityId, SendingRecipientId,
 };
 use tabellarius_types::limits::{
     BOUNCE_KEY_TAKEN_AFTER, CHANGE_LOG_RETENTION, DELIVERY_HISTORY_RETENTION,
-    DKIM_RETIRED_RECORD_KEPT, INBOUND_RECORD_RETENTION, SPAM_TEXT_HASH_BYTES,
-    SUPPRESSION_LIST_RETENTION,
+    DKIM_RETIRED_RECORD_KEPT, INBOUND_RECORD_RETENTION, SENDING_RECIPIENT_DATED_EVERY,
+    SENDING_RECIPIENT_RETENTION, SPAM_TEXT_HASH_BYTES, SUPPRESSION_LIST_RETENTION,
+    UNSUBSCRIBE_KEY_SIGNS, UNSUBSCRIBE_KEY_TAKEN_AFTER, WALL_CLOCK_RECORD_INTERVAL,
 };
 use tabellarius_types::mta_sts::MtaStsMode;
 use tabellarius_types::peer::OriginalClient;
 use tabellarius_types::sending::{
     AllowedSender, SendingIdentityName, SendingIdentityType, SourceNetwork,
 };
+use tabellarius_types::unsubscribe::{IdHolder, UnsubscribeOutcome, Unsubscriber};
 use tabellarius_types::{Clock, ManualClock};
 
 use crate::registry::{assemble, intents, lifecycle};
@@ -97,6 +100,8 @@ const GLOBAL: DatabaseName = DatabaseName::Global;
 const CASES: u64 = 6;
 /// The random ops of a case, beside one of each variant.
 const RANDOM_OPS: usize = 40;
+/// Those of the keys of the links to unsubscribe, which follow.
+const RANDOM_KEY_OPS: usize = 2;
 /// The variable naming the seed of a run to reproduce, as in the store's
 /// suite.
 const SEED_VARIABLE: &str = "TABELLARIUS_REPLAY_SEED";
@@ -167,9 +172,13 @@ fn master_keys(directory: &Path, newest: usize) -> Arc<MasterKeys> {
 }
 
 async fn open(data: &Path, keys: Arc<MasterKeys>) -> Store {
+    open_by(Arc::new(ManualClock::new(AT)), data, keys).await
+}
+
+/// [`open`] with `clock`, so that time can pass.
+async fn open_by(clock: Arc<ManualClock>, data: &Path, keys: Arc<MasterKeys>) -> Store {
     fs::create_dir_all(data).expect("created");
     let registry = Arc::new(assemble().expect("registry"));
-    let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(AT));
     let intents = Arc::new(intents().expect("handlers"));
     Store::open_with_intents(data, keys, registry, intents, clock)
         .await
@@ -227,6 +236,9 @@ struct Run<'a> {
     identities: Arc<Identities>,
     dkim: DkimKeys,
     bounce_keys: BounceKeys,
+    unsubscribe_keys: Arc<UnsubscribeKeys>,
+    /// The one of `store`.
+    clock: Arc<ManualClock>,
     /// The newest DEK generation of each account from [`FIRST_KEYS_ONLY`]
     /// but those a retirement was recorded of, whose database no longer
     /// opens.
@@ -539,7 +551,14 @@ impl Run<'_> {
         let source = |text: &str| SourceNetwork::parse_typed(text).expect("a source");
         let identity = format!("shop-{:x}", self.generator.next());
         let identity = SendingIdentityName::parse_typed(&identity).expect("a name");
-        let kind = SendingIdentityType::ALL[usize::from(self.generator.below(2) == 0)];
+        let kind = match name {
+            "KnowRecipients"
+            | "PruneKnownRecipients"
+            | "DeleteKnownRecipients"
+            | "UnsubscribeRecipient"
+            | "RecordUnsubscribe" => SendingIdentityType::List,
+            _ => SendingIdentityType::ALL[usize::from(self.generator.below(2) == 0)],
+        };
         let limits = LimitsAsked {
             per_day: Some(1 + u32::try_from(self.generator.below(1000)).expect("small")),
             ..LimitsAsked::default()
@@ -591,6 +610,14 @@ impl Run<'_> {
                 self.suppress_and(name, identity, then).await;
                 return;
             }
+            "KnowRecipients"
+            | "PruneKnownRecipients"
+            | "DeleteKnownRecipients"
+            | "UnsubscribeRecipient"
+            | "RecordUnsubscribe" => {
+                self.send_list_mail_and(name, identity, then).await;
+                return;
+            }
             _ => panic!("no generator for {name} of identity: add one here with the variant"),
         };
         done.expect("done");
@@ -610,6 +637,80 @@ impl Run<'_> {
             matches!(name, "MakeBounceKey" | "PruneBounceKeys"),
             "no generator for {name} of identity: add one here with the variant"
         );
+    }
+
+    /// Does to the keys of the links to unsubscribe what the variant `name` is of.
+    /// Months pass for the whole store.
+    async fn submit_unsubscribe_key(&mut self, name: &str) {
+        let (keys, store) = (&self.unsubscribe_keys, &self.store);
+        let passes = async |time: Duration| {
+            // The store follows a long way only from a time it recorded itself.
+            let shortly = WALL_CLOCK_RECORD_INTERVAL + Duration::from_millis(1);
+            for passed in [shortly, time + shortly] {
+                self.clock.elapse(passed);
+                store.maintain(&NoAlerts).await.expect("maintained");
+            }
+            let kept = keys.keep(store, self.clock.now_unix_ms()).await;
+            kept.expect("kept");
+        };
+        match name {
+            "MakeUnsubscribeKey" => passes(UNSUBSCRIBE_KEY_SIGNS).await,
+            "PruneUnsubscribeKeys" => {
+                passes(UNSUBSCRIBE_KEY_SIGNS).await;
+                passes(UNSUBSCRIBE_KEY_TAKEN_AFTER).await;
+            }
+            "SealUnsubscribeKey" => {
+                store.rotate_server_dek().await.expect("rotated");
+                passes(Duration::ZERO).await;
+            }
+            _ => panic!("no generator for {name} of identity: add one here with the variant"),
+        }
+    }
+
+    /// Queues List mail of `identity`, then does to its recipients what the variant
+    /// `name` is of.
+    async fn send_list_mail_and(&mut self, name: &str, identity: SendingIdentityName, by: Actor) {
+        let (id, _) = self.identities.snapshot().named(&identity).expect("there");
+        self.new_submission(id).await;
+        let (identities, store) = (&self.identities, &self.store);
+        match name {
+            "KnowRecipients" => {}
+            "PruneKnownRecipients" => {
+                let kept = SENDING_RECIPIENT_RETENTION + SENDING_RECIPIENT_DATED_EVERY;
+                let kept = i64::try_from(kept.as_millis()).expect("days");
+                let pruned = prune_known_recipients(store, AT + kept + 1).await;
+                pruned.expect("pruned");
+            }
+            "DeleteKnownRecipients" => {
+                let deleted = identities.delete(store, by, AT, identity).await;
+                deleted.expect("deleted");
+            }
+            _ => {
+                let outbound = Arc::new(Outbound::new(Arc::new(ManualClock::new(AT))));
+                let claim = outbound.claim(store, AT, &BTreeSet::new()).await;
+                let claim = claim.expect("read").expect("one is due");
+                let address = AddressKey::of("user0@example.net").expect("an address");
+                let keys = Arc::clone(&self.unsubscribe_keys);
+                let unsubscribes =
+                    Arc::new(Unsubscribes::new(Arc::clone(identities), keys, outbound));
+                let source = tabellarius_queue::Source::Identity(id);
+                let known = unsubscribes.recipients(store, source, vec![address]).await;
+                let ListRecipients::Of(known) = known.expect("read") else {
+                    panic!("it sends List mail");
+                };
+                let of = Unsubscriber {
+                    recipient: known[0].expect("noted"),
+                    delivery: claim.recipients[0].delivery,
+                };
+                let way = match self.generator.below(2) {
+                    0 => UnsubscribeWay::Link,
+                    _ => UnsubscribeWay::Mail,
+                };
+                let outcome = unsubscribes.unsubscribe(store, of, way, AT, |_| ());
+                let outcome = outcome.await;
+                assert_eq!(outcome, UnsubscribeOutcome::Unsubscribed);
+            }
+        }
     }
 
     /// Gives a new domain DKIM keys, then does to them what the variant `name` is
@@ -1267,7 +1368,8 @@ impl Run<'_> {
     }
 
     /// Queues a message that expires a second after it came, for one or two
-    /// other servers, and for some accounts too now and then.
+    /// other servers, and for some accounts too now and then. It is List mail of
+    /// `identity`.
     async fn new_submission(&mut self, identity: SendingIdentityId) {
         let mut recipients = Vec::new();
         for number in 0..=self.generator.below(2) {
@@ -1291,6 +1393,7 @@ impl Run<'_> {
         }
         let message = OutboundMessage {
             source: tabellarius_queue::Source::Identity(identity),
+            kind: SendingIdentityType::List,
             envelope: self.envelope(),
             recipients,
             findings: Findings(vec![1, 2, 3]),
@@ -1408,9 +1511,9 @@ impl Run<'_> {
                 let mut ended = Vec::new();
                 while ended.is_empty() {
                     let claim = outbound.claim(&self.store, AT, &BTreeSet::new()).await;
-                    let mut claim = claim.expect("read").expect("its recipient waits");
-                    let found = outbound.end_suppressed(&self.store, &mut claim).await;
-                    ended = found.expect("committed");
+                    let claim = claim.expect("read").expect("its recipient waits");
+                    let looked = outbound.look_up(&self.store, &claim, |_| true, false);
+                    ended = looked.await.expect("committed").ended;
                 }
             }
             "PruneSuppressed" => {
@@ -1849,6 +1952,7 @@ impl Run<'_> {
             }
             ("mailbox", "DeliverMessage") => self.deliver().await,
             ("mailbox", name) => self.submit_mailbox(name).await,
+            ("queue", name @ "RecordUnsubscribe") => self.submit_identity(name).await,
             ("queue", name) => self.submit_queue(name).await,
             ("pim", name) => self.submit_pim(name).await,
             ("spam", name @ ("RecordExample" | "RelabelExamples" | "ForgetExamples")) => {
@@ -1894,6 +1998,9 @@ impl Run<'_> {
             ("identity", name) if name.contains("Dkim") => self.submit_dkim(name).await,
             ("identity", name) if name.contains("BounceKey") => {
                 self.submit_bounce_key(name).await;
+            }
+            ("identity", name) if name.contains("UnsubscribeKey") => {
+                self.submit_unsubscribe_key(name).await;
             }
             ("identity", name) => self.submit_identity(name).await,
             _ => panic!("no generator for {name} of {family}: add one here with the variant"),
@@ -1970,7 +2077,9 @@ async fn run_case(generator: &mut Generator, scratch: &Path) {
     store.close().await.expect("closed");
 
     // Under a newer Master key, so a re-wrap has something to do.
-    let store = Arc::new(open(&data, master_keys(scratch, 2)).await);
+    let clock = Arc::new(ManualClock::new(AT));
+    let keys = master_keys(scratch, 2);
+    let store = Arc::new(open_by(Arc::clone(&clock), &data, keys).await);
     let sections = settings::assemble().expect("settings");
     let (loaded, _) = Settings::load(sections.registry, &store)
         .await
@@ -1978,6 +2087,7 @@ async fn run_case(generator: &mut Generator, scratch: &Path) {
     let directory = Arc::new(load_directory(&store).await);
     let identities = Identities::load(&store).await.expect("loaded");
     let bounce_keys = BounceKeys::load(&store, AT).await;
+    let unsubscribe_keys = UnsubscribeKeys::load(&store, AT).await;
     let mut run = Run {
         generator,
         store: Arc::clone(&store),
@@ -1986,18 +2096,26 @@ async fn run_case(generator: &mut Generator, scratch: &Path) {
         identities: Arc::new(identities),
         dkim: DkimKeys::default(),
         bounce_keys: bounce_keys.expect("loaded"),
+        unsubscribe_keys: Arc::new(unsubscribe_keys.expect("loaded")),
+        clock,
         accounts: &mut accounts,
         next_account: &mut next_account,
         last_app_password: &mut last_app_password,
         last_sending_credential: &mut last_sending_credential,
     };
-    for (family, name) in &variants {
-        run.submit(family, name).await;
-    }
-    for _ in 0..RANDOM_OPS {
-        let picked = run.generator.below(variants.len() as u64);
-        let (family, name) = &variants[usize::try_from(picked).expect("small")];
-        run.submit(family, name).await;
+    // What lets months pass comes after everything that counts on the time.
+    let (lasting, others): (Vec<_>, Vec<_>) = variants
+        .into_iter()
+        .partition(|(_, name)| name.contains("UnsubscribeKey"));
+    for (variants, random) in [(others, RANDOM_OPS), (lasting, RANDOM_KEY_OPS)] {
+        for (family, name) in &variants {
+            run.submit(family, name).await;
+        }
+        for _ in 0..random {
+            let picked = run.generator.below(variants.len() as u64);
+            let (family, name) = &variants[usize::try_from(picked).expect("small")];
+            run.submit(family, name).await;
+        }
     }
     run.settings.finish().await;
     run.directory.finish().await;
@@ -2005,6 +2123,19 @@ async fn run_case(generator: &mut Generator, scratch: &Path) {
     run.dkim.finish().await;
     run.bounce_keys.finish().await;
     let bounce_keys = run.bounce_keys.shown();
+    run.unsubscribe_keys.finish().await;
+    let somebody = Unsubscriber {
+        recipient: SendingRecipientId::from_allocated(NonZeroU64::MIN),
+        delivery: DeliveryId::from_allocated(NonZeroU64::MIN),
+    };
+    let address = AddressKey::of("user0@example.net").expect("an address");
+    let holder = IdHolder {
+        identity: SendingIdentityId::from_allocated(NonZeroU64::MIN),
+        address: &address,
+    };
+    let token = run.unsubscribe_keys.token(somebody, holder);
+    let token = token.expect("a key signs");
+    assert!(token.key_version() > 2, "no time passed");
     let snapshot = run.directory.snapshot();
     let identities = run.identities.snapshot();
     drop(run);

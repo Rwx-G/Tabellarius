@@ -150,7 +150,16 @@ async fn the_keys_of_a_list_are_opened_one_after_the_other() {
         .args(["--exact", "--nocapture"])
         .arg("the_keys_of_a_list_are_opened_one_after_the_other")
         .env(ROOT, &root)
-        .status();
-    assert!(measured.expect("util-linux").success(), "see above");
+        .output();
+    let measured = measured.expect("util-linux");
+    let (said, failed) = (&measured.stdout, &measured.stderr);
+    let (said, failed) = (
+        String::from_utf8_lossy(said),
+        String::from_utf8_lossy(failed),
+    );
+    println!("{said}");
+    // With the signal, if one ended it.
+    let status = measured.status;
+    assert!(status.success(), "{status}\n{said}\n{failed}");
     std::fs::remove_dir_all(&root).expect("removed");
 }

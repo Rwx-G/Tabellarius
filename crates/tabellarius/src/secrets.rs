@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use tabellarius_alert::Alerts;
 use tabellarius_config::Settings;
-use tabellarius_identity::{BounceKeys, DkimKeys};
+use tabellarius_identity::{BounceKeys, DkimKeys, UnsubscribeKeys};
 use tabellarius_smtp::outbound::Signer;
 use tabellarius_store::Store;
 use tabellarius_types::Clock;
@@ -61,6 +61,26 @@ pub(crate) async fn keep_bounce_keys(
         if let Err(error) = keys.keep(&store, clock.now_unix_ms()).await {
             tracing::error!(
                 "the keys of the bounce tokens are not up to date: {}",
+                describe(&error)
+            );
+        }
+        sleep(interval).await;
+    }
+}
+
+/// Has, every `interval`, a new key sign the links to unsubscribe when it is time,
+/// lets go of those no link is taken for any more, and seals the others again, so
+/// that an earlier server DEK can retire.
+pub(crate) async fn keep_unsubscribe_keys(
+    keys: Arc<UnsubscribeKeys>,
+    store: Arc<Store>,
+    clock: Arc<dyn Clock>,
+    interval: Duration,
+) {
+    loop {
+        if let Err(error) = keys.keep(&store, clock.now_unix_ms()).await {
+            tracing::error!(
+                "the keys of the links to unsubscribe are not up to date: {}",
                 describe(&error)
             );
         }

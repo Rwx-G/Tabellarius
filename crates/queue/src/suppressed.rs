@@ -26,7 +26,8 @@ use crate::sql;
 pub struct SuppressedBy {
     /// Why it was there.
     pub cause: SuppressionCause,
-    /// The Delivery record of the failure that put it there.
+    /// The Delivery record of the failure that put it there, or of the message by
+    /// which its recipient unsubscribed.
     pub failure: DeliveryId,
     /// When it was to count no more, UTC Unix milliseconds; none for one that
     /// has no end.
@@ -38,7 +39,7 @@ impl From<&Suppression> for SuppressedBy {
         Self {
             cause: entry.cause,
             failure: entry.delivery,
-            expires_at_unix_ms: Some(entry.expires_at_unix_ms),
+            expires_at_unix_ms: entry.expires_at_unix_ms,
         }
     }
 }

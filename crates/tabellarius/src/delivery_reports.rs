@@ -13,6 +13,7 @@ use tabellarius_types::catalog::{CatalogMessage, sentence};
 use tabellarius_types::utc::Utc;
 
 use crate::admin_client::OneLine;
+use crate::suppression_reports::Until;
 
 /// Where what belongs to a step begins.
 const INDENT: &str = "    ";
@@ -144,11 +145,14 @@ fn suppressed(
     } = suppression;
     writeln!(
         formatter,
-        "\nThe recipient is on the Suppression list of this identity: {cause}, since {}, until {}",
+        "\nThe recipient is on the Suppression list of this identity: {cause}, since {}, {}",
         Utc(*at_unix_ms),
-        Utc(*expires_at_unix_ms)
+        Until(*expires_at_unix_ms)
     )?;
-    write!(formatter, "{INDENT}because of delivery {because_of}:")?;
+    write!(formatter, "{INDENT}because of delivery {because_of}")?;
+    if code.is_some() || enhanced.is_some() || answer.is_some() {
+        write!(formatter, ":")?;
+    }
     if let Some(code) = code {
         write!(formatter, " {code}")?;
     }
@@ -218,14 +222,11 @@ fn happened(
             delivery,
             expires_at_unix_ms,
         } = by;
-        write!(
+        writeln!(
             formatter,
-            "{INDENT}by the Suppression list: {cause}, because of delivery {delivery}, "
+            "{INDENT}by the Suppression list: {cause}, because of delivery {delivery}, {}",
+            Until(*expires_at_unix_ms)
         )?;
-        match expires_at_unix_ms {
-            Some(expires) => writeln!(formatter, "until {}", Utc(*expires))?,
-            None => writeln!(formatter, "without an end")?,
-        }
     }
     let is_shown = shown.is_some_and(|(number, above, why)| {
         Some(number) == *attempt && above == answer && (answer.is_some() || why == told_of(event))
@@ -895,7 +896,7 @@ mod tests {
             enhanced: Some("5.1.1".to_owned()),
             answer: Some("No such user".to_owned()),
             at_unix_ms: AT,
-            expires_at_unix_ms: AT + 60_000,
+            expires_at_unix_ms: Some(AT + 60_000),
         });
         let shown = DeliveryRecord(&record).to_string();
         let expected = "message    none was taken for this recipient\n\n\
@@ -903,5 +904,34 @@ mod tests {
              because of delivery 7: 550 5.1.1 No such user\n    \
              to take it off: tabellarius admin sending-identity suppression remove -- shop 'o'\\''user@example.net'\n";
         assert!(shown.ends_with(expected), "{shown}");
+    }
+
+    #[test]
+    fn a_recipient_who_unsubscribed_is_said_to_be_so_without_an_end_or_an_answer() {
+        let asked = DeliveryEventView {
+            cause: Some(cause(CatalogMessage::UnsubscribedByLink, false)),
+            ..event("unsubscribed")
+        };
+        let mut record = record(vec![DeliveryStepView::Event(Box::new(asked))]);
+        record.suppression = Some(SuppressionView {
+            recipient: "User01@example.net".to_owned(),
+            cause: "unsubscribed".to_owned(),
+            delivery: "12".to_owned(),
+            code: None,
+            enhanced: None,
+            answer: None,
+            at_unix_ms: AT,
+            expires_at_unix_ms: None,
+        });
+        let shown = DeliveryRecord(&record).to_string();
+        let expected = format!(
+            "The recipient is on the Suppression list of this identity: unsubscribed, since 2026-12-06 00:00:00 UTC, without an end\n    \
+             because of delivery 12\n    \
+             to take it off: tabellarius admin sending-identity suppression remove -- shop 'User01@example.net'\n\n\
+             2026-12-06 00:00:00 UTC  unsubscribed\n    \
+             cause: {}\n",
+            CatalogMessage::UnsubscribedByLink
+        );
+        assert!(shown.ends_with(&expected), "{shown}");
     }
 }

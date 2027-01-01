@@ -52,6 +52,11 @@ impl WebOrigin {
         }
     }
 
+    /// The origin of the pages of `host` behind TLS, on the port of HTTPS.
+    pub fn of(host: &DomainName) -> Self {
+        Self(format!("https://{host}"))
+    }
+
     /// The origin of a page that is served on `port` of the loopback address.
     pub fn loopback(port: u16) -> Self {
         // A browser leaves out the port of the scheme.
@@ -66,7 +71,23 @@ impl WebOrigin {
         &self.0
     }
 
-    /// The host and the port, as the header `Host` has them.
+    /// Whether `authority`, a header `Host`, names this origin. A name has no case,
+    /// and the port of the scheme may be there or not (RFC 9110, section 4.2.3).
+    pub fn is_named_by(&self, authority: &str) -> bool {
+        let of_the_scheme = match self.0.starts_with("https://") {
+            true => "443",
+            false => "80",
+        };
+        let whole = |authority: &str| {
+            let (host, port) = authority
+                .split_once(':')
+                .unwrap_or((authority, of_the_scheme));
+            (host.to_ascii_lowercase(), port.to_owned())
+        };
+        whole(authority) == whole(self.authority())
+    }
+
+    /// The host and the port, as a browser writes them in the header `Host`.
     pub fn authority(&self) -> &str {
         self.0
             .split_once("://")
@@ -113,5 +134,32 @@ mod tests {
         assert_eq!(own.as_str(), "http://127.0.0.1:8725");
         assert_eq!(own.authority(), "127.0.0.1:8725");
         assert_eq!(WebOrigin::loopback(80).authority(), "127.0.0.1");
+    }
+
+    #[test]
+    fn a_host_names_an_origin_in_any_case_and_with_the_port_of_its_scheme() {
+        let parse = |text| WebOrigin::parse(text).expect("an origin");
+        let (plain, with_port) = (parse("https://a.example"), parse("https://a.example:8443"));
+        let (local, local_80) = (WebOrigin::loopback(8725), WebOrigin::loopback(80));
+        for (host, expected) in [
+            ("a.example", [true, false, false, false]),
+            ("A.Example", [true, false, false, false]),
+            ("a.example:443", [true, false, false, false]),
+            ("A.EXAMPLE:8443", [false, true, false, false]),
+            ("127.0.0.1", [false, false, false, true]),
+            ("127.0.0.1:80", [false, false, false, true]),
+            ("127.0.0.1:8725", [false, false, true, false]),
+            ("127.0.0.1:443", [false; 4]),
+            ("a.example:80", [false; 4]),
+            ("a.example:8443:443", [false; 4]),
+            ("a.example:443:443", [false; 4]),
+            ("user@a.example", [false; 4]),
+            ("b.example", [false; 4]),
+            (":443", [false; 4]),
+            ("", [false; 4]),
+        ] {
+            let found = [&plain, &with_port, &local, &local_80].map(|one| one.is_named_by(host));
+            assert_eq!(found, expected, "{host}");
+        }
     }
 }

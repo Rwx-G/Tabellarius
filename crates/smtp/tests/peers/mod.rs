@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 use tabellarius_audit::AuditFamily;
+use tabellarius_auth::AuthFamily;
 use tabellarius_crypto::{SigningKey, SigningKeyType};
 use tabellarius_directory::DirectoryFamily;
 use tabellarius_dns::rdata::MX;
@@ -18,16 +19,16 @@ use tabellarius_dns::{Absence, Answer as Dns, Dane, Found, HostAddresses, RData,
 use tabellarius_fetch::{
     Failure, FailureKind, Found as Applied, KeepError, KeptPolicy, Policy, PolicyId,
 };
-use tabellarius_identity::{DkimKeys, IdentityFamily};
+use tabellarius_identity::{DkimKeys, Identities, IdentityFamily, UnsubscribeKeys};
 use tabellarius_queue::{
     Attempt, DeliveryRecord, DeliveryStatus, Envelope, Findings, Outbound, OutboundMessage,
     OutboundRecipient, QueueFamily, Recipient, Route, Source, TlsFallbacks, TlsRequirement, TlsWay,
-    attempts, delivery_record, submit,
+    Unsubscribes, attempts, delivery_record, submit,
 };
 use tabellarius_smtp::outbound::{Delivery, Event, Network, ReturnPath, Signer, Site, Sources};
 use tabellarius_store::{
     DatabaseName, IntentRegistry, JOURNAL_COMMIT_INTERVAL, KeyringFamily, MailboxFamily, Registry,
-    SequenceFamily,
+    SequenceFamily, Store,
 };
 use tabellarius_tls::{
     Accepted, Certificate, Certificates, ClientTls, PolicyText, ServerTls, Serves, TrustAnchors,
@@ -41,6 +42,7 @@ use tabellarius_types::id::{AllocatedId, DeliveryId, SendingIdentityId};
 use tabellarius_types::limits::OUTBOUND_HANDSHAKE_TIMEOUT;
 use tabellarius_types::mta_sts::MtaStsMode;
 use tabellarius_types::peer::OriginalClient;
+use tabellarius_types::sending::SendingIdentityType;
 use tabellarius_types::{Clock, ManualClock, SystemClock};
 use tokio::io::{
     AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, DuplexStream,
@@ -54,6 +56,8 @@ use crate::scratch::Scratch;
 
 /// The name of this server.
 pub const MAIL_HOST: &str = "mail.example.org";
+/// The host the links of List mail are on.
+pub const WEB_HOST: &str = "www.example.org";
 const YEAR_2000_UNIX_MS: i64 = 946_684_800_000;
 /// The name a server of somebody else has its certificate by.
 const PEER_HOST: &str = "unrelated.example.net";
@@ -922,6 +926,8 @@ pub struct Stage {
     pub sources: Arc<Mutex<Sources>>,
     pub hosted: Arc<Mutex<BTreeSet<DomainName>>>,
     pub signer: Arc<Signer>,
+    pub identities: Arc<Identities>,
+    pub unsubscribes: Arc<Unsubscribes>,
     /// Whether all the recipients share a return path, as those of no Sending
     /// identity may.
     pub shares_return_path: Arc<AtomicBool>,
@@ -945,9 +951,23 @@ pub fn registry() -> Registry {
         // Whoever signs looks there whether the domain of an author is hosted.
         .family::<DirectoryFamily>()
         .family::<MailboxFamily>()
+        // Whoever releases a message asks whether it is List mail.
+        .family::<AuthFamily>()
         .family::<IdentityFamily>()
         .family::<QueueFamily>();
     registry.build().expect("a registry")
+}
+
+/// The links of the List mail of `identities`, which leaves through `outbound`.
+pub async fn unsubscribes(
+    store: &Store,
+    identities: &Arc<Identities>,
+    outbound: &Arc<Outbound>,
+) -> Arc<Unsubscribes> {
+    let keys = UnsubscribeKeys::load(store, store.prune_time_unix_ms().unwrap_or(0)).await;
+    let keys = Arc::new(keys.expect("loaded"));
+    let (identities, outbound) = (Arc::clone(identities), Arc::clone(outbound));
+    Arc::new(Unsubscribes::new(identities, keys, outbound))
 }
 
 /// Who signs the mail where no domain is hosted: nobody, whatever its author.
@@ -973,6 +993,7 @@ pub fn message(
     };
     OutboundMessage {
         source: Source::Identity(SendingIdentityId::from_allocated(NonZeroU64::MIN)),
+        kind: SendingIdentityType::Transactional,
         envelope: Envelope {
             peer: address(10),
             hello: "client.example.org".to_owned(),
@@ -1033,10 +1054,16 @@ impl Stage {
         let directory = std::env::temp_dir();
         let scratch = Scratch::open_with(directory, test, registry, intents).await;
         let clock = Arc::new(ManualClock::new(SystemClock.now_unix_ms()));
+        let identities = Identities::load(&scratch.store).await.expect("loaded");
+        let identities = Arc::new(identities);
+        let outbound = Arc::new(Outbound::new(Arc::clone(&clock) as _));
+        let unsubscribes = unsubscribes(&scratch.store, &identities, &outbound).await;
         Self {
+            identities,
+            unsubscribes,
             scratch,
             net: Net::default(),
-            outbound: Arc::new(Outbound::new(Arc::clone(&clock) as _)),
+            outbound,
             fallbacks: Arc::default(),
             clock,
             counts: Counts::default(),
@@ -1085,6 +1112,8 @@ impl Stage {
                 };
                 Ok(has_key.load(Ordering::Relaxed).then(|| token(delivery)))
             }),
+            unsubscribes: Arc::clone(&self.unsubscribes),
+            web_host: name(WEB_HOST),
             happened: Box::new(move |event| {
                 let event = match event {
                     Event::Open(_) | Event::Waiting(_) => return,

@@ -238,7 +238,7 @@ jobs:
     name: Fuzz every target
     if: github.repository == 'Rwx-G/Tabellarius'
     runs-on: ubuntu-24.04
-    timeout-minutes: 330
+    timeout-minutes: 345
     permissions:
       contents: read
     steps:

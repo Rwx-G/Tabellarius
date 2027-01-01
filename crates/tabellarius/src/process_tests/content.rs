@@ -15,6 +15,11 @@ const SETTING: &str = "content.host_name";
 /// What the content host answers whose URL is none: every name else says
 /// that it has no such page, or that it is not the one.
 const REFUSED: &str = "HTTP/1.1 403 ";
+/// What every answer of the content host says and no refusal of another one.
+const OF_CONTENT: [&str; 2] = [
+    "referrer-policy: no-referrer",
+    "strict-transport-security: ",
+];
 
 /// The name of the setting serves the content once the server started again,
 /// and the one before does not. A name of something else is not taken: the
@@ -39,7 +44,8 @@ fn the_content_is_served_under_the_name_of_its_setting() {
         let answer = authority.asked(https, name);
         answer.is_some_and(|answer| {
             let is_content = answer.starts_with(REFUSED);
-            assert_eq!(is_content, answer.contains("referrer-policy: no-referrer"));
+            let has_all = OF_CONTENT.iter().all(|header| answer.contains(header));
+            assert_eq!(is_content, has_all, "{answer}");
             is_content
         })
     };

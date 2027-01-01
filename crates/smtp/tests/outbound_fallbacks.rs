@@ -842,6 +842,8 @@ async fn that_plaintext_works_is_learned_from_any_transaction_of_a_session() {
     assert!(waits_for(&refused, OwnCause::TlsFailed), "{refused:?}");
     let taken = stage.tried(first + 1).await;
     assert_eq!(taken.status, DeliveryStatus::Delivered);
+    // The rows come last.
+    stage.addresses(first + 1, 1).await;
     let kept = remembered(&stage, FIRST).await;
     assert_eq!(kept, Some(TlsFallback::Plaintext));
     stage.stop().await;

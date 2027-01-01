@@ -2,7 +2,7 @@
 
 What the server makes of a message that another server refuses for good, and who an application writes to no more because of it. A failure is what a server answers while the message is given to it, or what the report says that comes back later to the return path of the message.
 
-Each Sending identity has a Suppression list: the recipients it writes to no more, because their server said that the address is none. Mail to dead addresses is what ruins the reputation of a server first. The list is that of one identity: another one, and the Users, still write to the address.
+Each Sending identity has a Suppression list: the recipients it writes to no more, because their server said that the address is none, or because they unsubscribed ([List mail](list-identities.md)). Mail to dead addresses is what ruins the reputation of a server first. The list is that of one identity: another one, and the Users, still write to the address.
 
 ## What a failure is about
 
@@ -46,7 +46,7 @@ A few receivers give one code to several things. An answer of this table, from a
 
 ## What becomes of mail to an address on the list
 
-The application is told at `RCPT`, with the reason and the end of the entry:
+The application is told at `RCPT`, with the reason and the end of the entry. One of a recipient who unsubscribed (`unsubscribed`) has no end, and the answer names none:
 
 ```text
 550 5.7.1 The Suppression list of this identity has this recipient (invalid-address) until 2027-06-30 08:15:00 UTC
@@ -55,10 +55,10 @@ The application is told at `RCPT`, with the reason and the end of the entry:
 - The other recipients of the message are taken, and this one counts in no limit of the identity. A message to each address of an old list closes no session either, short of a number that is there for a client that never ends (`SUBMISSION_SUPPRESSED_TRANSACTIONS_MAX`).
 - The Delivery history has the refusal, with the entry that caused it: with the message when one was accepted for the others, else alone. The same recipient has one such record in 60 minutes at most, whatever the messages. The metric `tabellarius_submission_events_total{event="recipient_suppressed"}` counts each.
 - One transaction has as many such recipients recorded as a message may have at most. The next one is told `452`, to be named again in another transaction.
-- An address of a domain that this server hosts is never refused so: whether it is there is known here.
+- In a domain that this server hosts, an entry for a dead address does not count: whether the address is there is known here. One of a recipient who unsubscribed counts there too.
 - While the list cannot be read, a recipient is told `451`, to come again later.
 
-Mail that waits in the queue already is looked at again before each attempt: it ends as `suppressed`, and no server is asked. Here too the list does not count for a domain that this server hosts by then.
+Mail that waits in the queue already is looked at again before each attempt: it ends as `suppressed`, and no server is asked. Here too an entry for a dead address does not count for a domain that this server hosts by then.
 
 ## The alert about a policy
 
@@ -78,10 +78,10 @@ tabellarius admin sending-identity suppression remove shop user@example.net --re
 
 The case of the letters `a` to `z` does not count in an address, its tag does: `a+shop@example.net` and `a@example.net` are two.
 
-An entry counts for 180 days from when it was made, and `outbound.suppression_retention` sets 1 to 730 days:
+An entry for a dead address counts for 180 days from when it was made, and `outbound.suppression_retention` sets 1 to 730 days:
 
 ```sh
 tabellarius admin config set outbound.suppression_retention 90d
 ```
 
-The setting moves the end of every entry, those that are there included. A second bounce of the same recipient does not. The list goes with its identity: one that is created later under the same name starts with none.
+The setting moves the end of every such entry, those that are there included. A second bounce of the same recipient does not. An entry of a recipient who unsubscribed has no end, and a bounce does not change it. The list goes with its identity: one that is created later under the same name starts with none.

@@ -1,5 +1,6 @@
 //! The Suppression list of each identity (FR-50): who it writes to no more,
-//! because a receiver said for good that there is no such address.
+//! because a receiver said for good that there is no such address, or because
+//! they asked for it.
 
 use std::fmt;
 use std::num::NonZeroU64;
@@ -15,18 +16,20 @@ use tabellarius_types::address_key::AddressKey;
 use tabellarius_types::clock::milliseconds;
 use tabellarius_types::id::{AllocatedId, DeliveryId, SendingIdentityId};
 use tabellarius_types::limits::{
-    DELIVERY_REPORT_ANSWER_MAX_BYTES, SUPPRESSIONS_PER_PAGE, SUPPRESSIONS_PER_PRUNE,
-    SUPPRESSIONS_READ_PER_PAGE,
+    DELIVERY_REPORT_ANSWER_MAX_BYTES, SENDING_RECIPIENTS_PER_PRUNE, SUPPRESSIONS_PER_PAGE,
+    SUPPRESSIONS_PER_PRUNE, SUPPRESSIONS_READ_PER_PAGE,
 };
 use tabellarius_types::sending::SendingIdentityName;
 use tabellarius_types::text::on_one_line;
 
 use crate::ops::number;
+use crate::recipient_ops::FIRST_LEFT as FIRST_KNOWN;
 use crate::service::{By, State, target};
 use crate::suppression_ops::{AFTER, FIRST_DUE, FIRST_LEFT, ONE};
 use crate::{
-    ChangeError, DeleteSuppressionList, Identities, IdentityFamily, IdentityOp, PruneSuppressions,
-    RemoveSuppression, RemoveSuppressionList, SuppressRecipient, SuppressionCause,
+    ChangeError, DeleteKnownRecipients, DeleteSuppressionList, Identities, IdentityFamily,
+    IdentityOp, PruneSuppressions, RemoveSuppression, RemoveSuppressionList, SuppressRecipient,
+    SuppressionCause,
 };
 
 const QUEUE: DatabaseName = DatabaseName::Queue;
@@ -70,10 +73,7 @@ impl SuppressionPeriod {
     /// [`Store::prune_time_unix_ms`], or `clock_unix_ms` in a new store, which
     /// wrote down no time yet.
     pub fn now(store: &Store, clock_unix_ms: i64, lasts: Duration) -> Result<Self, StoreError> {
-        let now_unix_ms = match store.recorded_time_unix_ms()? {
-            i64::MIN => clock_unix_ms,
-            _ => store.prune_time_unix_ms()?,
-        };
+        let now_unix_ms = settled_time(store, clock_unix_ms)?;
         Ok(Self { now_unix_ms, lasts })
     }
 
@@ -94,6 +94,15 @@ impl SuppressionPeriod {
     }
 }
 
+/// The moment it is for `store`: [`Store::prune_time_unix_ms`], or
+/// `clock_unix_ms` in a new store, which wrote down no time yet.
+pub(crate) fn settled_time(store: &Store, clock_unix_ms: i64) -> Result<i64, StoreError> {
+    match store.recorded_time_unix_ms()? {
+        i64::MIN => Ok(clock_unix_ms),
+        _ => store.prune_time_unix_ms(),
+    }
+}
+
 /// An entry of a Suppression list. `Debug` shows neither the address nor the
 /// answer.
 #[derive(Clone, PartialEq, Eq)]
@@ -102,9 +111,10 @@ pub struct Suppression {
     pub recipient: String,
     /// Why it is there.
     pub cause: SuppressionCause,
-    /// The Delivery record of the failure that put it there.
+    /// The Delivery record of the failure, or of the message whose link it was.
     pub delivery: DeliveryId,
-    /// The code of the answer; none for what this server found by itself.
+    /// The code of the answer; none for what this server found by itself, or an
+    /// unsubscribe.
     pub code: Option<u16>,
     /// The enhanced code.
     pub enhanced: Option<String>,
@@ -112,8 +122,9 @@ pub struct Suppression {
     pub answer: Option<String>,
     /// Since when it is there, UTC Unix milliseconds.
     pub at_unix_ms: i64,
-    /// When it counts no more, UTC Unix milliseconds.
-    pub expires_at_unix_ms: i64,
+    /// When it counts no more, UTC Unix milliseconds; none for one that has no
+    /// end ([`SuppressionCause::expires`]).
+    pub expires_at_unix_ms: Option<i64>,
 }
 
 impl fmt::Debug for Suppression {
@@ -233,13 +244,21 @@ macro_rules! row {
 }
 
 impl Row {
+    /// Whether it counts no more at this moment of `period`. One of a cause this
+    /// build does not know counts.
+    fn has_expired(&self, period: SuppressionPeriod) -> bool {
+        SuppressionCause::of_code(self.cause).is_some_and(SuppressionCause::expires)
+            && period.has_expired(self.at_unix_ms)
+    }
+
     fn read(self, period: SuppressionPeriod) -> Result<Suppression, SuppressionError> {
         let refused = |what, number| SuppressionError::Row { what, number };
         let delivery = u64::try_from(self.delivery).ok().and_then(NonZeroU64::new);
+        let cause = SuppressionCause::of_code(self.cause)
+            .ok_or_else(|| refused("cause", self.cause.into()))?;
         Ok(Suppression {
             recipient: self.recipient,
-            cause: SuppressionCause::of_code(self.cause)
-                .ok_or_else(|| refused("cause", self.cause.into()))?,
+            cause,
             delivery: delivery
                 .map(DeliveryId::from_allocated)
                 .ok_or_else(|| refused("Delivery record", self.delivery))?,
@@ -247,7 +266,9 @@ impl Row {
             enhanced: self.enhanced,
             answer: self.answer,
             at_unix_ms: self.at_unix_ms,
-            expires_at_unix_ms: period.expiry_unix_ms(self.at_unix_ms),
+            expires_at_unix_ms: cause
+                .expires()
+                .then(|| period.expiry_unix_ms(self.at_unix_ms)),
         })
     }
 }
@@ -267,9 +288,7 @@ async fn find(
             None => None,
         })
     });
-    let found = found
-        .await?
-        .filter(|row| !period.has_expired(row.at_unix_ms));
+    let found = found.await?.filter(|row| !row.has_expired(period));
     found.map(|row| row.read(period)).transpose()
 }
 
@@ -295,7 +314,7 @@ async fn page(
             let has = |part: &String| {
                 row.address.contains(part) || row.recipient.to_lowercase().contains(part)
             };
-            if !period.has_expired(row.at_unix_ms) && part.as_ref().is_none_or(has) {
+            if !row.has_expired(period) && part.as_ref().is_none_or(has) {
                 found.push(row);
             }
         }
@@ -378,9 +397,11 @@ pub(crate) async fn remove_deleted_list(store: &Store, id: &IntentId) -> Result<
     }
 }
 
-/// Removes what is left of a list in commits of [`SUPPRESSIONS_PER_PRUNE`]
-/// entries at most, between which others write to `queue.db`. Two runs at once
-/// do no harm: the identity has no new entry, and its id is never given again.
+/// Removes what is left of a list, and of the recipients known for its identity,
+/// in commits of [`SUPPRESSIONS_PER_PRUNE`] entries and
+/// [`SENDING_RECIPIENTS_PER_PRUNE`] recipients at most, between which others
+/// write to `queue.db`. Two runs at once do no harm: the identity has no new entry,
+/// and its id is never given again.
 async fn remove_list(
     store: &Store,
     flow: &OpenFlow<RemoveSuppressionList>,
@@ -388,10 +409,16 @@ async fn remove_list(
     let identity = flow.payload.id;
     let first_left = || {
         store.read(QUEUE, move |connection| {
-            let mut select = connection.prepare(FIRST_LEFT)?;
-            let mut rows = select.query([number(identity)])?;
-            let first = rows.next()?;
-            first.map(|row| row.get::<_, String>(0)).transpose()
+            let mut left = [None, None];
+            for (left, sql) in left.iter_mut().zip([FIRST_LEFT, FIRST_KNOWN]) {
+                let mut select = connection.prepare(sql)?;
+                let mut rows = select.query([number(identity)])?;
+                *left = rows
+                    .next()?
+                    .map(|row| row.get::<_, String>(0))
+                    .transpose()?;
+            }
+            Ok((left != [None, None]).then_some(left))
         })
     };
     // First without a look: a failure whose caller went away may still wait to
@@ -403,6 +430,10 @@ async fn remove_list(
         batch.push::<IdentityFamily>(IdentityOp::DeleteSuppressionList(DeleteSuppressionList {
             identity,
             most: SUPPRESSIONS_PER_PRUNE,
+        }));
+        batch.push::<IdentityFamily>(IdentityOp::DeleteKnownRecipients(DeleteKnownRecipients {
+            identity,
+            most: SENDING_RECIPIENTS_PER_PRUNE,
         }));
         store.submit(QUEUE, batch).await?;
         let Some(left) = first_left().await? else {

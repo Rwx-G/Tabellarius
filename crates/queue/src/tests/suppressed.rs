@@ -2,34 +2,37 @@
 //! what becomes of mail for one that is there, and what stays in the history.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::pin::pin;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use tabellarius_audit::AuditFamily;
 use tabellarius_directory::{CreateAccountStore, Directory, DirectoryFamily};
 use tabellarius_identity::{
     Identities, IdentityFamily, LimitsAsked, NewIdentity, RemoveSuppressionList, SuppressionCause,
-    SuppressionPeriod,
+    SuppressionPeriod, UnsubscribeKeys,
 };
 use tabellarius_store::{MailboxFamily, OpFamily};
 use tabellarius_types::Clock;
 use tabellarius_types::address_key::AddressKey;
 use tabellarius_types::host::{DomainName, HostSet};
-use tabellarius_types::id::SendingIdentityId;
+use tabellarius_types::id::{DeliveryId, SendingIdentityId, SendingRecipientId};
 use tabellarius_types::limits::{
     DELIVERY_HISTORY_RETENTION, OUTBOUND_CLAIM_LOST_PAUSE, OUTBOUND_MESSAGES_PER_PRUNE,
-    POLICY_FAILURE_DOMAINS_TOLD, SUPPRESSED_RECORD_INTERVAL,
+    POLICY_FAILURE_DOMAINS_TOLD, SUPPRESSED_RECORD_INTERVAL, UNSUBSCRIBE_ENDS_MAX,
 };
 use tabellarius_types::sending::{AllowedSender, SendingIdentityName, SendingIdentityType};
+use tabellarius_types::unsubscribe::{UnsubscribeOutcome, Unsubscriber};
 
 use super::outbound::{
     all, claim, delivery, due_after, external, history, kinds, millis, queue, try_queue,
 };
 use super::*;
 use crate::{
-    Answer, AnsweredCommand, AttemptResult, BounceRefused, BounceReport, DeliveryStatus,
-    EnhancedCode, EventDetail, Outbound, OutboundMessage, PolicyFailures, Reply, Source,
-    SuppressedBy, SuppressedRecipient, policy_failures, prune_history, record_suppressed,
-    suppressed_op,
+    Answer, AnsweredCommand, AttemptResult, BounceRefused, BounceReport, Claim, DeliveryStatus,
+    EnhancedCode, EventDetail, LookedUp, Outbound, OutboundMessage, PolicyFailures, Reply, Source,
+    SuppressedBy, SuppressedRecipient, UnsubscribeWay, Unsubscribes, policy_failures,
+    prune_history, record_suppressed, suppressed_op,
 };
 
 const DAY: u64 = 24 * 60 * 60;
@@ -39,11 +42,13 @@ const GONE: &str = "User01@example.net";
 /// A server with one identity, that of the messages of [`queue`].
 struct Shop {
     store: Arc<Store>,
-    outbound: Outbound,
+    outbound: Arc<Outbound>,
     identities: Arc<Identities>,
     clock: Arc<ManualClock>,
     /// How long an entry counts, in seconds.
     lasts: Arc<AtomicU64>,
+    /// How many copies the unsubscribes said they ended, commit by commit.
+    ended: Arc<Mutex<Vec<usize>>>,
     _site: Site,
 }
 
@@ -107,18 +112,34 @@ impl Shop {
             .with_suppressions(Arc::clone(&identities), Box::new(lasts_now));
         Self {
             store,
-            outbound,
+            outbound: Arc::new(outbound),
             identities,
             clock,
             lasts,
+            ended: Arc::default(),
             _site: site,
         }
     }
 
     async fn suppression(&self, source: Source, address: &str) -> Option<SuppressedBy> {
         let address = key(address);
-        let found = self.outbound.suppression(&self.store, source, &address);
+        let found = self
+            .outbound
+            .suppression(&self.store, source, &address, false);
         found.await.expect("read")
+    }
+
+    /// Ends those of `claim` a list has, as the worker does before an attempt.
+    async fn end_suppressed(&self, claim: &mut Claim) -> Result<Vec<DeliveryId>, QueueError> {
+        let looked = self
+            .outbound
+            .look_up(&self.store, claim, |_| true, false)
+            .await?;
+        let is_out = |delivery: &DeliveryId| looked.is_out(*delivery);
+        claim
+            .recipients
+            .retain(|claimed| !is_out(&claimed.delivery));
+        Ok(looked.ended)
     }
 
     async fn is_suppressed(&self, address: &str) -> bool {
@@ -179,6 +200,57 @@ impl Shop {
         let (identities, key) = (&self.identities, key(address));
         let removed = identities.remove_suppression(&self.store, system(), AT, name, key, period);
         assert!(removed.await.expect("removed"));
+    }
+
+    /// Queues List mail for `recipients`: each is known from then on.
+    async fn queue_list(&self, recipients: &[&str]) {
+        let to = recipients.iter().map(|address| external(address));
+        let mut message = super::outbound::leaving(b"x", to.collect());
+        message.kind = SendingIdentityType::List;
+        try_queue(&self.store, message).await.expect("queued");
+    }
+
+    /// Whoever `address`, a recipient of List mail, is by the message of the delivery
+    /// `number`.
+    async fn known(&self, address: &str, number: u64) -> Unsubscriber {
+        let to = key(address).as_str().to_owned();
+        let known = self.store.read(QUEUE, move |connection| {
+            let sql = "SELECT id FROM sending_recipients WHERE address = ?1";
+            connection.query_row(sql, [to], |row| row.get::<_, i64>(0))
+        });
+        let recipient = known.await.expect("known").unsigned_abs();
+        let recipient = NonZeroU64::new(recipient).expect("not zero");
+        Unsubscriber {
+            recipient: SendingRecipientId::from_allocated(recipient),
+            delivery: delivery(number),
+        }
+    }
+
+    async fn unsubscribes(&self) -> Arc<Unsubscribes> {
+        let keys = UnsubscribeKeys::load(&self.store, AT).await;
+        let keys = Arc::new(keys.expect("loaded"));
+        let ended = Arc::clone(&self.ended);
+        let count = move |more| ended.lock().unwrap().push(more);
+        let (identities, outbound) = (Arc::clone(&self.identities), Arc::clone(&self.outbound));
+        let unsubscribes = Unsubscribes::new(identities, keys, outbound);
+        Arc::new(unsubscribes.with_ended(Box::new(count)))
+    }
+
+    /// Has `address` unsubscribe by that message.
+    async fn unsubscribe(&self, address: &str, number: u64) -> UnsubscribeOutcome {
+        let of = self.known(address, number).await;
+        let unsubscribes = self.unsubscribes().await;
+        let way = UnsubscribeWay::Link;
+        let outcome = unsubscribes.unsubscribe(&self.store, of, way, AT, |_| ());
+        outcome.await
+    }
+
+    fn ended(&self) -> Vec<usize> {
+        std::mem::take(&mut *self.ended.lock().unwrap())
+    }
+
+    async fn waiting(&self) -> i64 {
+        count(&self.store, "outbound_recipients").await
     }
 
     /// Records a refusal of `address` without a message at `at`.
@@ -332,13 +404,13 @@ async fn mail_that_waits_ends_for_who_is_suppressed_by_now() {
     let mut both = claim(&shop.outbound, &shop.store).await;
     let mut one = claim(&shop.outbound, &shop.store).await;
     assert_eq!(one.message, alone);
-    let ended = shop.outbound.end_suppressed(&shop.store, &mut both).await;
+    let ended = shop.end_suppressed(&mut both).await;
     assert_eq!(ended.expect("read"), []);
     assert_eq!(both.recipients.len(), 2);
 
     shop.refuse(&[(GONE, no_mailbox(AnsweredCommand::RcptTo))])
         .await;
-    let ended = shop.outbound.end_suppressed(&shop.store, &mut both).await;
+    let ended = shop.end_suppressed(&mut both).await;
     assert_eq!(ended.expect("committed"), [delivery(1)]);
     let left = both
         .recipients
@@ -356,7 +428,7 @@ async fn mail_that_waits_ends_for_who_is_suppressed_by_now() {
         (SuppressionCause::InvalidAddress, delivery(4))
     );
 
-    let ended = shop.outbound.end_suppressed(&shop.store, &mut one).await;
+    let ended = shop.end_suppressed(&mut one).await;
     assert_eq!(ended.expect("committed"), [delivery(3)]);
     assert!(one.recipients.is_empty());
     drop((both, one));
@@ -406,7 +478,7 @@ async fn an_entry_that_cannot_be_read_holds_back_its_recipient_alone() {
     let to = [GONE, "a@example.net", dead[0]];
     queue(&shop.store, to.map(external).into()).await;
     let mut first = claim(&shop.outbound, &shop.store).await;
-    let ended = shop.outbound.end_suppressed(&shop.store, &mut first).await;
+    let ended = shop.end_suppressed(&mut first).await;
     assert_eq!(ended.expect("the others go on"), [delivery(5)]);
     let results = all(&first, &super::outbound::delivered());
     assert_eq!(results.len(), 1);
@@ -422,14 +494,14 @@ async fn an_entry_that_cannot_be_read_holds_back_its_recipient_alone() {
     // It is looked at again, and alone there.
     shop.clock.elapse(OUTBOUND_CLAIM_LOST_PAUSE);
     let mut again = claim(&shop.outbound, &shop.store).await;
-    let ended = shop.outbound.end_suppressed(&shop.store, &mut again).await;
+    let ended = shop.end_suppressed(&mut again).await;
     assert_eq!(ended.expect("read"), []);
     assert!(again.recipients.is_empty());
     drop(again);
     change_cause(-200).await;
     shop.clock.elapse(OUTBOUND_CLAIM_LOST_PAUSE);
     let mut again = claim(&shop.outbound, &shop.store).await;
-    let ended = shop.outbound.end_suppressed(&shop.store, &mut again).await;
+    let ended = shop.end_suppressed(&mut again).await;
     assert_eq!(ended.expect("committed"), [delivery(3)]);
 }
 
@@ -585,7 +657,7 @@ fn report([class, subject, detail]: [u8; 3], is_another_address: bool) -> Bounce
     }
 }
 
-/// The detail of an event is of one of three kinds, each with its version.
+/// The detail of an event is of one kind alone, each with its version.
 #[test]
 fn the_detail_of_an_event_is_read_as_it_was_written() {
     let attempt = EventDetail {
@@ -602,7 +674,11 @@ fn the_detail_of_an_event_is_read_as_it_was_written() {
         suppressed_by: Some(by()),
         ..EventDetail::default()
     };
-    for (version, detail) in (1..).zip([attempt, bounce, suppressed]) {
+    let unsubscribed = EventDetail {
+        unsubscribed_by: Some(UnsubscribeWay::Mail),
+        ..EventDetail::default()
+    };
+    for (version, detail) in (1..).zip([attempt, bounce, suppressed, unsubscribed]) {
         let row = detail.to_row().expect("encoded");
         assert_eq!(row[0], version);
         assert_eq!(EventDetail::from_row(&row).expect("read"), detail);
@@ -736,4 +812,381 @@ async fn a_message_that_expired_for_a_policy_counts_as_one() {
     let found = shop.policies(AT, i64::MAX).await;
     assert_eq!(found[&1].recipients, 1);
     assert_eq!(found[&1].last_code, "4.7.1");
+}
+
+/// Whoever asks for no more mail after a refusal does not undo it.
+#[tokio::test]
+async fn an_unsubscribe_hides_no_refusal_for_a_policy() {
+    let shop = Shop::open("policy-unsubscribed").await;
+    let recipients = ["a@example.net", "b@example.net"];
+    shop.queue_list(&recipients).await;
+    let claim = claim(&shop.outbound, &shop.store).await;
+    let taken = AttemptResult::Delivered(answer(AnsweredCommand::EndOfData, 250, [2, 0, 0]));
+    let results = vec![(delivery(1), for_policy()), (delivery(2), taken)];
+    let finished = shop.outbound.finish(&shop.store, &claim, AT, results);
+    finished.await.expect("committed");
+    let told = shop.report(2, report([5, 7, 26], false)).await;
+    told.expect("recorded");
+    let before = shop.policies(AT, AT).await;
+    assert_eq!(before[&1].recipients, 2);
+    for (number, address) in (1..).zip(recipients) {
+        let outcome = shop.unsubscribe(address, number).await;
+        assert_eq!(outcome, UnsubscribeOutcome::Unsubscribed);
+        let events = history(&shop.store, number).await.events;
+        let last = events.last().expect("one");
+        assert_eq!(last.kind, DeliveryStatus::Unsubscribed);
+    }
+    assert_eq!(shop.policies(AT, AT).await, before);
+}
+
+#[tokio::test]
+async fn mail_that_waits_ends_for_who_unsubscribed_meanwhile() {
+    use DeliveryStatus::{Queued, Submitted, Suppressed, Unsubscribed};
+    let shop = Shop::open("unsubscribed").await;
+    shop.queue_list(&[GONE, "b@example.net"]).await;
+    let mut waits = claim(&shop.outbound, &shop.store).await;
+    let outcome = shop.unsubscribe(GONE, 1).await;
+    assert_eq!(outcome, UnsubscribeOutcome::Unsubscribed);
+    let record = history(&shop.store, 1).await;
+    assert_eq!(record.status, Suppressed, "before anybody looks");
+    assert_eq!(shop.ended(), [], "the claim may have sent it");
+    // Whoever has the copy in hand finds them on the list, and adds nothing.
+    let looked = shop.outbound.look_up(&shop.store, &waits, |_| true, false);
+    let expected = LookedUp {
+        ended: Vec::new(),
+        had_ended: vec![delivery(1)],
+        unread: Vec::new(),
+    };
+    assert_eq!(looked.await.expect("read"), expected);
+    let ended = shop.end_suppressed(&mut waits).await;
+    assert_eq!(ended.expect("read"), []);
+    assert_eq!(waits.recipients.len(), 1, "the other one goes on");
+    let record = history(&shop.store, 1).await;
+    assert_eq!(record.status, Suppressed);
+    let by = record.events.last().and_then(|it| it.detail.suppressed_by);
+    let expected = SuppressedBy {
+        cause: SuppressionCause::Unsubscribed,
+        failure: delivery(1),
+        expires_at_unix_ms: None,
+    };
+    assert_eq!(by, Some(expected));
+    assert_eq!(
+        kinds(&shop.store, 1).await,
+        [Submitted, Queued, Unsubscribed, Suppressed]
+    );
+    // However long ago.
+    shop.clock.elapse(Duration::from_secs(1_000 * DAY));
+    assert!(shop.is_suppressed(GONE).await);
+}
+
+/// The list goes with its identity, and a copy may wait for days.
+#[tokio::test]
+async fn an_unsubscribe_ends_every_copy_of_the_identity_that_waits() {
+    use DeliveryStatus::{Queued, Suppressed};
+    let shop = Shop::open("unsubscribed-all").await;
+    let (store, outbound) = (&shop.store, &shop.outbound);
+    // One had its first attempt, and one is of another identity.
+    shop.queue_list(&[GONE]).await;
+    let tried = claim(outbound, store).await;
+    let results = all(&tried, &super::outbound::deferred());
+    let finished = outbound.finish(store, &tried, AT, results).await;
+    finished.expect("committed");
+    drop(tried);
+    shop.queue_list(&["b@example.net", "USER01@example.net"])
+        .await;
+    let mut of_others = super::outbound::leaving(b"x", vec![external(GONE)]);
+    of_others.source = identity(2);
+    try_queue(store, of_others).await.expect("queued");
+
+    let outcome = shop.unsubscribe(GONE, 1).await;
+    assert_eq!(outcome, UnsubscribeOutcome::Unsubscribed);
+    assert_eq!(shop.ended(), [2]);
+    for (number, status) in [(1, Suppressed), (2, Queued), (3, Suppressed), (4, Queued)] {
+        let record = history(store, number).await;
+        assert_eq!(record.status, status, "{number}");
+        let by = record.events.last().and_then(|it| it.detail.suppressed_by);
+        let failure = by.map(|by| (by.cause, by.failure));
+        let expected = (SuppressionCause::Unsubscribed, delivery(1));
+        assert_eq!(failure, (status == Suppressed).then_some(expected));
+    }
+    // The body of the first one had nobody left.
+    assert_eq!(shop._site.files().len(), 2);
+
+    let gone = "DELETE FROM sending_suppressions";
+    store.tamper(QUEUE, gone).await.expect("changed");
+    assert!(!shop.is_suppressed(GONE).await, "the list is gone");
+    let skip = BTreeSet::new();
+    let mut left = Vec::new();
+    while let Some(claim) = outbound.claim(store, i64::MAX, &skip).await.expect("read") {
+        left.extend(claim.recipients.iter().map(|one| one.delivery));
+        let results = all(&claim, &super::outbound::delivered());
+        let finished = outbound.finish(store, &claim, AT, results).await;
+        finished.expect("committed");
+    }
+    left.sort_unstable();
+    assert_eq!(left, [delivery(2), delivery(4)]);
+}
+
+/// Queues List mail for [`GONE`], as the delivery 1, and `more` copies, each later
+/// than the one before.
+async fn queue_many(shop: &Shop, more: usize) {
+    shop.queue_list(&[GONE]).await;
+    let more = format!(
+        "WITH RECURSIVE n (i) AS (SELECT 2 UNION ALL SELECT i + 1 FROM n
+                                  WHERE i <= {more})
+         INSERT INTO delivery_records
+         SELECT i, message, origin, submitter, recipient, recipient_key, submitted_at + i,
+                status, status_at FROM delivery_records, n;
+         INSERT INTO outbound_recipients
+         SELECT delivery_records.id, 1, domain, next_attempt_at, tries, parameters
+         FROM outbound_recipients, delivery_records WHERE delivery_records.id > 1"
+    );
+    shop.store.tamper(QUEUE, more).await.expect("added");
+}
+
+/// Somebody may have thousands of them, and the list goes with the identity.
+#[tokio::test]
+async fn an_unsubscribe_ends_every_copy_in_commits_of_so_many() {
+    let shop = Shop::open("unsubscribed-many").await;
+    queue_many(&shop, 2 * UNSUBSCRIBE_ENDS_MAX).await;
+    let outcome = shop.unsubscribe(GONE, 1).await;
+    assert_eq!(outcome, UnsubscribeOutcome::Unsubscribed);
+    let most = UNSUBSCRIBE_ENDS_MAX;
+    assert_eq!(shop.ended(), [most, most, 1]);
+    assert_eq!(shop.waiting().await, 0);
+    let record = history(&shop.store, 1).await;
+    assert_eq!(record.status, DeliveryStatus::Suppressed);
+    assert_eq!(shop._site.files().len(), 0);
+
+    // What a stop left is ended by the next time they ask.
+    shop.queue_list(&[GONE]).await;
+    let outcome = shop.unsubscribe(GONE, 1).await;
+    assert_eq!(outcome, UnsubscribeOutcome::Again);
+    assert_eq!(shop.ended(), [1]);
+    assert_eq!(shop.waiting().await, 0);
+}
+
+/// They are on the list by then, and the look before the next attempt ends it.
+#[tokio::test]
+async fn a_copy_that_cannot_be_ended_now_leaves_the_unsubscribe_as_it_is() {
+    let shop = Shop::open("unsubscribed-left").await;
+    queue_many(&shop, UNSUBSCRIBE_ENDS_MAX).await;
+    let fails = "CREATE TRIGGER fails BEFORE DELETE ON outbound_recipients WHEN OLD.delivery = 1
+                 BEGIN SELECT RAISE(ABORT, 'no'); END";
+    shop.store.tamper(QUEUE, fails).await.expect("added");
+    let outcome = shop.unsubscribe(GONE, 1).await;
+    assert_eq!(outcome, UnsubscribeOutcome::Unsubscribed);
+    assert_eq!(shop.ended(), [UNSUBSCRIBE_ENDS_MAX], "the latest first");
+    shop.mend_the_lists().await;
+    let mut left = claim(&shop.outbound, &shop.store).await;
+    assert_eq!(left.recipients.len(), 1);
+    let ended = shop.end_suppressed(&mut left).await;
+    assert_eq!(ended.expect("committed"), [delivery(1)]);
+}
+
+/// A copy of the same message that its claim does not have waits like any other.
+#[tokio::test]
+async fn a_copy_that_was_put_off_is_told_of_while_the_claim_has_another() {
+    let shop = Shop::open("unsubscribed-put-off").await;
+    shop.queue_list(&[GONE, "b@example.net"]).await;
+    let claim = claim(&shop.outbound, &shop.store).await;
+    let results = vec![(delivery(1), super::outbound::deferred())];
+    let finished = shop.outbound.finish(&shop.store, &claim, AT, results);
+    finished.await.expect("committed");
+    for (address, number, ended) in [(GONE, 1, vec![1]), ("b@example.net", 2, vec![])] {
+        let outcome = shop.unsubscribe(address, number).await;
+        assert_eq!(outcome, UnsubscribeOutcome::Unsubscribed);
+        assert_eq!(shop.ended(), ended, "{address}");
+    }
+    assert_eq!(shop.waiting().await, 0);
+}
+
+/// Otherwise a copy that was told not to be sent could be.
+#[tokio::test]
+async fn nobody_claims_a_copy_while_an_unsubscribe_ends_it() {
+    let shop = Shop::open("unsubscribed-claim").await;
+    shop.queue_list(&[GONE]).await;
+    let of = shop.known(GONE, 1).await;
+    let unsubscribes = shop.unsubscribes().await;
+    let (store, outbound) = (&shop.store, &shop.outbound);
+    store.arm_pause(PausePoint::WriterCommit).expect("open");
+    let way = UnsubscribeWay::Link;
+    let unsubscribing = unsubscribes.unsubscribe(store, of, way, AT, |_| ());
+    let skip = BTreeSet::new();
+    let claiming = async {
+        wait_paused(store, PausePoint::WriterCommit).await;
+        let mut claiming = pin!(outbound.claim(store, AT, &skip));
+        let early = tokio::time::timeout(Duration::from_millis(50), claiming.as_mut()).await;
+        store.release_pause(PausePoint::WriterCommit).expect("open");
+        assert!(early.is_err(), "{early:?}");
+        claiming.await.expect("read")
+    };
+    let (outcome, claimed) = tokio::join!(unsubscribing, claiming);
+    assert_eq!(outcome, UnsubscribeOutcome::Unsubscribed);
+    assert!(claimed.is_none(), "{claimed:?}");
+    assert_eq!(shop.ended(), [1]);
+}
+
+/// A client may close its connection while the commit waits for the disk.
+#[tokio::test]
+async fn an_unsubscribe_goes_to_its_end_when_nobody_waits_for_it_any_more() {
+    let shop = Shop::open("unsubscribed-gone").await;
+    shop.queue_list(&[GONE]).await;
+    let of = shop.known(GONE, 1).await;
+    let unsubscribes = shop.unsubscribes().await;
+    let store = &shop.store;
+    store.arm_pause(PausePoint::WriterCommit).expect("open");
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let hears = Arc::clone(&heard);
+    let over = move |outcome| hears.lock().unwrap().push(outcome);
+    {
+        let way = UnsubscribeWay::Link;
+        let mut asked = pin!(unsubscribes.unsubscribe(store, of, way, AT, over));
+        tokio::select! {
+            early = asked.as_mut() => panic!("nothing is committed: {early:?}"),
+            () = wait_paused(store, PausePoint::WriterCommit) => {}
+        }
+    }
+    assert_eq!(*heard.lock().unwrap(), []);
+    store.release_pause(PausePoint::WriterCommit).expect("open");
+    unsubscribes.finish().await;
+    assert_eq!(*heard.lock().unwrap(), [UnsubscribeOutcome::Unsubscribed]);
+    assert_eq!(shop.ended(), [1]);
+    assert_eq!(shop._site.files().len(), 0);
+}
+
+/// The ids of a database that was put back are given again.
+#[tokio::test]
+async fn an_unsubscribe_says_nothing_in_the_record_of_somebody_else() {
+    let shop = Shop::open("unsubscribed-other").await;
+    shop.queue_list(&[GONE, "b@example.net"]).await;
+    let before = history(&shop.store, 2).await;
+    let outcome = shop.unsubscribe(GONE, 2).await;
+    assert_eq!(outcome, UnsubscribeOutcome::Unsubscribed);
+    assert!(shop.is_suppressed(GONE).await);
+    assert_eq!(history(&shop.store, 2).await, before);
+}
+
+/// Another server said that an address is none; what a person asked for is so
+/// wherever their mail is.
+#[tokio::test]
+async fn in_a_domain_that_is_hosted_here_an_unsubscribe_alone_counts() {
+    let shop = Shop::open("hosted").await;
+    let dead = "dead@example.net";
+    shop.refuse(&[(dead, no_mailbox(AnsweredCommand::RcptTo))])
+        .await;
+    shop.queue_list(&[GONE]).await;
+    assert_eq!(
+        shop.unsubscribe(GONE, 2).await,
+        UnsubscribeOutcome::Unsubscribed
+    );
+    queue(&shop.store, vec![external(dead), external(GONE)]).await;
+    let claim = claim(&shop.outbound, &shop.store).await;
+    for (is_hosted, expected) in [(true, vec![false, true]), (false, vec![true, true])] {
+        let found = [dead, GONE].map(|address| {
+            let (source, key) = (identity(1), key(address));
+            let (outbound, store) = (&shop.outbound, &shop.store);
+            async move {
+                let found = outbound.suppression(store, source, &key, is_hosted).await;
+                found.expect("read").is_some()
+            }
+        });
+        let [dead, gone] = found;
+        assert_eq!([dead.await, gone.await], expected[..], "{is_hosted}");
+    }
+    let looked = shop.outbound.look_up(&shop.store, &claim, |_| true, true);
+    let expected = LookedUp {
+        ended: vec![delivery(4)],
+        had_ended: Vec::new(),
+        unread: Vec::new(),
+    };
+    assert_eq!(looked.await.expect("committed"), expected);
+}
+
+/// Whoever asks while their copy is on its way gets that one, and no other; and
+/// what becomes of it takes nothing from what they asked for.
+#[tokio::test]
+async fn what_becomes_of_a_copy_under_way_leaves_the_unsubscribe_as_it_is() {
+    let results = [
+        no_mailbox(AnsweredCommand::RcptTo),
+        AttemptResult::Delivered(answer(AnsweredCommand::EndOfData, 250, [2, 0, 0])),
+        super::outbound::deferred(),
+    ];
+    for (name, result) in ["refused", "reported", "deferred"].into_iter().zip(results) {
+        let shop = Shop::open(&format!("under-way-{name}")).await;
+        shop.queue_list(&[GONE]).await;
+        let mut under_way = claim(&shop.outbound, &shop.store).await;
+        let looked = shop.end_suppressed(&mut under_way);
+        assert_eq!(looked.await.expect("read"), []);
+        let outcome = shop.unsubscribe(GONE, 1).await;
+        assert_eq!(outcome, UnsubscribeOutcome::Unsubscribed);
+        assert_eq!(shop.ended(), [], "nobody knows yet");
+        let asked_for = shop.suppression(identity(1), GONE).await;
+        let mut events = Vec::new();
+        // The second time changes nothing.
+        for _ in 0..2 {
+            let results = all(&under_way, &result);
+            let finished = shop.outbound.finish(&shop.store, &under_way, AT, results);
+            finished.await.expect("committed");
+            events.push(history(&shop.store, 1).await.events);
+        }
+        assert_eq!(events[0], events[1]);
+        let status = match name {
+            "reported" => {
+                let told = shop.report(1, report([5, 1, 1], false)).await;
+                told.expect("recorded");
+                DeliveryStatus::BouncedAsync
+            }
+            "refused" => DeliveryStatus::BouncedSync,
+            _ => DeliveryStatus::Suppressed,
+        };
+        let waiting = count(&shop.store, "outbound_recipients").await;
+        assert_eq!(waiting, 0, "nobody tries again");
+        assert_eq!(history(&shop.store, 1).await.status, status);
+        assert_eq!(shop.suppression(identity(1), GONE).await, asked_for);
+        assert_eq!(count(&shop.store, "sending_suppressions").await, 1);
+    }
+}
+
+/// One of both comes first. Either way the next message does not leave.
+#[tokio::test]
+async fn an_unsubscribe_and_a_release_at_once_leave_the_list_and_the_history_whole() {
+    use DeliveryStatus::{Delivered, Suppressed};
+    let shop = Shop::open("unsubscribe-release").await;
+    for round in 0..20 {
+        let first = 2 * round + 1;
+        let address = format!("user{round}@example.net");
+        shop.queue_list(&[&address]).await;
+        let mut claimed = claim(&shop.outbound, &shop.store).await;
+        let release = async {
+            // Later by a step each round.
+            for _ in 0..round {
+                tokio::task::yield_now().await;
+            }
+            let ended = shop.end_suppressed(&mut claimed).await;
+            let ended = ended.expect("committed");
+            let results = all(&claimed, &super::outbound::delivered());
+            if !results.is_empty() {
+                let finished = shop.outbound.finish(&shop.store, &claimed, AT, results);
+                finished.await.expect("committed");
+            }
+            ended
+        };
+        let (outcome, ended) = tokio::join!(shop.unsubscribe(&address, first), release);
+        assert_eq!(outcome, UnsubscribeOutcome::Unsubscribed);
+        let record = history(&shop.store, first).await;
+        let expected = match ended.is_empty() {
+            true => Delivered,
+            false => Suppressed,
+        };
+        assert_eq!(record.status, expected);
+        let asked = record.events.iter();
+        let asked = asked.filter(|event| event.kind == DeliveryStatus::Unsubscribed);
+        assert_eq!(asked.count(), 1);
+
+        shop.queue_list(&[&address]).await;
+        let mut next = claim(&shop.outbound, &shop.store).await;
+        let ended = shop.end_suppressed(&mut next).await;
+        assert_eq!(ended.expect("committed"), [delivery(first + 1)]);
+    }
 }

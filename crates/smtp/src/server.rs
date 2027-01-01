@@ -20,6 +20,7 @@ use tabellarius_types::peer::{OriginalClient, Peer};
 use crate::bounces::TakeBounces;
 use crate::guesses::Guesses;
 use crate::session::SharedEvent;
+use crate::unsubscribes::TakeUnsubscribes;
 
 /// What the sessions of a server share.
 pub struct Server {
@@ -29,6 +30,8 @@ pub struct Server {
     pub delivery: Arc<dyn Deliver>,
     /// Takes the bounces of what this server sent.
     pub bounces: Arc<dyn TakeBounces>,
+    /// Takes the mail of those who unsubscribe from what it sent.
+    pub unsubscribes: Arc<dyn TakeUnsubscribes>,
     /// Where a message waits until then.
     pub spool: Spool,
     /// Dates the messages.

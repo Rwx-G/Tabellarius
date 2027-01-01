@@ -26,6 +26,10 @@ const OURS: &str = "http://127.0.0.1:8725";
 const OTHER_HOST: &str = "127.0.0.1:325";
 const OTHER: &str = "http://127.0.0.1:325";
 
+const SIGNED: &str = "/signed/{token}";
+/// A path whose change is not signed, though its page is.
+const MIXED: &str = "/mixed/{token}";
+
 /// How often a handler ran.
 type Runs = Arc<AtomicUsize>;
 
@@ -57,6 +61,10 @@ fn routes() -> GuardedRoutes<Runs> {
         .post("/open", RouteClass::PreSession, anybody)
         .get("/both", RouteClass::Session, somebody)
         .post("/both", RouteClass::Session, somebody)
+        .get(SIGNED, RouteClass::SignedUrl, anybody)
+        .post(SIGNED, RouteClass::SignedUrl, anybody)
+        .get(MIXED, RouteClass::SignedUrl, anybody)
+        .post(MIXED, RouteClass::PreSession, anybody)
 }
 
 struct Site {
@@ -109,8 +117,13 @@ async fn a_change_needs_the_header_and_the_origin_with_a_cookie_or_without() {
         &[ASKED, ASKED, FROM_US],
         &[("tabellarius-request", "0"), FROM_US],
     ];
-    for GuardedRoute { method, path, .. } in routes().routes() {
-        if method.is_safe() {
+    for GuardedRoute {
+        method,
+        path,
+        class,
+    } in routes().routes()
+    {
+        if method.is_safe() || *class == RouteClass::SignedUrl {
             continue;
         }
         for wrong in wrong {
@@ -137,6 +150,38 @@ async fn a_change_needs_the_header_and_the_origin_with_a_cookie_or_without() {
     };
     assert_eq!(from(OTHER).await, StatusCode::OK);
     assert_eq!(from(OURS).await, StatusCode::FORBIDDEN);
+}
+
+/// The token in the address says all of it, so a page of anybody may ask. The host
+/// has to be ours still.
+#[tokio::test]
+async fn a_change_with_a_signed_address_needs_neither() {
+    let site = site();
+    for headers in [
+        &[AT_US][..],
+        &[AT_US, ("origin", "https://attacker.example")],
+    ] {
+        let done = site.ask(&Method::POST, "/signed/a", headers).await;
+        assert_eq!(done.status(), StatusCode::OK);
+        let no_method = site.ask(&Method::PUT, "/signed/a", headers).await;
+        assert_eq!(no_method.status(), StatusCode::METHOD_NOT_ALLOWED);
+        for path in ["/signed/a/b", "/signed", "/mixed/a"] {
+            let refused = site.ask(&Method::POST, path, headers).await;
+            assert_eq!(refused.status(), StatusCode::FORBIDDEN, "{path}");
+        }
+    }
+    assert_eq!(site.runs(), 2);
+    for (host, status) in [
+        (
+            &[("host", "attacker.example")][..],
+            StatusCode::MISDIRECTED_REQUEST,
+        ),
+        (&[], StatusCode::BAD_REQUEST),
+    ] {
+        let refused = site.ask(&Method::POST, "/signed/a", host).await;
+        assert_eq!(refused.status(), status);
+    }
+    assert_eq!(site.runs(), 2);
 }
 
 /// The guard stands before what does not exist too, whatever the method.
@@ -172,7 +217,7 @@ async fn a_route_answers_whom_its_class_names() {
         let wrong = site.ask(method, path, &headers).await.status();
         let expected = match class {
             RouteClass::Session => StatusCode::UNAUTHORIZED,
-            RouteClass::PreSession | RouteClass::Public => StatusCode::OK,
+            RouteClass::PreSession | RouteClass::Public | RouteClass::SignedUrl => StatusCode::OK,
         };
         assert_eq!((without, wrong), (expected, expected), "{method} {path}");
     }
@@ -192,6 +237,7 @@ async fn another_host_is_not_ours() {
         (&[("host", "attacker.example:8725")], misdirected),
         (&[], StatusCode::BAD_REQUEST),
         (&[AT_US, AT_US], StatusCode::BAD_REQUEST),
+        (&[("host", "127.0.0.1:80")], misdirected),
         (&[AT_US], StatusCode::OK),
     ] {
         let response = site.ask(&Method::GET, "/page", hosts).await;

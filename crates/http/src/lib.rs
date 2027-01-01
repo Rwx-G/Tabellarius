@@ -18,7 +18,8 @@
 //!
 //! [`plain_web`] and [`SecureWeb`] are what the listeners of ports 80 and
 //! 443 serve. [`GuardedRoutes`] is what stands before whatever a browser does
-//! with a session, and [`Pages`] the pages it does it from.
+//! with a session, and [`Pages`] the pages it does it from. [`UnsubscribeLinks`]
+//! answers the links of List mail, which need none.
 
 #![forbid(unsafe_code)]
 
@@ -28,6 +29,7 @@ mod mta_sts;
 mod pages;
 mod problem;
 mod stall;
+mod unsubscribe;
 mod web;
 
 pub use connection::{
@@ -40,4 +42,5 @@ pub use guard::{
 pub use mta_sts::{MtaStsPolicies, MtaStsPolicy};
 pub use pages::{NONCE_PLACE, PageFile, Pages};
 pub use problem::{problem, problem_with};
+pub use unsubscribe::{UnsubscribeLinks, UnsubscribeSite};
 pub use web::{SecureWeb, plain_web};

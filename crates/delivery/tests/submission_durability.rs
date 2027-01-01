@@ -40,6 +40,7 @@ use tabellarius_store::{DatabaseName, Store};
 use tabellarius_types::address::Address;
 use tabellarius_types::alert::RecordingAlerts;
 use tabellarius_types::id::{AccountId, AllocatedId, DeliveryId, SendingIdentityId};
+use tabellarius_types::sending::SendingIdentityType;
 use tabellarius_types::{Clock, ManualClock, SystemClock};
 
 #[path = "../../types/tests/support/cut_line.rs"]
@@ -234,6 +235,7 @@ fn mail(number: u64, at: i64) -> SubmittedMail<impl Fn() -> Cursor<Vec<u8>> + Se
     });
     SubmittedMail {
         source: Source::Identity(SendingIdentityId::from_allocated(NonZeroU64::MIN)),
+        kind: SendingIdentityType::Transactional,
         limits: support::widest_limits(),
         suppressed: Vec::new(),
         envelope: Envelope {

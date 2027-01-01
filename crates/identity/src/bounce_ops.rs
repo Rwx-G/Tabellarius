@@ -63,7 +63,7 @@ pub enum BounceKeyRefusal {
 
 /// A version, as the store allocates it.
 #[derive(Clone, Copy)]
-struct Allocated(NonZeroU64);
+pub(crate) struct Allocated(NonZeroU64);
 
 impl AllocatedId for Allocated {
     fn from_allocated(value: NonZeroU64) -> Self {

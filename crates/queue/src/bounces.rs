@@ -199,9 +199,10 @@ impl RecordBounce {
         let status = status.ok_or(BounceRefused::NoSuchRecord)?;
         match DeliveryStatus::try_from(status)? {
             DeliveryStatus::Delivered => Ok(()),
-            DeliveryStatus::Submitted | DeliveryStatus::Queued | DeliveryStatus::Deferred => {
-                Err(BounceRefused::Waits.into())
-            }
+            DeliveryStatus::Submitted
+            | DeliveryStatus::Queued
+            | DeliveryStatus::Deferred
+            | DeliveryStatus::Unsubscribed => Err(BounceRefused::Waits.into()),
             DeliveryStatus::BouncedSync
             | DeliveryStatus::BouncedAsync
             | DeliveryStatus::Expired

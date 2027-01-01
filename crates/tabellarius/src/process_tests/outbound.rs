@@ -9,6 +9,8 @@ mod bounced;
 mod sent;
 #[path = "outbound/tls_ways.rs"]
 mod tls_ways;
+#[path = "outbound/unsubscribed.rs"]
+mod unsubscribed;
 
 const SENDING: &str = "outbound.sending";
 

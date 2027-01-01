@@ -6,15 +6,19 @@ use std::sync::Arc;
 
 use tabellarius_crypto::CryptoError;
 use tabellarius_delivery::{TraceError, TraceHeader};
-use tabellarius_identity::ChangeError;
+use tabellarius_identity::{ChangeError, ListRecipients};
 use tabellarius_queue::{
     Answer, AttemptResult, Claim, Notify, OwnCause, QueueError, Returned, spool_outbound_body,
 };
 use tabellarius_store::{Spooled, Store, StoreError};
+use tabellarius_types::address_key::AddressKey;
 use tabellarius_types::bounce::BounceToken;
 use tabellarius_types::host::DomainName;
+use tabellarius_types::id::SendingRecipientId;
+use tabellarius_types::unsubscribe::Unsubscriber;
 
-use super::signing::{Outgoing, Signatures, origin_of};
+use super::list;
+use super::signing::{Copies, Outgoing, Signatures, origin_of};
 use super::{Event, Site};
 
 /// A message that is about to leave, and is signed next. It borrows what its
@@ -23,7 +27,7 @@ use super::{Event, Site};
 #[derive(Clone)]
 pub struct Unsigned<'a> {
     /// The recipients.
-    pub recipients: Vec<Receiver<'a>>,
+    pub recipients: Arc<[Receiver<'a>]>,
     /// The header lines above the text, each with its end.
     pub head: Vec<u8>,
     /// The text, which was read whole.
@@ -133,6 +137,12 @@ pub enum ReleaseError {
     /// No key signs the bounce tokens yet.
     #[error("there is no key for its return paths yet")]
     NoBounceKey,
+    /// No key signs the tokens of an unsubscribe.
+    #[error("there is no key for its links to unsubscribe")]
+    NoUnsubscribeKey,
+    /// A recipient of List mail is not noted as one, so no link can be of them.
+    #[error("a recipient of it is not known to its Sending identity")]
+    UnknownRecipient,
 }
 
 impl ReleaseError {
@@ -145,7 +155,7 @@ impl ReleaseError {
             Self::Queue(QueueError::MessageClosed { .. } | QueueError::NoSuchMessage { .. }) => {
                 true
             }
-            Self::NoBounceKey => true,
+            Self::NoBounceKey | Self::NoUnsubscribeKey => true,
             Self::Queue(QueueError::MessageBody { source, .. }) => of_store(source),
             Self::Queue(QueueError::Store(error))
             | Self::Store(error)
@@ -155,6 +165,7 @@ impl ReleaseError {
             | Self::Address
             | Self::LineEnds
             | Self::NoAuthor
+            | Self::UnknownRecipient
             | Self::Keys(_)
             | Self::DkimKeysUnusable
             | Self::Signature(_) => false,
@@ -173,11 +184,98 @@ impl ReleaseError {
     }
 }
 
+/// A message as it leaves: what was read and signed once for all its recipients.
+#[derive(Clone)]
+pub(super) enum Released<'a> {
+    /// The same for each of them.
+    Same(Arc<Outgoing<'a>>),
+    /// A copy for each of them.
+    List(Arc<ListMail<'a>>),
+}
+
+/// List mail: each copy has the link of its recipient, under its signatures.
+pub(super) struct ListMail<'a> {
+    claim: &'a Claim,
+    copies: Copies<'a>,
+    /// Of its author, where the addresses of the server are.
+    domain: Arc<DomainName>,
+    /// The recipients of `claim`, in its order.
+    recipients: Vec<SendingRecipientId>,
+}
+
+impl<'a> Released<'a> {
+    /// Its recipients.
+    pub(super) fn recipients(&self) -> &[Receiver<'a>] {
+        match self {
+            Self::Same(message) => &message.recipients,
+            Self::List(list) => &list.copies.message().recipients,
+        }
+    }
+
+    /// What leaves for the recipient at `place`. The copy of one is made here and
+    /// kept nowhere: whoever sends a message has one at a time.
+    pub(super) async fn for_recipient(
+        &self,
+        store: &Arc<Store>,
+        site: &Site,
+        place: usize,
+    ) -> Result<Arc<Outgoing<'a>>, ReleaseError> {
+        let list = match self {
+            Self::Same(message) => return Ok(Arc::clone(message)),
+            Self::List(list) => list,
+        };
+        let recipient = list.recipients.get(place).copied();
+        let claimed = &list.claim.recipients[place];
+        let of = Unsubscriber {
+            recipient: recipient.ok_or(ReleaseError::UnknownRecipient)?,
+            delivery: claimed.delivery,
+        };
+        let address = AddressKey::of(&claimed.recipient.address).ok_or(ReleaseError::Address)?;
+        let token = site.unsubscribes.token(of, list.claim.source, &address);
+        let token = token.ok_or(ReleaseError::NoUnsubscribeKey)?;
+        let fields = list::fields(&site.web_host, &list.domain, &token);
+        let (copy, signatures) = list.copies.with(store, &site.signer, fields).await?;
+        signed(site, list.claim, signatures);
+        Ok(Arc::new(copy))
+    }
+}
+
+/// Tells of what is about to leave.
+fn signed(site: &Site, claim: &Claim, signatures: Signatures) {
+    if signatures == Signatures::None {
+        tracing::debug!(message = %claim.message, "an outbound message leaves unsigned");
+    }
+    (site.happened)(Event::Signed(signatures));
+}
+
+/// Whom the links of the message of `claim` are of; `None` when it has none.
+async fn list_recipients(
+    store: &Store,
+    site: &Site,
+    claim: &Claim,
+) -> Result<Option<Vec<SendingRecipientId>>, ReleaseError> {
+    let recipients = claim.recipients.iter();
+    let keys = recipients.map(|claimed| AddressKey::of(&claimed.recipient.address));
+    let keys = keys.collect::<Option<_>>().ok_or(ReleaseError::Address)?;
+    let found = site.unsubscribes.recipients(store, claim.source, keys);
+    match found.await? {
+        ListRecipients::NotListMail => Ok(None),
+        ListRecipients::Of(ids) => {
+            let ids = ids.into_iter().collect::<Option<_>>();
+            ids.map(Some).ok_or(ReleaseError::UnknownRecipient)
+        }
+    }
+}
+
 /// The message of `claim` as it leaves at `now_unix_ms`, to all its recipients.
 /// Its body was read whole and checked by then, so nothing begins that could not
-/// end. The signatures come last: they cover the bytes that leave. Those are the
-/// same for every recipient, whose return path is in the envelope alone, so each
-/// signature holds for them all.
+/// end. The signatures come last: they cover the bytes that leave.
+///
+/// Those are the same for every recipient, whose return path is in the envelope
+/// alone, so each signature holds for them all; but for List mail. Each recipient
+/// of that gets a copy with a link of their own, in fields above the text, from
+/// which those of the submitter are left out. The text is read and hashed once for
+/// all the copies.
 ///
 /// Whoever had it sent, the return paths are of the server, and so is what the
 /// receivers are asked to report: the failures, each with its recipient, and the
@@ -187,14 +285,16 @@ pub(super) async fn release<'a>(
     site: &Site,
     now_unix_ms: i64,
     claim: &'a Claim,
-) -> Result<Outgoing<'a>, ReleaseError> {
+) -> Result<Released<'a>, ReleaseError> {
     let envelope = &claim.envelope;
     let lines: Vec<&str> = envelope.received.iter().map(String::as_str).collect();
     let head = match lines.is_empty() {
         true => Vec::new(),
         false => TraceHeader::new("Received", &lines)?.as_text().into(),
     };
-    let text = spool_outbound_body(store, claim.message).await?;
+    let list = list_recipients(store, site, claim).await?;
+    let left_out = list.as_ref().map_or(&[][..], |_| list::OWN_FIELDS);
+    let text = spool_outbound_body(store, claim.message, left_out).await?;
     let signer = &site.signer;
     let read = signer.read(store, text.clone(), origin_of(&claim.source));
     let read = read.await?;
@@ -225,14 +325,20 @@ pub(super) async fn release<'a>(
         returned: Some(Returned::Headers),
         id: envelope.id.as_deref(),
     };
+    if let Some(recipients) = list {
+        let copies = signer.finish_copies(store, message, &read, now_unix_ms);
+        return Ok(Released::List(Arc::new(ListMail {
+            claim,
+            copies: copies.await?,
+            domain,
+            recipients,
+        })));
+    }
     let (outgoing, signatures) = signer.finish(store, message, &read, now_unix_ms).await?;
     if let Some(signatures) = signatures {
-        if signatures == Signatures::None {
-            tracing::debug!(message = %claim.message, "an outbound message leaves unsigned");
-        }
-        (site.happened)(Event::Signed(signatures));
+        signed(site, claim, signatures);
     }
-    Ok(outgoing)
+    Ok(Released::Same(Arc::new(outgoing)))
 }
 
 /// `address` with its domain in the form the DNS has.

@@ -14,6 +14,7 @@ mod outcomes;
 mod policies;
 mod sending_counts;
 mod suppressed;
+mod unsubscribes;
 
 use std::io::Cursor;
 use std::net::{IpAddr, Ipv4Addr};
@@ -22,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use tabellarius_identity::IdentityFamily;
 use tabellarius_store::test_families::{Beta, NoteFanOut, QueueNotes, test_master_keys};
 use tabellarius_store::{
     Batch, DatabaseName, IntentId, IntentRegistry, IntentStart, KeyringFamily, PausePoint,
@@ -101,6 +103,7 @@ fn registry() -> Registry {
     Registry::builder()
         .family::<KeyringFamily>()
         .family::<SequenceFamily>()
+        .family::<IdentityFamily>()
         .family::<QueueFamily>()
         .family::<Beta>()
         .build()

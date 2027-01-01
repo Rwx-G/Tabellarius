@@ -1,6 +1,7 @@
 //! The ops of the Suppression lists, and their table in `queue.db`: a failure
-//! puts its recipient there in the commit that records it. No `Debug` shows an
-//! address or what a receiver answered.
+//! puts its recipient there in the commit that records it. The op of a recipient
+//! who unsubscribes is in `unsubscribe_ops.rs`. No `Debug` shows an address or
+//! what a receiver answered.
 
 use std::fmt;
 use std::num::NonZeroU64;
@@ -30,17 +31,39 @@ pub enum SuppressionCause {
     /// Its server said for good that there is no such address, or that it takes
     /// no mail.
     InvalidAddress,
+    /// The recipient asked for no more mail, by a link of a message or by mail.
+    Unsubscribed,
 }
 
 impl SuppressionCause {
     /// Every cause.
-    pub const ALL: [Self; 1] = [Self::InvalidAddress];
+    pub const ALL: [Self; 2] = [Self::InvalidAddress, Self::Unsubscribed];
 
     /// The code a row has of it.
     pub(crate) const fn code(self) -> u8 {
         match self {
             // The statements below name it.
             Self::InvalidAddress => 1,
+            Self::Unsubscribed => 2,
+        }
+    }
+
+    /// Whether an entry made for it ends by itself. A dead address may come back
+    /// to life; who asked for no more mail has to be asked anew.
+    pub const fn expires(self) -> bool {
+        match self {
+            Self::InvalidAddress => true,
+            Self::Unsubscribed => false,
+        }
+    }
+
+    /// Whether an entry made for it counts for a domain this server hosts by now.
+    /// What another server said of an address says nothing of who is here; what a
+    /// person asked for holds wherever their mail is.
+    pub const fn counts_where_hosted(self) -> bool {
+        match self {
+            Self::InvalidAddress => false,
+            Self::Unsubscribed => true,
         }
     }
 
@@ -52,6 +75,7 @@ impl SuppressionCause {
     pub const fn name(self) -> &'static str {
         match self {
             Self::InvalidAddress => "invalid-address",
+            Self::Unsubscribed => "unsubscribed",
         }
     }
 }
@@ -135,8 +159,9 @@ pub struct DeleteSuppressionList {
     pub(crate) most: u32,
 }
 
-/// The entries of a bounce alone expire, whose cause is
-/// [`SuppressionCause::InvalidAddress`].
+/// The entries of a bounce alone expire ([`SuppressionCause::expires`]), whose
+/// cause is [`SuppressionCause::InvalidAddress`]. So no failure takes the place of
+/// an unsubscribe.
 const SUPPRESS: &str = "INSERT INTO sending_suppressions
          (identity, address, recipient, cause, delivery, code, enhanced, answer, at)
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
@@ -239,7 +264,7 @@ pub(crate) const fn variant(number: u16, name: &'static str) -> Variant {
 }
 
 /// `delivery` as the table has it.
-fn delivery_number(delivery: DeliveryId) -> i64 {
+pub(crate) fn delivery_number(delivery: DeliveryId) -> i64 {
     delivery.allocated().get().cast_signed()
 }
 
@@ -328,8 +353,8 @@ pub(crate) fn golden_samples(identity: SendingIdentityId) -> Vec<IdentityOp> {
 }
 
 /// The flow of [`IntentKind::REMOVE_SUPPRESSION_LIST`]: the Suppression list of
-/// an identity goes once the identity did (AD-27), in as many commits as it
-/// takes. What is open after a stop is for
+/// an identity and the recipients known for it go once the identity did (AD-27),
+/// in as many commits as it takes. What is open after a stop is for
 /// [`remove_deleted_lists`](crate::remove_deleted_lists), so that a long list
 /// holds no start back.
 pub struct RemoveSuppressionList;
