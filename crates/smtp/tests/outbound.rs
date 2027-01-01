@@ -23,26 +23,31 @@ use peers::{
     nobody_signs, reply, return_path, works,
 };
 use tabellarius_delivery::OutgoingOrigin;
+use tabellarius_directory::Directory;
 use tabellarius_dns::{Absence, Answer as Dns, Found};
+use tabellarius_identity::{Identities, IdentityFamily, LimitsAsked, NewIdentity};
 use tabellarius_queue::{
     Answer, AnsweredCommand, DeliveryRecord, DeliveryStatus, Downgrade, Notify, OriginalRecipient,
-    OwnCause, Protection, Returned, TlsRequirement,
+    Outbound, OwnCause, Protection, Returned, TlsRequirement,
 };
 use tabellarius_smtp::outbound::{
     ClientSession, Deadline, Failure, Opening, Outgoing, Receiver, Sources, Transaction, Transport,
     Unsigned, Verdict,
 };
-use tabellarius_store::DatabaseName;
+use tabellarius_store::{DatabaseKind, DatabaseName, OpFamily};
 use tabellarius_tls::{CertificateCheck, ClientTls, PolicyText, versions_offered_to_mail_servers};
+use tabellarius_types::actor::{Actor, Principal};
 use tabellarius_types::alert::NoAlerts;
+use tabellarius_types::host::HostSet;
 use tabellarius_types::limits::{
     OUTBOUND_ADDRESSES_PER_TRY_MAX, OUTBOUND_CLAIM_LOST_PAUSE, OUTBOUND_CONNECTIONS_PER_HOST_MAX,
     OUTBOUND_DOMAIN_PAUSE, OUTBOUND_DOMAINS_PAUSED_MAX, OUTBOUND_IDLE_CONNECTION_TIME,
     OUTBOUND_MESSAGES_PER_CONNECTION_MAX, OUTBOUND_PIECE_BYTES, OUTBOUND_RECIPIENTS_MAX,
     OUTBOUND_SERVERS_PER_TRY_MAX, OUTBOUND_SESSIONS_PER_TRY_MAX,
     OUTBOUND_SPOOL_MEMORY_PER_MESSAGE_BYTES, OUTBOUND_TRANSACTION_TIMEOUT,
-    OUTBOUND_TRANSACTIONS_PER_DOMAIN_MAX, outbound_retry_pause,
+    OUTBOUND_TRANSACTIONS_PER_DOMAIN_MAX, SUPPRESSION_LIST_RETENTION, outbound_retry_pause,
 };
+use tabellarius_types::sending::{AllowedSender, SendingIdentityName, SendingIdentityType};
 use tabellarius_types::{Clock, SystemClock};
 
 /// Its author is at another domain than the sender of its envelope.
@@ -1383,6 +1388,130 @@ async fn a_recipient_whose_time_is_over_is_counted_and_logged_as_expired() {
     assert_eq!(ended.expect("committed"), 1);
     assert_eq!(stage.record(number).await.status, DeliveryStatus::Expired);
     assert_eq!(lines.take().matches("outcome=\"expired\"").count(), 1);
+}
+
+/// A stage whose queue has the Suppression lists of a server with one identity,
+/// that of the messages.
+async fn stage_of_the_shop(test: &str) -> Stage {
+    let mut stage = Stage::open(test).await;
+    let (store, now) = (&stage.scratch.store, stage.clock.now_unix_ms());
+    let system = || Actor::new(Principal::System);
+    let server = HostSet::new(name(MAIL_HOST)).expect("short");
+    let directory = Directory::load(server, Vec::new(), store).await;
+    let directory = directory.expect("loaded");
+    let hosted = directory.create_domain(store, system(), now, name("example.com"), None);
+    hosted.await.expect("added");
+    directory.finish().await;
+    let identities = Arc::new(Identities::load(store).await.expect("loaded"));
+    let sender = AllowedSender::parse_typed("shop@example.com").expect("a sender");
+    let new = NewIdentity {
+        name: SendingIdentityName::parse_typed("shop").expect("a name"),
+        kind: SendingIdentityType::Transactional,
+        senders: [sender].into(),
+        sources: [].into(),
+        limits: LimitsAsked::default(),
+    };
+    let created = identities.create(store, system(), now, new).await;
+    created.expect("created");
+    let lasts = Box::new(|| SUPPRESSION_LIST_RETENTION);
+    let outbound = Outbound::new(Arc::clone(&stage.clock) as _);
+    stage.outbound = Arc::new(outbound.with_suppressions(identities, lasts));
+    stage.deliver(Duration::from_secs(60));
+    stage
+}
+
+#[tokio::test]
+async fn who_was_refused_for_good_gets_no_connection_after_that() {
+    let (lines, _guards) = logs::Lines::capture();
+    let mut stage = stage_of_the_shop("suppressed").await;
+    let peer = Peer::new(MODERN).but(|line| {
+        let is_gone = line.contains("<gone@");
+        is_gone.then(|| reply("550 5.1.1 nobody")).flatten()
+    });
+    stage.net.domain("example.net", 1, peer);
+    let first = stage.send(&["gone@example.net"], TEXT).await;
+    let failed = stage.tried(first).await;
+    assert_eq!(failed.status, DeliveryStatus::BouncedSync);
+
+    let both = stage
+        .send(&["Gone@example.net", "a@example.net"], TEXT)
+        .await;
+    assert_eq!(stage.tried(both).await.status, DeliveryStatus::Suppressed);
+    assert_eq!(
+        stage.tried(both + 1).await.status,
+        DeliveryStatus::Delivered
+    );
+    let alone = stage.send(&["gone@example.net"], TEXT).await;
+    let ended = stage.tried(alone).await;
+    assert_eq!(ended.status, DeliveryStatus::Suppressed);
+    assert_eq!(tries(&ended), None, "no attempt was made");
+    let by = ended
+        .events
+        .last()
+        .and_then(|event| event.detail.suppressed_by);
+    assert_eq!(by.expect("the reason").failure, failed.id);
+    stage.stop().await;
+    let named = stage.net.heard();
+    let named = named.iter().flat_map(|heard| &heard.lines);
+    let gone = named.filter(|line| line.to_lowercase().contains("<gone@"));
+    assert_eq!(gone.count(), 1, "the first time alone");
+    assert_eq!(stage.counts.suppressed(), 2);
+    let log = lines.take();
+    assert_eq!(log.matches("outcome=\"suppressed\"").count(), 2, "{log}");
+    assert!(!log.contains("example.net"), "{log}");
+}
+
+/// The entry is from when another server had the domain.
+#[tokio::test]
+async fn no_list_ends_mail_for_a_domain_that_is_hosted_here_by_now() {
+    let mut stage = stage_of_the_shop("suppressed-hosted").await;
+    let is_there = Arc::new(AtomicBool::new(false));
+    let knows = Arc::clone(&is_there);
+    let peer = Peer::new(MODERN).but(move |line| {
+        let is_refused = line.starts_with("RCPT") && !knows.load(Ordering::Relaxed);
+        is_refused.then(|| reply("550 5.1.1 nobody")).flatten()
+    });
+    stage.net.domain("example.net", 1, peer);
+    let first = stage.send(&["user01@example.net"], TEXT).await;
+    let status = stage.tried(first).await.status;
+    assert_eq!(status, DeliveryStatus::BouncedSync);
+    is_there.store(true, Ordering::Relaxed);
+    stage.hosted.lock().unwrap().insert(name("example.net"));
+    let second = stage.send(&["user01@example.net"], TEXT).await;
+    let status = stage.tried(second).await.status;
+    assert_eq!(status, DeliveryStatus::Delivered);
+    assert_eq!(stage.counts.suppressed(), 0);
+    stage.stop().await;
+}
+
+/// Its entry may say that nothing is to be sent: it waits.
+#[tokio::test]
+async fn mail_waits_while_the_suppression_list_cannot_be_read() {
+    let mut stage = stage_of_the_shop("unread-list").await;
+    stage.net.domain("example.net", 1, Peer::new(MODERN));
+    let store = Arc::clone(&stage.scratch.store);
+    let rename = |from: &str, to: &str| {
+        let sql = format!("ALTER TABLE {from} RENAME TO {to}");
+        let store = Arc::clone(&store);
+        async move {
+            store
+                .tamper(DatabaseName::Queue, sql)
+                .await
+                .expect("renamed")
+        }
+    };
+    let table = IdentityFamily::TABLES.iter();
+    let mut table = table.filter(|table| table.database == DatabaseKind::Queue);
+    let table = table.next().expect("the lists").name;
+    rename(table, "elsewhere").await;
+    let number = stage.send(&["a@example.net"], TEXT).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(stage.record(number).await.status, DeliveryStatus::Queued);
+    assert!(stage.net.heard().is_empty());
+    rename("elsewhere", table).await;
+    stage.elapse(OUTBOUND_CLAIM_LOST_PAUSE);
+    assert_eq!(stage.tried(number).await.status, DeliveryStatus::Delivered);
+    stage.stop().await;
 }
 
 #[tokio::test]

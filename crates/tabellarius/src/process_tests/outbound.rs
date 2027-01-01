@@ -99,6 +99,35 @@ fn mail_leaves_once_the_checks_were_made_or_overridden_and_a_restart_keeps_it() 
     }
 }
 
+/// The server looks at the history when it starts, so nobody has to wait for
+/// another refusal.
+#[test]
+fn the_alert_about_a_policy_is_there_after_a_start() {
+    let site = Site::new();
+    let mut server = site.serve();
+    server.wait_ready();
+    site.administer(&["domain", "add", DOMAIN]);
+    super::submission::add_the_shop(&site);
+    assert!(!site.administer(&["alerts", "list"]).contains("policy"));
+    server.stop();
+    let site = copy_of(&site);
+    current_thread().block_on(async {
+        let store = open_store(&site, Registries::assemble(), Arc::new(SystemClock)).await;
+        let now = SystemClock.now_unix_ms();
+        crate::policy_refusals::tests::refused(&store, "user01@example.net", now).await;
+        store.close().await.expect("closed");
+    });
+    site.hand_over();
+    let mut server = site.serve();
+    server.wait_ready();
+    wait_until("the alert", || {
+        let alerts = site.administer(&["alerts", "list"]);
+        assert!(!alerts.contains("user01@"), "{alerts}");
+        alerts.contains("Sending identity shop for their policy")
+    });
+    server.stop();
+}
+
 /// Mail would leave from an address that nobody checked.
 #[test]
 fn a_source_that_is_damaged_keeps_mail_in_until_sending_is_turned_on_again() {

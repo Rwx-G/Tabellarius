@@ -62,6 +62,7 @@ fn largest() -> SubmittedMail<impl Fn() -> Cursor<&'static [u8]> + Send + 'stati
     SubmittedMail {
         source: Source::Identity(SendingIdentityId::from_allocated(NonZeroU64::MIN)),
         limits: support::widest_limits(),
+        suppressed: Vec::new(),
         envelope: Envelope {
             received: vec!["l".repeat(TRACE_LINE_MAX_BYTES - 16); INBOUND_RECEIVED_LINES_MAX],
             sender: Some("s".repeat(64)),

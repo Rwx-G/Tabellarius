@@ -5,6 +5,7 @@ use std::io::{Read, Write};
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
+use tabellarius_identity::SuppressionError;
 use tabellarius_store::{Batch, DatabaseName, OpFailure, Rounds, Store, StoreError};
 use tabellarius_types::actor::{Actor, Origin, Principal};
 use tabellarius_types::clock::milliseconds;
@@ -124,6 +125,18 @@ pub enum QueueError {
     /// A bounce changes nothing. Nothing was written.
     #[error(transparent)]
     BounceRefused(#[from] BounceRefused),
+    /// The Suppression list of an identity holds an entry that cannot be read.
+    #[error(transparent)]
+    Suppression(Box<SuppressionError>),
+}
+
+impl From<SuppressionError> for QueueError {
+    fn from(error: SuppressionError) -> Self {
+        match error {
+            SuppressionError::Store(error) => error.into(),
+            error @ SuppressionError::Row { .. } => Self::Suppression(Box::new(error)),
+        }
+    }
 }
 
 impl From<StoreError> for QueueError {

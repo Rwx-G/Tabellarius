@@ -3,11 +3,15 @@
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use tabellarius_identity::Failure;
+use tabellarius_mime::{DeliveryReport, ReportText, ReportedRecipient};
 use tabellarius_store::{Batch, Prepare, Store, Tx};
 use tabellarius_types::actor::{Actor, Origin, Principal};
 use tabellarius_types::address_key::AddressKey;
 use tabellarius_types::id::{AllocatedId, DeliveryId};
 
+use crate::claims::Outbound;
+use crate::failure_classes::Judgment;
 use crate::inbound::{QUEUE, QueueError};
 use crate::ops::{QueueFamily, QueueOp, QueueOpError, stored};
 use crate::outbound_message::{DamagedRow, DeliveryStatus, EnhancedCode, EventDetail, Source};
@@ -35,6 +39,32 @@ pub struct BounceReport {
     /// Whether the address that failed is another one than the message was sent
     /// to, which sent it on.
     pub is_another_address: bool,
+}
+
+impl BounceReport {
+    /// What `report` says of `found`, one of its recipients that failed, of a
+    /// message that was sent to `written_to`.
+    pub fn of(report: &DeliveryReport, found: &ReportedRecipient, written_to: &AddressKey) -> Self {
+        let last = found.address.as_ref();
+        let last = last.and_then(|address| AddressKey::of(address.as_str()));
+        let is_another_address = last.as_ref() != Some(written_to);
+        let host = |host: &Option<ReportText>| host.as_ref().map(|text| text.as_str().to_owned());
+        let answer = found.diagnostic.as_ref();
+        Self {
+            reporting_host: host(&report.reporting_mta),
+            remote_host: host(&found.remote_mta),
+            status: found.status.map(EnhancedCode::from),
+            code: answer.and_then(|answer| answer.code),
+            enhanced: answer
+                .and_then(|answer| answer.enhanced)
+                .map(EnhancedCode::from),
+            // It names the address, as a rule.
+            text: answer
+                .filter(|_| !is_another_address)
+                .map(|answer| answer.text.as_str().to_owned()),
+            is_another_address,
+        }
+    }
 }
 
 impl fmt::Debug for BounceReport {
@@ -78,7 +108,9 @@ pub enum BounceRefused {
 pub struct SentDelivery {
     /// Who had the message sent.
     pub source: Source,
-    /// The recipient.
+    /// The recipient, as the submitter wrote it.
+    pub address: String,
+    /// What it is found by.
     pub recipient: AddressKey,
     /// Where it stands.
     pub status: DeliveryStatus,
@@ -102,33 +134,61 @@ pub async fn sent_delivery(
                 .transpose()
         })
         .await?;
-    let Some((origin, submitter, recipient, status)) = found else {
+    let Some((origin, submitter, address, status)) = found else {
         return Ok(None);
     };
     Ok(Some(SentDelivery {
         source: Source::from_columns(origin, submitter)?,
-        recipient: AddressKey::of(&recipient).ok_or(DamagedRow::Domain)?,
+        recipient: AddressKey::of(&address).ok_or(DamagedRow::Domain)?,
+        address,
         status: DeliveryStatus::try_from(status)?,
     }))
 }
 
-/// Records that the delivery `id` bounced, as `report` says that came at
-/// `at_unix_ms` (UTC Unix milliseconds). Only one that was delivered bounces,
-/// and once: nothing is written for another ([`QueueError::BounceRefused`]).
-pub async fn record_bounce(
-    store: &Store,
-    id: DeliveryId,
-    at_unix_ms: i64,
-    report: BounceReport,
-) -> Result<(), QueueError> {
-    let mut batch = Batch::new(Actor::new(Principal::System), Origin::Delivery, at_unix_ms);
-    batch.push::<QueueFamily>(QueueOp::RecordBounce(Box::new(RecordBounce {
-        delivery: id,
-        at_unix_ms,
-        report,
-    })));
-    store.submit(QUEUE, batch).await?;
-    Ok(())
+impl Outbound {
+    /// Records that the delivery `id` bounced, as `report` says that came at
+    /// `at_unix_ms` (UTC Unix milliseconds). Only one that was delivered bounces,
+    /// and once: nothing is written for another ([`QueueError::BounceRefused`]).
+    ///
+    /// A recipient that is none by what the report says goes on the Suppression
+    /// list in the same commit, as one that is refused at once does
+    /// ([`Outbound::finish`]).
+    pub async fn record_bounce(
+        &self,
+        store: &Store,
+        id: DeliveryId,
+        at_unix_ms: i64,
+        report: BounceReport,
+    ) -> Result<(), QueueError> {
+        let judgment = Judgment::of_report(&report);
+        let answer = report.text.clone();
+        let mut batch = Batch::new(Actor::new(Principal::System), Origin::Delivery, at_unix_ms);
+        batch.push::<QueueFamily>(QueueOp::RecordBounce(Box::new(RecordBounce {
+            delivery: id,
+            at_unix_ms,
+            report,
+        })));
+        if let Some(cause) = judgment.class.suppresses()
+            && let Some((identities, period)) = self.suppressions(store)?
+            && let Some(sent) = sent_delivery(store, id).await?
+        {
+            let Source::Identity(identity) = sent.source;
+            let failures = [Failure {
+                identity,
+                recipient: &sent.address,
+                cause,
+                delivery: id,
+                code: judgment.code,
+                enhanced: judgment.enhanced.map(|code| code.to_string()),
+                answer: answer.as_deref(),
+            }];
+            let submitted = identities.submit_failures(store, batch, &failures, period);
+            submitted.await?;
+        } else {
+            store.submit(QUEUE, batch).await?;
+        }
+        Ok(())
+    }
 }
 
 impl RecordBounce {
@@ -145,7 +205,8 @@ impl RecordBounce {
             DeliveryStatus::BouncedSync
             | DeliveryStatus::BouncedAsync
             | DeliveryStatus::Expired
-            | DeliveryStatus::Dropped => Err(BounceRefused::FailedAlready.into()),
+            | DeliveryStatus::Dropped
+            | DeliveryStatus::Suppressed => Err(BounceRefused::FailedAlready.into()),
         }
     }
 

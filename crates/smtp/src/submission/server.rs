@@ -10,10 +10,11 @@ use std::time::Duration;
 
 use tabellarius_directory::Resolution;
 use tabellarius_identity::SendingIdentity;
-use tabellarius_queue::{NoPlaces, SendingPeriod};
+use tabellarius_queue::{NoPlaces, SendingPeriod, SuppressedBy, SuppressedRecipient};
 use tabellarius_store::Spool;
 use tabellarius_tls::{ServerTls, TlsProof};
 use tabellarius_types::Clock;
+use tabellarius_types::address_key::AddressKey;
 use tabellarius_types::host::DomainName;
 use tabellarius_types::id::SendingIdentityId;
 use tabellarius_types::limits::{OUTGOING_HEADERS_BYTES, SUBMISSION_SESSIONS_PER_IDENTITY_MAX};
@@ -133,6 +134,24 @@ pub trait SubmissionSite: Send + Sync {
     /// Whether mail leaves for other servers.
     fn is_sending(&self) -> bool;
 
+    /// What keeps `identity` from writing to `recipient` now, if its Suppression
+    /// list has it.
+    fn suppression<'a>(
+        &'a self,
+        identity: SendingIdentityId,
+        recipient: &'a AddressKey,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<SuppressedBy>, SuppressionUnread>> + Send + 'a>>;
+
+    /// Records `recipients`, each address once, which were refused to `identity`
+    /// for its Suppression list in a transaction that ended at `at_unix_ms`
+    /// without a message. Returns at once.
+    fn note_suppressed(
+        &self,
+        identity: SendingIdentityId,
+        at_unix_ms: i64,
+        recipients: Vec<SuppressedRecipient>,
+    );
+
     /// Whether `identity` may write to `recipients` more now. Nothing is taken.
     fn look(
         &self,
@@ -206,6 +225,11 @@ pub enum SubmissionRefusal {
     Unavailable,
 }
 
+/// A Suppression list cannot be read now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("the Suppression list cannot be read")]
+pub struct SuppressionUnread;
+
 /// A message to be queued, with what the client said of it.
 pub struct Submission {
     /// Names the message in the reply, in its `Received` header and in the
@@ -226,6 +250,9 @@ pub struct Submission {
     /// The recipients, at least one and each address once, as the client wrote
     /// them.
     pub recipients: Vec<String>,
+    /// Those the Suppression list of the identity refused, each address once. The
+    /// message does not go to them: they are recorded with it.
+    pub suppressed: Vec<SuppressedRecipient>,
     /// The lines of the value of the `Received` header to put above it.
     pub received: [String; 2],
     /// When its end was read, in UTC Unix milliseconds.
@@ -291,6 +318,9 @@ events! {
     DayLimit,
     /// A recipient was refused for good.
     RecipientRefused,
+    /// A recipient was refused for the Suppression list of its identity. It
+    /// counts as [`SubmissionEvent::RecipientRefused`] too.
+    RecipientSuppressed,
     /// A recipient was refused for now.
     RecipientDeferred,
     /// A recipient was one more than a message of its identity may have. It

@@ -31,8 +31,9 @@ use std::sync::{Mutex, PoisonError};
 
 use crate::egress::reputation::Asked;
 use crate::host::DomainName;
+use crate::id::SendingIdentityId;
 use crate::intent::IntentKind;
-use crate::limits::INBOUND_OPEN_RECORDS_MAX;
+use crate::limits::{INBOUND_OPEN_RECORDS_MAX, POLICY_FAILURE_ALERT_SPAN};
 use crate::utc::Utc;
 
 /// An event a crate reports to the Administrator. Later stories add the
@@ -208,6 +209,20 @@ pub enum Alert {
         /// How many more.
         unnamed: usize,
     },
+    /// Receivers refused mail of a Sending identity for their policy, in the last
+    /// [`POLICY_FAILURE_ALERT_SPAN`].
+    SendingRefusedForPolicy {
+        /// The identity.
+        identity: SendingIdentityId,
+        /// Its name.
+        name: String,
+        /// How many recipients.
+        recipients: u64,
+        /// The code of the last refusal.
+        last_code: String,
+        /// The domains of the last ones, never an address.
+        domains: Vec<String>,
+    },
 }
 
 /// What becomes of the mail of a domain whose DKIM keys do not all sign.
@@ -288,6 +303,7 @@ impl Alert {
             Alert::SpamNotLearning { .. } => AlertKey::spam_learning(),
             Alert::DomainUnsigned { domain, .. } => AlertKey::domain_unsigned(domain),
             Alert::DomainsUnsigned { .. } => AlertKey::domains_unsigned(),
+            Alert::SendingRefusedForPolicy { identity, .. } => AlertKey::sending_policy(*identity),
         }
     }
 
@@ -302,7 +318,9 @@ impl Alert {
             | Alert::DnsRecordAwaited { .. }
             | Alert::ReputationTestFailed { .. }
             | Alert::SpamLayerHeld { .. }
-            | Alert::DomainUnsigned { .. } => true,
+            | Alert::DomainUnsigned { .. }
+            // Its check has it worded again a few times an hour at most.
+            | Alert::SendingRefusedForPolicy { .. } => true,
             Alert::OpLogGrowthWithoutSnapshot { .. }
             | Alert::ConsumerLagging { .. }
             | Alert::IntentsLeftOpen { .. }
@@ -525,6 +543,18 @@ impl fmt::Display for Alert {
                 formatter,
                 "the mail of other domains lacks a DKIM signature too, {unnamed} when this was found: each has an alert of its own once there is room. `tabellarius admin dkim show` lists the keys of every domain"
             ),
+            Alert::SendingRefusedForPolicy {
+                identity: _,
+                name,
+                recipients,
+                last_code,
+                domains,
+            } => write!(
+                formatter,
+                "receivers refused mail of the Sending identity {name} for their policy in the last {} hours (recipients: {recipients}, last code: {last_code}), lately at {}",
+                POLICY_FAILURE_ALERT_SPAN.as_secs() / 3600,
+                domains.join(", ")
+            ),
         }
     }
 }
@@ -577,11 +607,13 @@ pub enum AlertKind {
     DomainUnsigned,
     /// [`Alert::DomainsUnsigned`].
     DomainsUnsigned,
+    /// [`Alert::SendingRefusedForPolicy`].
+    SendingPolicy,
 }
 
 impl AlertKind {
     /// Every kind.
-    pub const ALL: [AlertKind; 20] = [
+    pub const ALL: [AlertKind; 21] = [
         AlertKind::OpLogGrowth,
         AlertKind::ConsumerLag,
         AlertKind::IntentOpen,
@@ -602,6 +634,7 @@ impl AlertKind {
         AlertKind::SpamLearning,
         AlertKind::DomainUnsigned,
         AlertKind::DomainsUnsigned,
+        AlertKind::SendingPolicy,
     ];
 
     /// The stored name, never changed once an alert may carry it.
@@ -627,6 +660,7 @@ impl AlertKind {
             AlertKind::SpamLearning => "spam-learning",
             AlertKind::DomainUnsigned => "domain-unsigned",
             AlertKind::DomainsUnsigned => "domains-unsigned",
+            AlertKind::SendingPolicy => "sending-policy",
         }
     }
 
@@ -797,6 +831,11 @@ impl AlertKey {
         Self::new(AlertKind::DomainsUnsigned, "")
     }
 
+    /// The key of [`Alert::SendingRefusedForPolicy`] for `identity`.
+    pub fn sending_policy(identity: SendingIdentityId) -> Self {
+        Self::new(AlertKind::SendingPolicy, identity.to_string())
+    }
+
     /// The key of [`Alert::SpamLayerPanics`] for `layer`.
     pub fn spam_layer_panics(layer: &str) -> Self {
         Self::new(AlertKind::SpamLayerPanics, layer)
@@ -912,8 +951,10 @@ impl AlertSink for RecordingAlerts {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
+    use std::num::NonZeroU64;
 
     use super::*;
+    use crate::id::AllocatedId;
     use crate::limits::{ALERT_TEXT_MAX_BYTES, CERTIFICATE_NAMES_MAX};
 
     #[test]
@@ -1045,6 +1086,28 @@ mod tests {
             assert!(judged.contains("they are judged"), "{judged}");
             assert!(!judged.contains("put off"), "{judged}");
         }
+    }
+
+    /// A text that is too long is cut at its end, where the domains are.
+    #[test]
+    fn the_alert_about_a_policy_keeps_its_code_however_long_the_domains_are() {
+        let alert = |identity, name: &str, recipients| Alert::SendingRefusedForPolicy {
+            identity: SendingIdentityId::from_allocated(identity),
+            name: name.to_owned(),
+            recipients,
+            last_code: "5.7.26".to_owned(),
+            domains: vec!["d".repeat(253); crate::limits::POLICY_FAILURE_DOMAINS_TOLD],
+        };
+        let (one, other) = (NonZeroU64::MIN, NonZeroU64::MAX);
+        let name = "n".repeat(crate::limits::SENDING_IDENTITY_NAME_MAX_LEN);
+        let text = alert(one, &name, u64::MAX).to_string();
+        let kept = &text[..text.floor_char_boundary(ALERT_TEXT_MAX_BYTES)];
+        for told in [&name, "24 hours", "last code: 5.7.26", "lately at d"] {
+            assert!(kept.contains(told), "{told}: {kept}");
+        }
+        // The name may change, and the next identity may have the same.
+        assert_eq!(alert(one, "a", 1).key(), alert(one, "b", 2).key());
+        assert_ne!(alert(one, "a", 1).key(), alert(other, "a", 1).key());
     }
 
     #[test]

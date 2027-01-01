@@ -13,18 +13,19 @@ use std::sync::{Arc, Mutex};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use tabellarius_directory::{AccountState, Resolution};
-use tabellarius_identity::{Attributes, SendingIdentity};
-use tabellarius_queue::NoPlaces;
+use tabellarius_identity::{Attributes, SendingIdentity, SuppressionCause};
+use tabellarius_queue::{NoPlaces, SuppressedBy, SuppressedRecipient};
 use tabellarius_smtp::{
     AccessEnd, Guesses, Submission, SubmissionAccess, SubmissionClient, SubmissionCredential,
     SubmissionEvent, SubmissionRefusal, SubmissionServer, SubmissionSite, SubmissionStart,
-    Submitted, serve_submission,
+    Submitted, SuppressionUnread, serve_submission,
 };
 use tabellarius_store::Spool;
 use tabellarius_tls::{Certificates, ClientStream, PolicyText, ServerTls, TlsProof};
 use tabellarius_types::ManualClock;
+use tabellarius_types::address_key::AddressKey;
 use tabellarius_types::host::DomainName;
-use tabellarius_types::id::{AllocatedId, SendingIdentityId};
+use tabellarius_types::id::{AllocatedId, DeliveryId, SendingIdentityId};
 use tabellarius_types::peer::Peer;
 use tabellarius_types::sending::{
     AllowedSender, SendingIdentityName, SendingIdentityType, SendingLimits,
@@ -43,6 +44,9 @@ pub const SECRET: &str = "correct-horse-battery";
 pub const SENDER: &str = "shop@example.org";
 /// The same by a pattern.
 pub const SENDER_OF_A_PATTERN: &str = "news-1@example.net";
+/// An address on the Suppression list of the identity, as every one that begins
+/// so.
+pub const GONE: &str = "gone@elsewhere.example";
 /// The name the host of the client gives itself.
 const HELLO: &str = "app.example";
 /// What stands for the id of a message.
@@ -72,6 +76,13 @@ pub const SUBMISSIONS: &[(&str, &str)] = &[
         "refused-recipients",
         "MAIL FROM:<shop@example.org>\r\nRCPT TO:<a@[192.0.2.1]>\r\nRCPT TO:<postmaster>\r\n\
          RCPT TO:<nobody@example.org>\r\nRCPT TO:<closed@example.org>\r\nDATA\r\nNOOP\r\n",
+    ),
+    (
+        "suppressed-recipients",
+        "MAIL FROM:<shop@example.org>\r\nRCPT TO:<gone@elsewhere.example>\r\n\
+         RCPT TO:<Gone@elsewhere.example>\r\nDATA\r\nRSET\r\nMAIL FROM:<shop@example.org>\r\n\
+         RCPT TO:<gone@elsewhere.example>\r\nRCPT TO:<user01@example.org>\r\nDATA\r\n\
+         From: shop@example.org\r\n\r\n.\r\n",
     ),
     (
         "refused-headers",
@@ -116,6 +127,13 @@ pub fn sign_in() -> String {
     format!("EHLO {HELLO}\r\n{}", plain(LOGIN, SECRET))
 }
 
+fn addresses(recipients: Vec<SuppressedRecipient>) -> Vec<String> {
+    recipients
+        .into_iter()
+        .map(|refused| refused.address)
+        .collect()
+}
+
 /// A submission as it was to be stored.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Queued {
@@ -126,6 +144,7 @@ pub struct Queued {
     pub sender: String,
     pub smtputf8: bool,
     pub recipients: Vec<String>,
+    pub suppressed: Vec<String>,
     pub received: [String; 2],
     pub text: Vec<u8>,
 }
@@ -151,6 +170,10 @@ pub struct FakeSubmissionSite {
     /// Answers every sign-in, once given.
     pub refusal: Mutex<Option<SubmissionRefusal>>,
     pub is_sending: AtomicBool,
+    /// Whether the Suppression list can be read.
+    pub is_list_read: AtomicBool,
+    /// The refused recipients of each transaction without a message.
+    pub noted: Mutex<Vec<Vec<String>>>,
     pub look: Mutex<Result<(), NoPlaces>>,
     /// The recipients it was asked to look for.
     pub looked_for: Mutex<Vec<u32>>,
@@ -223,6 +246,36 @@ impl SubmissionSite for FakeSubmissionSite {
         self.is_sending.load(Ordering::Relaxed)
     }
 
+    fn suppression<'a>(
+        &'a self,
+        asked: SendingIdentityId,
+        recipient: &'a AddressKey,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<SuppressedBy>, SuppressionUnread>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            assert_eq!(asked, identity());
+            if !self.is_list_read.load(Ordering::Relaxed) {
+                return Err(SuppressionUnread);
+            }
+            let is_gone = recipient.as_str().starts_with("gone");
+            Ok(is_gone.then_some(SuppressedBy {
+                cause: SuppressionCause::InvalidAddress,
+                failure: DeliveryId::from_allocated(NonZeroU64::MIN),
+                expires_at_unix_ms: Some(0),
+            }))
+        })
+    }
+
+    fn note_suppressed(
+        &self,
+        asked: SendingIdentityId,
+        at_unix_ms: i64,
+        recipients: Vec<SuppressedRecipient>,
+    ) {
+        assert_eq!((asked, at_unix_ms), (identity(), NOW_UNIX_MS));
+        self.noted.lock().unwrap().push(addresses(recipients));
+    }
+
     fn look(
         &self,
         asked: SendingIdentityId,
@@ -266,6 +319,7 @@ impl SubmissionSite for FakeSubmissionSite {
                 sender: submission.sender,
                 smtputf8: submission.smtputf8,
                 recipients: submission.recipients,
+                suppressed: addresses(submission.suppressed),
                 received: submission.received,
                 text,
             });
@@ -324,6 +378,8 @@ impl Desk {
             revoked: CancellationToken::new(),
             refusal: Mutex::new(None),
             is_sending: AtomicBool::new(true),
+            is_list_read: AtomicBool::new(true),
+            noted: Mutex::default(),
             look: Mutex::new(Ok(())),
             looked_for: Mutex::default(),
             outcome: Mutex::new(Submitted::Stored),

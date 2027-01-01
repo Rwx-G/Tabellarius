@@ -70,7 +70,7 @@
 //!
 //! A receiver may still give a message up that it took. Its report comes by mail,
 //! to an address made for that one Delivery record: [`sent_delivery`] says what
-//! that address is of, and [`record_bounce`] adds the event, once, and only to a
+//! that address is of, and [`Outbound::record_bounce`] adds the event, once, and only to a
 //! record that was delivered.
 //!
 //! [`SendingCounts`] says whether a Sending identity may write to that many
@@ -81,16 +81,25 @@
 //!
 //! [`Judgment`] says what a failure is about, from the codes in
 //! [`FAILURE_CLASSES`] and the known answers in [`KNOWN_ANSWERS`]. An address
-//! that is none is for the Suppression list of the identity, which `identity`
-//! keeps in the same database. `docs/operations/bounces.md` has the table.
+//! that is none goes on the Suppression list of the identity, which `identity`
+//! keeps in the same database, in the commit that ends the recipient
+//! ([`Outbound::finish`]). `docs/operations/bounces.md` has the table.
+//!
+//! - Who is on the list is refused as a message is submitted: [`Outbound::suppression`]
+//!   looks there. The Delivery record of the refusal is added with the message the
+//!   others have ([`suppressed_op`]), or without one ([`record_suppressed`]).
+//! - Who waits already ends before the next attempt ([`Outbound::end_suppressed`]).
+//! - What the policy of a receiver refused is for the Administrator:
+//!   [`policy_failures`] reads it from the history.
 //!
 //! # What a record costs
 //!
-//! Only acceptance, submission and the bounces grow storage
-//! ([`StorageEffect`](tabellarius_store::StorageEffect)): outcomes, the results
-//! of attempts, expiry and pruning are declared not to, for the reserve of free disk
-//! space that will refuse the first three and let the others pass (FR-64). Nothing
-//! refuses yet: on a full disk, each write goes as far as it finds room.
+//! Only acceptance, submission, the records of what was refused there and the
+//! bounces grow storage ([`StorageEffect`](tabellarius_store::StorageEffect)):
+//! outcomes, the results of attempts, expiry and pruning are declared not to, for the
+//! reserve of free disk space that will refuse the first four and let the others pass
+//! (FR-64). Nothing refuses yet: on a full disk, each write goes as far as it finds
+//! room.
 //!
 //! Of all this the counts of the Sending identities alone are read when the
 //! server starts, those of a day. What is open or due is found by an index, so
@@ -110,8 +119,10 @@ mod outbound;
 mod outbound_message;
 mod outbound_ops;
 mod policies;
+mod policy_failures;
 mod sending_counts;
 mod sql;
+mod suppressed;
 #[cfg(test)]
 mod tests;
 
@@ -119,9 +130,7 @@ pub use attempts::{
     AppliedPolicy, Attempt, AttemptDetail, AttemptSweep, Downgrade, PolicyMode, Protection,
     TlsFailure, TlsFailureKind, attempts, record_attempts,
 };
-pub use bounces::{
-    BounceRefused, BounceReport, RecordBounce, SentDelivery, record_bounce, sent_delivery,
-};
+pub use bounces::{BounceRefused, BounceReport, RecordBounce, SentDelivery, sent_delivery};
 pub use claims::{Claim, ClaimedRecipient, Outbound, WaitingRecipients};
 pub use failure_classes::{ClassRow, Codes, FAILURE_CLASSES, FailureClass, Judgment};
 pub use inbound::{
@@ -148,4 +157,12 @@ pub use outbound_message::{
 };
 pub use outbound_ops::{ExpireOutbound, FinishAttempt, PruneOutbound, SubmitOutbound};
 pub use policies::{MtaStsPolicies, PolicyNotKept, StoredPolicy};
+pub use policy_failures::{PolicyFailures, policy_failures};
 pub use sending_counts::{NoPlaces, Places, SendingCounts, SendingPeriod};
+/// What [`SuppressedBy`] names.
+pub use tabellarius_identity::SuppressionCause;
+
+pub use suppressed::{
+    EndSuppressed, PruneSuppressed, RecordSuppressed, SuppressedBy, SuppressedRecipient,
+    record_suppressed, suppressed_op,
+};

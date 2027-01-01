@@ -5,15 +5,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tabellarius_identity::SuppressionCause;
-use tabellarius_mime::{ReportedRecipient, delivery_report};
+use tabellarius_mime::delivery_report;
 use tabellarius_types::address_key::AddressKey;
 use tabellarius_types::limits::{
-    SUPPRESSION_LIST_RETENTION, SUPPRESSION_LIST_RETENTION_MAX, SUPPRESSION_LIST_RETENTION_MIN,
+    POLICY_FAILURE_ALERT_SPAN, POLICY_FAILURE_CHECK_INTERVAL, POLICY_FAILURE_DOMAINS_TOLD,
+    POLICY_FAILURE_TOLD_INTERVAL, SUPPRESSED_RECORD_INTERVAL, SUPPRESSION_LIST_RETENTION,
+    SUPPRESSION_LIST_RETENTION_MAX, SUPPRESSION_LIST_RETENTION_MIN,
 };
 
 use crate::{
-    Answer, AnsweredCommand, ClassRow, Codes, EnhancedCode, FAILURE_CLASSES, FailureClass,
-    Judgment, KNOWN_ANSWERS, KnownAnswer, KnownCause, OwnCause, Reply,
+    Answer, AnsweredCommand, BounceReport, ClassRow, Codes, EnhancedCode, FAILURE_CLASSES,
+    FailureClass, Judgment, KNOWN_ANSWERS, KnownAnswer, KnownCause, OwnCause, Reply,
 };
 
 /// The codes of the registry, by their subject and detail.
@@ -373,20 +375,19 @@ fn no_host_and_no_text_makes_an_answer_suppress_or_alert() {
     }
 }
 
-/// What a report says of one recipient, from its fields.
-fn reported(fields: &str) -> ReportedRecipient {
+/// What a report that has these fields of one recipient says of the address it
+/// was written to.
+fn of_report(written_to: &str, fields: &str) -> Judgment {
     let mail = format!(
         "Content-Type: multipart/report; boundary=b\r\n\r\n\
          --b\r\nContent-Type: message/delivery-status\r\n\r\n\
          Reporting-MTA: dns; mx.example.org\r\n\r\n{fields}\r\n--b--\r\n"
     );
     let report = delivery_report(mail.as_bytes()).expect("a report");
-    report.recipients.into_iter().next().expect("a recipient")
-}
-
-fn of_report(written_to: &str, fields: &str) -> Judgment {
+    let found = report.recipients.first().expect("a recipient");
+    assert!(found.has_failed());
     let written_to = AddressKey::of(written_to).expect("an address");
-    Judgment::of_report(&reported(fields), &written_to)
+    Judgment::of_report(&BounceReport::of(&report, found, &written_to))
 }
 
 #[test]
@@ -436,12 +437,43 @@ fn a_report_counts_by_its_status_or_by_the_answer_it_repeats() {
             "Action: failed\r\nStatus: 5.2.2\r\nDiagnostic-Code: smtp; 550 5.1.1 No\r\n",
             other,
         ),
+        // One that is made up from an answer that says something else does not.
+        (
+            "Status: 5.1.1\r\nDiagnostic-Code: smtp; 550 Blocked by policy\r\n",
+            other,
+        ),
+        (
+            "Status: 5.1.6\r\nDiagnostic-Code: smtp; 551 User not local\r\n",
+            other,
+        ),
+        (
+            "Status: 5.1.3\r\nDiagnostic-Code: smtp; 553 Not allowed\r\n",
+            other,
+        ),
+        (
+            "Status: 5.1.1\r\nDiagnostic-Code: smtp; 550 5.2.2 Mailbox full\r\n",
+            other,
+        ),
+        (
+            "Status: 5.1.1\r\nDiagnostic-Code: smtp; 450 4.1.1 Later\r\n",
+            other,
+        ),
+        (
+            "Status: 5.1.1\r\nDiagnostic-Code: smtp; 550 5.7.1 Blocked\r\n",
+            policy,
+        ),
+        (
+            "Status: 5.1.1\r\nDiagnostic-Code: smtp; 550 5.1.10 No mail here\r\n",
+            invalid,
+        ),
+        // What is no answer of SMTP has no code.
+        (
+            "Status: 5.1.1\r\nDiagnostic-Code: x-unix; 550 Blocked\r\n",
+            invalid,
+        ),
         // The receiver gave it up after a while.
         ("Action: failed\r\nStatus: 4.1.1\r\n", other),
         ("Action: failed\r\nStatus: 4.7.1\r\n", policy),
-        // It is no failure.
-        ("Action: delayed\r\nStatus: 5.1.1\r\n", other),
-        ("Action: relayed\r\nStatus: 5.1.1\r\n", other),
     ] {
         let judged = of_report("user@example.net", &format!("{to}{fields}"));
         assert_eq!(judged.class, class, "{fields}");
@@ -544,6 +576,33 @@ fn the_guide_has_the_tables() {
         .filter(|line| line.starts_with("| ") && line.contains("<https://"))
         .collect();
     assert_eq!(shown, rows, "the rows are:\n{}", rows.join("\n"));
+}
+
+/// The times and the numbers the guide gives are those of the server.
+#[test]
+fn the_guide_has_the_limits_of_the_records_and_of_the_alert() {
+    let minutes = |time: Duration| time.as_secs() / 60;
+    for says in [
+        format!(
+            "one such record in {} minutes at most",
+            minutes(SUPPRESSED_RECORD_INTERVAL)
+        ),
+        format!(
+            "for a policy in the last {} hours",
+            minutes(POLICY_FAILURE_ALERT_SPAN) / 60
+        ),
+        format!("the last {POLICY_FAILURE_DOMAINS_TOLD} domains"),
+        format!(
+            "checked every {} minutes",
+            minutes(POLICY_FAILURE_CHECK_INTERVAL)
+        ),
+        format!(
+            "up to date once in {} minutes",
+            minutes(POLICY_FAILURE_TOLD_INTERVAL)
+        ),
+    ] {
+        assert!(GUIDE.contains(&says), "{says}");
+    }
 }
 
 #[test]

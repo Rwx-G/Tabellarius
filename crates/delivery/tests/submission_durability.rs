@@ -235,6 +235,7 @@ fn mail(number: u64, at: i64) -> SubmittedMail<impl Fn() -> Cursor<Vec<u8>> + Se
     SubmittedMail {
         source: Source::Identity(SendingIdentityId::from_allocated(NonZeroU64::MIN)),
         limits: support::widest_limits(),
+        suppressed: Vec::new(),
         envelope: Envelope {
             received_id: number.to_string(),
             recipients: recipients.collect(),

@@ -21,7 +21,8 @@ use tabellarius_delivery::{
 use tabellarius_directory::{AccountChange, Directory};
 use tabellarius_queue::{
     DeliveryStatus, Envelope, NoPlaces, Outbound, OutboundId, Recipient, SendingCounts,
-    SendingPeriod, Source, TlsRequirement, delivery_record,
+    SendingPeriod, Source, SuppressedBy, SuppressedRecipient, SuppressionCause, TlsRequirement,
+    delivery_record,
 };
 use tabellarius_store::{DatabaseName, PausePoint, Store, WalSync};
 use tabellarius_types::ManualClock;
@@ -31,6 +32,7 @@ use tabellarius_types::host::DomainName;
 use tabellarius_types::id::{AccountId, AllocatedId, DeliveryId, SendingIdentityId};
 use tabellarius_types::limits::{
     INBOUND_OPEN_RECORDS_MAX, MESSAGE_SIZE_MAX_DEFAULT_BYTES, SUBMISSIONS_ACCEPTED_AT_ONCE,
+    SUPPRESSED_RECORDS_WAITING_MAX,
 };
 use tabellarius_types::sending::SendingLimits;
 use tokio::task::JoinSet;
@@ -175,6 +177,7 @@ fn with_text<S>(to: &[&str], size: usize, text: S) -> SubmittedMail<S> {
     SubmittedMail {
         source: Source::Identity(SendingIdentityId::from_allocated(NonZeroU64::MIN)),
         limits: widest_limits(),
+        suppressed: Vec::new(),
         envelope: Envelope {
             sender: Some("shop@example.org".to_owned()),
             recipients: recipients.collect(),
@@ -743,6 +746,70 @@ async fn a_submission_has_the_places_of_what_is_stored_and_none_is_taken_without
     let unknown = submit(&to).await.expect_err("nobody can know");
     assert!(unknown.may_be_stored(), "{unknown:?}");
     assert_eq!(left(), 3, "it may be there");
+}
+
+fn refused(address: String) -> SuppressedRecipient {
+    SuppressedRecipient {
+        address,
+        by: SuppressedBy {
+            cause: SuppressionCause::InvalidAddress,
+            failure: DeliveryId::from_allocated(NonZeroU64::MIN),
+            expires_at_unix_ms: None,
+        },
+    }
+}
+
+/// For accounts of this server, another one, or both.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recipient_that_was_refused_has_its_record_with_the_message_alone() {
+    let site = Site::new("suppressed").await;
+    let mut number = 0;
+    for to in [
+        &["a@example.net"][..],
+        &["user01@example.org"],
+        &["user01@example.org", "a@example.net"],
+    ] {
+        let gone = &*format!("gone{number}@example.net");
+        let limits = SendingLimits {
+            per_message: u32::try_from(to.len()).expect("small"),
+            ..widest_limits()
+        };
+        let mail = SubmittedMail {
+            limits,
+            suppressed: vec![refused(gone.to_owned())],
+            ..mail(to)
+        };
+        let queued = site.submissions.submit(&site.store, mail).await;
+        let message = queued.expect("queued");
+        number += to.len() as u64 + 1;
+        assert_eq!(site.status(number).await, DeliveryStatus::Suppressed);
+        let id = DeliveryId::from_allocated(NonZeroU64::new(number).expect("not zero"));
+        let record = delivery_record(&site.store, id).await.expect("read");
+        let record = record.expect("it is there");
+        assert_eq!((&*record.recipient, record.message), (gone, Some(message)));
+    }
+    assert_eq!(site.count("outbound_recipients").await, 2);
+}
+
+/// On one thread, so that none is recorded before all were noted.
+#[tokio::test]
+async fn refusals_without_a_message_wait_in_a_number_that_has_an_end() {
+    let site = Site::new("noted").await;
+    let source = Source::Identity(SendingIdentityId::from_allocated(NonZeroU64::MIN));
+    for number in 0..=SUPPRESSED_RECORDS_WAITING_MAX {
+        let recipients = vec![refused(format!("gone{number}@example.net"))];
+        site.submissions
+            .note_suppressed(&site.store, source, AT, recipients);
+    }
+    site.submissions.finish().await;
+    let most = i64::try_from(SUPPRESSED_RECORDS_WAITING_MAX).expect("small");
+    assert_eq!(site.count("delivery_records").await, most);
+    // There is room again.
+    let last = vec![refused("last@example.net".to_owned())];
+    site.submissions
+        .note_suppressed(&site.store, source, AT, last);
+    site.submissions.finish().await;
+    assert_eq!(site.count("delivery_records").await, most + 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

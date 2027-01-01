@@ -21,7 +21,7 @@ use logs::Lines;
 use scratch::Scratch;
 use smuggling::{SMUGGLING, smuggled};
 use submitting::{
-    Desk, LOGIN, SECRET, SENDER, SENDER_OF_A_PATTERN, SOME_ID, SUBMISSIONS, identity, plain,
+    Desk, GONE, LOGIN, SECRET, SENDER, SENDER_OF_A_PATTERN, SOME_ID, SUBMISSIONS, identity, plain,
     sign_in,
 };
 use support::{MAIL_HOST, MAX_SIZE, NOW_UNIX_MS, PEER};
@@ -31,7 +31,8 @@ use tabellarius_types::limits::{
     OUTGOING_HEADER_MAX_BYTES, SMTP_DELIVERY_TIMEOUT, SMTP_EXCESS_BYTES_MAX, SMTP_GUESSES_MAX,
     SMTP_IDLE_COMMANDS_MAX, SMTP_MESSAGE_SIZE_MAX_BYTES, SMTP_RECIPIENTS_REFUSED_MAX,
     SMTP_SESSION_TIMEOUT, SUBMISSION_SESSIONS_PER_IDENTITY_MAX, SUBMISSION_SIGN_IN_TIMEOUT,
-    SUBMISSION_SIGN_INS_FAILED_MAX,
+    SUBMISSION_SIGN_INS_FAILED_MAX, SUBMISSION_SUPPRESSED_TRANSACTIONS_MAX,
+    SUPPRESSED_RECIPIENTS_PER_TRANSACTION_MAX,
 };
 use tabellarius_types::utc::Rfc5322;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
@@ -691,6 +692,125 @@ async fn a_stale_list_costs_an_application_no_session() {
     assert_eq!(codes.last().expect("a reply"), STORED);
 }
 
+/// Names each of `recipients`, in one transaction.
+fn named(recipients: impl IntoIterator<Item = String>) -> String {
+    let lines = recipients
+        .into_iter()
+        .map(|to| format!("RCPT TO:<{to}>\r\n"));
+    format!("MAIL FROM:<{SENDER}>\r\n{}", lines.collect::<String>())
+}
+
+#[tokio::test]
+async fn a_suppressed_recipient_is_refused_with_the_reason_and_the_others_proceed() {
+    let (_scratch, desk) = desk("suppressed").await;
+    desk.site.attributes.lock().unwrap().limits.per_message = 2;
+    let to = ["user01@example.org", GONE, "a@elsewhere.example"];
+    let said = named(to.map(str::to_owned)) + &format!("DATA\r\n{MESSAGE}.\r\n");
+    let heard = desk.submit(&said).await;
+    assert_eq!(
+        heard.lines[2],
+        "550 5.7.1 The Suppression list of this identity has this recipient (invalid-address) \
+         until 1970-01-01 00:00:00 UTC"
+    );
+    // It takes no place of the two the message has, nor one of the limits.
+    assert_eq!(heard.codes()[3], "250 2.1.5");
+    assert_eq!(*desk.site.looked_for.lock().unwrap(), [2]);
+    let [queued] = &heard.queued[..] else {
+        panic!("{heard:?}");
+    };
+    assert_eq!(queued.recipients, [to[0], to[2]]);
+    assert_eq!(queued.suppressed, [GONE]);
+    assert!(desk.site.noted.lock().unwrap().is_empty(), "twice");
+}
+
+/// Each way a transaction without a message stored ends.
+#[tokio::test]
+async fn what_was_refused_is_noted_once_when_there_is_no_message() {
+    let (_scratch, desk) = desk("noted").await;
+    let gone = named([GONE.to_owned(), "Gone@Elsewhere.example".to_owned()]);
+    let with_one =
+        |message: &str| format!("{gone}RCPT TO:<user01@example.org>\r\nDATA\r\n{message}.\r\n");
+    let all_refused = desk.submit(&format!("{gone}DATA\r\n")).await;
+    assert_eq!(
+        all_refused.codes(),
+        ["250 2.1.0", "550 5.7.1", "550 5.7.1", "554 5.5.1"]
+    );
+    for (said, outcome) in [
+        (gone.clone() + "RSET\r\n", Submitted::Stored),
+        (gone.clone() + "QUIT\r\n", Submitted::Stored),
+        (gone.clone() + "EHLO a\r\n", Submitted::Stored),
+        (with_one("no field\r\n\r\n"), Submitted::Stored),
+        (with_one(MESSAGE), Submitted::NotStored),
+    ] {
+        desk.site.noted.lock().unwrap().clear();
+        *desk.site.outcome.lock().unwrap() = outcome;
+        let heard = desk.submit(&said).await;
+        assert!(heard.queued.is_empty(), "{said}");
+        let noted = desk.site.noted.lock().unwrap().clone();
+        assert_eq!(noted, [[GONE]], "{said}");
+    }
+}
+
+/// An application with an old list, which sends to the others all the same.
+#[tokio::test]
+async fn suppressed_recipients_close_no_session_and_each_is_recorded() {
+    const MOST: usize = SUPPRESSED_RECIPIENTS_PER_TRANSACTION_MAX;
+    let (_scratch, desk) = desk("old-list").await;
+    let gone = (0..=MOST).map(|number| format!("gone{number:03}@elsewhere.example"));
+    let said = named(gone.clone()) + "NOOP\r\n" + &named([]).replace("MAIL", "RSET\r\nMAIL");
+    let heard = desk.submit(&said).await;
+    let codes = heard.codes();
+    assert_eq!(
+        codes.iter().filter(|code| *code == "550 5.7.1").count(),
+        MOST
+    );
+    // It is named again, in the next transaction.
+    assert_eq!(codes[MOST + 1], "452 4.5.3");
+    assert_eq!(codes.last().expect("a reply"), "250 2.1.0");
+    let noted = desk.site.noted.lock().unwrap().clone();
+    assert_eq!(noted, [gone.take(MOST).collect::<Vec<_>>()]);
+}
+
+/// An application with an old list, which sends a message to each address.
+#[tokio::test]
+async fn messages_to_suppressed_recipients_alone_close_no_session() {
+    const MOST: usize = SUBMISSION_SUPPRESSED_TRANSACTIONS_MAX;
+    let (_scratch, desk) = desk("one-each").await;
+    let one = named([GONE.to_owned()]) + "DATA\r\nRSET\r\n";
+    let heard = desk.submit(&one.repeat(MOST)).await;
+    let codes = heard.codes();
+    assert_eq!(codes.len(), 4 * MOST, "{:?}", codes.last());
+    assert_eq!(codes[codes.len() - 4..], codes[..4]);
+
+    // A message has them start again. All the same there is an end.
+    let more = one.repeat(MOST) + &data(MESSAGE) + &one.repeat(MOST + SMTP_IDLE_COMMANDS_MAX);
+    let codes = desk.submit(&more).await.codes();
+    assert!(codes.len() > 4 * 2 * MOST, "{}", codes.len());
+    assert!(codes.len() < 4 * (2 * MOST + SMTP_IDLE_COMMANDS_MAX / 2));
+    assert_eq!(codes.last().expect("a reply"), "421 4.7.0");
+
+    // Nothing else a client says is for nothing.
+    let talks = named([GONE.to_owned()]) + "NOOP\r\nNOOP\r\nDATA\r\nRSET\r\n";
+    let closed = named(["nobody@elsewhere".to_owned()]) + "RSET\r\n";
+    let mixed = named([GONE.to_owned(), "nobody@elsewhere".to_owned()]) + "RSET\r\n";
+    for said in [talks, closed, mixed] {
+        let codes = desk
+            .submit(&said.repeat(SMTP_IDLE_COMMANDS_MAX))
+            .await
+            .codes();
+        assert_eq!(codes.last().expect("a reply"), "421 4.7.0", "{said}");
+    }
+}
+
+#[tokio::test]
+async fn while_the_list_cannot_be_read_nobody_is_taken_or_refused_for_good() {
+    let (_scratch, desk) = desk("unread-list").await;
+    desk.site.is_list_read.store(false, Ordering::Relaxed);
+    let heard = desk.submit(&(named([GONE.to_owned()]) + "DATA\r\n")).await;
+    assert_eq!(heard.codes(), ["250 2.1.0", "451 4.3.0", "451 4.3.0"]);
+    assert!(desk.site.noted.lock().unwrap().is_empty());
+}
+
 /// A client has ten minutes of patience, whatever its message waits for.
 #[tokio::test(start_paused = true)]
 async fn all_the_waits_of_a_message_have_one_end() {
@@ -846,6 +966,9 @@ async fn provoke(event: SubmissionEvent) -> submitting::Heard {
         SubmissionEvent::DayLimit => signed_in(&period(SendingPeriod::Day)),
         SubmissionEvent::RecipientRefused => {
             signed_in(&format!("MAIL FROM:<{SENDER}>\r\n{unknown}"))
+        }
+        SubmissionEvent::RecipientSuppressed => {
+            signed_in(&format!("MAIL FROM:<{SENDER}>\r\nRCPT TO:<{GONE}>\r\n"))
         }
         SubmissionEvent::RecipientDeferred | SubmissionEvent::SendingOff => {
             site.is_sending.store(false, Ordering::Relaxed);

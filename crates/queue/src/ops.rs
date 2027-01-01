@@ -24,6 +24,7 @@ use crate::message::{
 };
 use crate::outbound_message::DamagedRow;
 use crate::outbound_ops::{self, ExpireOutbound, FinishAttempt, PruneOutbound, SubmitOutbound};
+use crate::suppressed::{self, EndSuppressed, PruneSuppressed, RecordSuppressed};
 use crate::{attempts, policies, sending_counts, sql};
 
 /// The table of the records, which their positions are allocated from.
@@ -219,6 +220,12 @@ pub enum QueueOp {
     PruneOutbound(PruneOutbound),
     /// Variant 8.
     RecordBounce(Box<RecordBounce>),
+    /// Variant 9.
+    RecordSuppressed(RecordSuppressed),
+    /// Variant 10.
+    EndSuppressed(EndSuppressed),
+    /// Variant 11.
+    PruneSuppressed(PruneSuppressed),
 }
 
 /// The family owning the messages in transit.
@@ -282,6 +289,10 @@ impl OpFamily for QueueFamily {
         variant(7, "PruneOutbound", StorageEffect::DoesNotGrow),
         // The receiver keeps the report until there is room.
         variant(8, "RecordBounce", StorageEffect::Grows),
+        variant(9, "RecordSuppressed", StorageEffect::Grows),
+        // As `ExpireOutbound`.
+        variant(10, "EndSuppressed", StorageEffect::DoesNotGrow),
+        variant(11, "PruneSuppressed", StorageEffect::DoesNotGrow),
     ];
     const TABLES: &'static [Table] = &[
         // `body` is `id` while the record is open, and `NULL` after: the
@@ -411,6 +422,9 @@ impl OpFamily for QueueFamily {
             QueueOp::ExpireOutbound(_) => 6,
             QueueOp::PruneOutbound(_) => 7,
             QueueOp::RecordBounce(_) => 8,
+            QueueOp::RecordSuppressed(_) => 9,
+            QueueOp::EndSuppressed(_) => 10,
+            QueueOp::PruneSuppressed(_) => 11,
         }
     }
 
@@ -424,6 +438,9 @@ impl OpFamily for QueueFamily {
             QueueOp::ExpireOutbound(payload) => encode_payload(payload),
             QueueOp::PruneOutbound(payload) => encode_payload(payload),
             QueueOp::RecordBounce(payload) => encode_payload(payload),
+            QueueOp::RecordSuppressed(payload) => encode_payload(payload),
+            QueueOp::EndSuppressed(payload) => encode_payload(payload),
+            QueueOp::PruneSuppressed(payload) => encode_payload(payload),
         }
     }
 
@@ -441,6 +458,9 @@ impl OpFamily for QueueFamily {
             (6, 1) => decode_payload(payload).map(QueueOp::ExpireOutbound),
             (7, 1) => decode_payload(payload).map(QueueOp::PruneOutbound),
             (8, 1) => decode_payload(payload).map(QueueOp::RecordBounce),
+            (9, 1) => decode_payload(payload).map(QueueOp::RecordSuppressed),
+            (10, 1) => decode_payload(payload).map(QueueOp::EndSuppressed),
+            (11, 1) => decode_payload(payload).map(QueueOp::PruneSuppressed),
             _ => Err(CodecError::UnknownVariant { variant, version }),
         }
     }
@@ -472,9 +492,14 @@ impl OpFamily for QueueFamily {
                 bounce.check(prepare)?;
                 QueueOp::RecordBounce(bounce)
             }
+            QueueOp::RecordSuppressed(record) => {
+                QueueOp::RecordSuppressed(suppressed::prepare_record(record, prepare)?)
+            }
             op @ (QueueOp::PruneInbound(_)
             | QueueOp::ExpireOutbound(_)
-            | QueueOp::PruneOutbound(_)) => op,
+            | QueueOp::PruneOutbound(_)
+            | QueueOp::EndSuppressed(_)
+            | QueueOp::PruneSuppressed(_)) => op,
         })
     }
 
@@ -488,6 +513,9 @@ impl OpFamily for QueueFamily {
             QueueOp::ExpireOutbound(expire) => outbound_ops::apply_expire(expire, tx),
             QueueOp::PruneOutbound(prune) => outbound_ops::apply_prune_outbound(*prune, tx),
             QueueOp::RecordBounce(bounce) => bounce.apply(tx),
+            QueueOp::RecordSuppressed(record) => suppressed::apply_record(record, tx),
+            QueueOp::EndSuppressed(end) => suppressed::apply_end(end, tx),
+            QueueOp::PruneSuppressed(prune) => suppressed::apply_prune(*prune, tx),
         }
     }
 

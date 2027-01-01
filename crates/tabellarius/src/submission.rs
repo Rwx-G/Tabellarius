@@ -22,13 +22,17 @@ use tabellarius_config::Settings;
 use tabellarius_delivery::{RecipientRefusal, Submissions, SubmitError, SubmittedMail, WhenEnded};
 use tabellarius_directory::{Directory, Resolution};
 use tabellarius_identity::{Identities, SendingIdentity};
-use tabellarius_queue::{Envelope, NoPlaces, Recipient, SendingCounts, Source, TlsRequirement};
+use tabellarius_queue::{
+    Envelope, NoPlaces, Outbound, Recipient, SendingCounts, Source, SuppressedBy,
+    SuppressedRecipient, TlsRequirement,
+};
 use tabellarius_smtp::{
     AccessEnd, Submission, SubmissionAccess, SubmissionClient, SubmissionCredential,
     SubmissionEvent, SubmissionRefusal, SubmissionServer, SubmissionSite, SubmissionStart,
-    Submitted, SubmittedReader, TURNED_AWAY, serve_submission,
+    Submitted, SubmittedReader, SuppressionUnread, TURNED_AWAY, serve_submission,
 };
 use tabellarius_store::Store;
+use tabellarius_types::address_key::AddressKey;
 use tabellarius_types::host::DomainName;
 use tabellarius_types::id::SendingIdentityId;
 use tabellarius_types::limits::{
@@ -72,12 +76,16 @@ pub(crate) struct StoredIdentities {
     pub(crate) directory: Arc<Directory>,
     pub(crate) submissions: Arc<Submissions>,
     pub(crate) counts: Arc<SendingCounts>,
+    /// Where the Suppression lists are looked up.
+    pub(crate) queue: Arc<Outbound>,
     /// What says how large a message may be, wherever it comes from.
     pub(crate) inbound: SmtpInboundSettings,
     pub(crate) outbound: OutboundSettings,
     pub(crate) settings: Arc<Settings>,
     pub(crate) metrics: Arc<Metrics>,
     pub(crate) faults: SignInFaults,
+    /// The same for the looks into the Suppression lists.
+    pub(crate) lookup_faults: SignInFaults,
     /// Cancelled when the server does not wait any longer: a message whose
     /// commit has not begun is then given up, one to come included.
     pub(crate) giving_up: CancellationToken,
@@ -160,6 +168,38 @@ impl SubmissionSite for StoredIdentities {
 
     fn is_sending(&self) -> bool {
         self.outbound.sending(&self.settings).is_on()
+    }
+
+    fn suppression<'a>(
+        &'a self,
+        identity: SendingIdentityId,
+        recipient: &'a AddressKey,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<SuppressedBy>, SuppressionUnread>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let source = Source::Identity(identity);
+            let found = self.queue.suppression(&self.store, source, recipient);
+            found.await.map_err(|error| {
+                if self.lookup_faults.is_to_log() {
+                    tracing::error!(
+                        "a Suppression list cannot be read: {}; for a while, the metric of the events of submission alone counts the next recipients refused for now",
+                        describe(&error)
+                    );
+                }
+                SuppressionUnread
+            })
+        })
+    }
+
+    fn note_suppressed(
+        &self,
+        identity: SendingIdentityId,
+        at_unix_ms: i64,
+        recipients: Vec<SuppressedRecipient>,
+    ) {
+        let source = Source::Identity(identity);
+        self.submissions
+            .note_suppressed(&self.store, source, at_unix_ms, recipients);
     }
 
     fn look(
@@ -254,6 +294,7 @@ fn submitted(
         sender,
         smtputf8,
         recipients,
+        suppressed,
         received,
         submitted_at_unix_ms,
         given_up_at: _,
@@ -269,6 +310,7 @@ fn submitted(
     SubmittedMail {
         source: Source::Identity(identity),
         limits,
+        suppressed,
         envelope: Envelope {
             peer: peer.address(),
             hello,

@@ -9,9 +9,8 @@
 use std::fmt;
 
 use tabellarius_identity::SuppressionCause;
-use tabellarius_mime::{Diagnostic, ReportedRecipient};
-use tabellarius_types::address_key::AddressKey;
 
+use crate::bounces::BounceReport;
 use crate::known_answers::{KnownAnswer, KnownCause};
 use crate::outbound_message::{Answer, AnsweredCommand, EnhancedCode, OwnCause, Reply};
 
@@ -327,20 +326,23 @@ impl Judgment {
         judged.without_invalid_address()
     }
 
-    /// What the report of a receiver that took the message first says of the
-    /// recipient `written_to`. One about another address, such as the one an
-    /// alias there leads to, does not say that this one is none.
-    pub fn of_report(reported: &ReportedRecipient, written_to: &AddressKey) -> Self {
-        if !reported.has_failed() {
-            return NOTHING_TOLD;
-        }
-        let judged = told_by(reported).judged();
-        let last = reported.address.as_ref();
-        let last = last.and_then(|address| AddressKey::of(address.as_str()));
-        if last.as_ref() == Some(written_to) {
-            judged
-        } else {
-            judged.without_invalid_address()
+    /// What the report of a failure by a receiver that took the message first says
+    /// of the recipient. One about another address, such as the one an alias there
+    /// leads to, does not say that this one is none.
+    ///
+    /// Nor does a status when the report repeats an answer that says something
+    /// else, which then counts alone: some servers make up `5.1.1` from a bare
+    /// 550.
+    pub fn of_report(report: &BounceReport) -> Self {
+        let by_status = told_by(report).judged();
+        let by_answer = answer_in(report).map(|answer| answer.judged());
+        let judged = match by_answer {
+            Some(answer) if by_status.class == FailureClass::InvalidAddress => answer,
+            _ => by_status,
+        };
+        match report.is_another_address {
+            true => judged.without_invalid_address(),
+            false => judged,
         }
     }
 
@@ -374,28 +376,29 @@ fn of_reply(reply: &Reply) -> Judgment {
 
 /// What counts of a report: its status, or the answer it repeats when the
 /// status says nothing.
-fn told_by(reported: &ReportedRecipient) -> Told<'_> {
-    let status = reported.status.map(EnhancedCode::from);
-    let diagnostic = reported.diagnostic.as_ref();
-    // Only an answer of SMTP has a code.
-    let answer = |it: &Diagnostic| {
-        let code = it.code?;
-        let enhanced = it.enhanced.map(EnhancedCode::from);
-        let counts = |it: &EnhancedCode| it.agrees_with(code) && !it.says_nothing();
-        Some((Some(code), enhanced.filter(counts)))
-    };
-    let (code, enhanced) = match status {
+fn told_by(report: &BounceReport) -> Told<'_> {
+    let by_status = |code| told_in(report, code, report.status);
+    match report.status {
         Some(status) if !status.says_nothing() => {
-            let code = diagnostic.and_then(|it| it.code);
-            (code.filter(|&code| status.agrees_with(code)), Some(status))
+            by_status(report.code.filter(|&code| status.agrees_with(code)))
         }
-        _ => diagnostic.and_then(answer).unwrap_or((None, status)),
-    };
+        _ => answer_in(report).unwrap_or_else(|| by_status(None)),
+    }
+}
+
+/// The answer a report repeats. Only one of SMTP has a code.
+fn answer_in(report: &BounceReport) -> Option<Told<'_>> {
+    let code = report.code?;
+    let counts = |it: &EnhancedCode| it.agrees_with(code) && !it.says_nothing();
+    Some(told_in(report, Some(code), report.enhanced.filter(counts)))
+}
+
+fn told_in(report: &BounceReport, code: Option<u16>, enhanced: Option<EnhancedCode>) -> Told<'_> {
     Told {
         code,
         enhanced,
         is_before_recipient: false,
-        host: reported.remote_mta.as_ref().map(|host| host.as_str()),
-        text: diagnostic.map_or("", |it| it.text.as_str()),
+        host: report.remote_host.as_deref(),
+        text: report.text.as_deref().unwrap_or_default(),
     }
 }

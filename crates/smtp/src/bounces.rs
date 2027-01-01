@@ -8,12 +8,8 @@ use std::sync::Arc;
 
 use tabellarius_delivery::Delivery;
 use tabellarius_identity::{BounceKeys, BounceTokenCheck, Identities};
-use tabellarius_mime::{
-    EnhancedCode as ReportedCode, ReportSource, ReportText, ReportedRecipient, delivery_report,
-};
-use tabellarius_queue::{
-    BounceRefused, BounceReport, EnhancedCode, QueueError, Source, record_bounce, sent_delivery,
-};
+use tabellarius_mime::{ReportSource, ReportText, ReportedRecipient, delivery_report};
+use tabellarius_queue::{BounceRefused, BounceReport, Outbound, QueueError, Source, sent_delivery};
 use tabellarius_spam::learning::Reading;
 use tabellarius_store::{Spooled, Store, StoreError};
 use tabellarius_types::Clock;
@@ -161,6 +157,8 @@ pub struct Bounces {
     pub keys: Arc<BounceKeys>,
     /// The Sending identities there are.
     pub identities: Arc<Identities>,
+    /// Where a bounce is recorded, and puts its recipient on a Suppression list.
+    pub queue: Arc<Outbound>,
     /// Whose turns and memory a report is read with.
     pub delivery: Arc<Delivery>,
     /// Tells for how long a token is taken.
@@ -212,7 +210,10 @@ impl Bounces {
             reported(&bytes, &recipient, has_sender)
         });
         let report = reading.await.map_err(|error| failed(&error))??;
-        let recorded = record_bounce(&self.store, delivery, mail.received_at_unix_ms, report);
+        let (store, at_unix_ms) = (&self.store, mail.received_at_unix_ms);
+        let recorded = self
+            .queue
+            .record_bounce(store, delivery, at_unix_ms, report);
         recorded.await.map_err(|error| match error {
             QueueError::BounceRefused(BounceRefused::Waits) => BounceOutcome::Early,
             QueueError::BounceRefused(BounceRefused::FailedAlready) => BounceOutcome::FailedAlready,
@@ -305,27 +306,5 @@ fn reported(
             false => BounceOutcome::AnotherRecipient,
         });
     };
-    let is_another_address = !is_ours(&found.address);
-    let host = |host: &Option<ReportText>| host.as_ref().map(|text| text.as_str().to_owned());
-    let answer = found.diagnostic.as_ref();
-    Ok(BounceReport {
-        reporting_host: host(&report.reporting_mta),
-        remote_host: host(&found.remote_mta),
-        status: found.status.map(code),
-        code: answer.and_then(|answer| answer.code),
-        enhanced: answer.and_then(|answer| answer.enhanced).map(code),
-        // It names the address, as a rule.
-        text: answer
-            .filter(|_| !is_another_address)
-            .map(|answer| answer.text.as_str().to_owned()),
-        is_another_address,
-    })
-}
-
-fn code(reported: ReportedCode) -> EnhancedCode {
-    EnhancedCode {
-        class: reported.class,
-        subject: reported.subject,
-        detail: reported.detail,
-    }
+    Ok(BounceReport::of(&report, found, recipient))
 }

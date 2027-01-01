@@ -98,7 +98,8 @@ pub enum LifecycleEvent {
     /// The last recipient of a message that leaves ended, and the retention of
     /// the Delivery history passes, which the Operator sets
     /// ([`DELIVERY_HISTORY_RETENTION`](crate::limits::DELIVERY_HISTORY_RETENTION)
-    /// by default). The envelope and the body go at once.
+    /// by default). The envelope and the body go at once. For a recipient that was
+    /// refused with no message, that retention passes since the refusal.
     OutboundMessageClosed,
     /// The index of the account is merged after its message is destroyed:
     /// [`SEARCH_MERGE_AFTER`](crate::limits::SEARCH_MERGE_AFTER) and

@@ -1,13 +1,14 @@
 //! The rules of submission, on ports 465 and 587: who may send, as whom and how
 //! much.
 
+mod addresses;
 mod header;
 mod reply;
 mod server;
 mod sign_in;
+mod suppressed;
 
 use std::any::Any;
-use std::collections::BTreeSet;
 use std::future::pending;
 use std::slice::Iter;
 use std::sync::Arc;
@@ -20,7 +21,7 @@ use smtp_proto_tab::{
 };
 use tabellarius_directory::{Recipients, Resolution};
 use tabellarius_identity::SendingIdentity;
-use tabellarius_queue::NoPlaces;
+use tabellarius_queue::{NoPlaces, SuppressedBy};
 use tabellarius_store::Spool;
 use tabellarius_tls::{ServerTls, Serves, TlsProof};
 use tabellarius_types::Clock;
@@ -29,6 +30,7 @@ use tabellarius_types::host::DomainName;
 use tabellarius_types::id::SendingIdentityId;
 use tabellarius_types::limits::{
     SMTP_DELIVERY_TIMEOUT, SUBMISSION_SIGN_IN_TIMEOUT, SUBMISSION_SIGN_INS_FAILED_MAX,
+    SUBMISSION_SUPPRESSED_TRANSACTIONS_MAX,
 };
 use tabellarius_types::peer::Peer;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -38,7 +40,7 @@ use tokio_util::sync::CancellationToken;
 pub use header::{SubmittedReader, SubmittedText};
 pub use server::{
     AccessEnd, Submission, SubmissionAccess, SubmissionCredential, SubmissionEvent,
-    SubmissionRefusal, SubmissionServer, SubmissionSite, Submitted,
+    SubmissionRefusal, SubmissionServer, SubmissionSite, Submitted, SuppressionUnread,
 };
 
 use crate::connection::{self, Start, Stop};
@@ -47,9 +49,11 @@ use crate::inbound::takes_mail;
 use crate::reply::Reply;
 use crate::session::{self, End, Policy, PolicyRequest, Received, Transaction, discard};
 use crate::trace;
+use addresses::Addresses;
 use header::Came;
 use server::SessionPlace;
 use sign_in::{Asked, Step};
+use suppressed::Suppressed;
 
 /// How a connection that submits comes to be protected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,6 +105,8 @@ pub async fn serve_submission<S>(
         sign_in: SignIn::None,
         failed_sign_ins: 0,
         signed_in: None,
+        named: None,
+        excused: 0,
     });
     connection::serve(stream, session, start, Stop { goodbye, cut }).await;
 }
@@ -118,6 +124,18 @@ pub(crate) struct Submitting {
     sign_in: SignIn,
     failed_sign_ins: usize,
     signed_in: Option<SignedIn>,
+    /// The recipient whose place on a Suppression list is to be looked up.
+    named: Option<Named>,
+    /// The transactions since the last message that were excused
+    /// ([`Policy::is_excused`]).
+    excused: usize,
+}
+
+/// A recipient at another server that may be written to, unless its identity may
+/// not.
+struct Named {
+    address: String,
+    key: AddressKey,
 }
 
 /// Where a sign-in is.
@@ -144,9 +162,8 @@ pub(crate) struct Mail {
     id: SendingIdentityId,
     sender: String,
     smtputf8: bool,
-    recipients: Vec<String>,
-    /// Those of `recipients`.
-    keys: BTreeSet<AddressKey>,
+    recipients: Addresses,
+    suppressed: Suppressed,
 }
 
 impl Mail {
@@ -310,9 +327,13 @@ impl Policy for Submitting {
         })
     }
 
-    /// Has the credential looked at. One the client waits for when the session
-    /// ends is not counted: nobody knows what came of it.
+    /// Has the recipient or the credential looked at. A credential the client
+    /// waits for when the session ends is not counted: nobody knows what came of
+    /// it.
     async fn settle(session: &mut Session) -> Turn {
+        if let Some(named) = session.policy.named.take() {
+            return session.settle_recipient(named).await;
+        }
         let policy = &mut session.policy;
         let sign_in = std::mem::replace(&mut policy.sign_in, SignIn::None);
         let (SignIn::Presented(credential), Some(proof)) = (sign_in, &policy.proof) else {
@@ -332,6 +353,17 @@ impl Policy for Submitting {
                 Turn::ReplyNow(reply::CANNOT_SIGN_IN_NOW)
             }
         }
+    }
+
+    /// One whose every recipient the Suppression list refused: an application that
+    /// sends a message to each address of an old list has many in a row, and
+    /// each is told why. [`SUBMISSION_SUPPRESSED_TRANSACTIONS_MAX`] of them are.
+    fn is_excused(&mut self, mail: &Mail, recipient_commands: usize) -> bool {
+        let is_excused = recipient_commands > 0
+            && mail.suppressed.named() == recipient_commands
+            && self.excused < SUBMISSION_SUPPRESSED_TRANSACTIONS_MAX;
+        self.excused += usize::from(is_excused);
+        is_excused
     }
 
     fn has_recipient(mail: &Mail) -> bool {
@@ -490,8 +522,8 @@ impl Session {
             id: signed_in.identity,
             sender: address,
             smtputf8,
-            recipients: Vec::new(),
-            keys: BTreeSet::new(),
+            recipients: Addresses::default(),
+            suppressed: Suppressed::new(Arc::clone(&self.policy.server), signed_in.identity),
         };
         self.transaction = Some(Transaction::new(mail, max_size));
         Reply::SENDER_TAKEN
@@ -509,8 +541,7 @@ impl Session {
             Ok(transaction) => &transaction.mail,
             Err(turn) => return turn,
         };
-        let limit = mail.identity.attributes.limits.per_message;
-        let (is_full, smtputf8) = (mail.count() >= limit, mail.smtputf8);
+        let smtputf8 = mail.smtputf8;
         if flags != 0 || orcpt.is_some() {
             self.note_refused_recipient();
             return Turn::Reply(Reply::PARAMETER_NOT_OFFERED);
@@ -526,8 +557,8 @@ impl Session {
         let server = Arc::clone(&self.policy.server);
         // Every answer named: one the directory learns to give has to be
         // thought about here.
-        match server.site.resolve(local_part, key.domain()) {
-            Resolution::NotLocal if server.site.is_sending() => {}
+        let is_local = match server.site.resolve(local_part, key.domain()) {
+            Resolution::NotLocal if server.site.is_sending() => false,
             Resolution::NotLocal => {
                 self.policy.count(SubmissionEvent::SendingOff);
                 return self.defer_recipient(reply::SENDING_IS_OFF);
@@ -548,24 +579,68 @@ impl Session {
                 if !accounts.iter().any(|account| takes_mail(account.state)) {
                     return self.refuse_recipient(Reply::RECIPIENT_CLOSED);
                 }
+                true
             }
+        };
+        let mail = self.transaction.as_ref().map(|started| &started.mail);
+        if mail.is_some_and(|mail| mail.recipients.contains(&key)) {
+            return Turn::Reply(Reply::RECIPIENT_TAKEN);
         }
+        // The directory knows better than a list what is here: another server had
+        // the domain when it said that the address is none.
+        if is_local {
+            return self.take_recipient(address, key);
+        }
+        self.policy.named = Some(Named { address, key });
+        Turn::Wait
+    }
+
+    /// Takes the recipient `named`, unless the Suppression list of the identity
+    /// has it or the message is full.
+    async fn settle_recipient(&mut self, named: Named) -> Turn {
+        let Named { address, key } = named;
+        let server = Arc::clone(&self.policy.server);
+        let Some(Transaction { mail, .. }) = &self.transaction else {
+            return Turn::Reply(Reply::OUT_OF_ORDER);
+        };
+        match server.site.suppression(mail.id, &key).await {
+            Ok(None) => self.take_recipient(address, key),
+            Ok(Some(by)) => self.refuse_suppressed(address, key, by),
+            Err(SuppressionUnread) => self.defer_recipient(Reply::RECIPIENT_NOT_NOW),
+        }
+    }
+
+    /// Takes a recipient, unless the message is full.
+    fn take_recipient(&mut self, address: String, key: AddressKey) -> Turn {
         let Some(Transaction { mail, .. }) = &mut self.transaction else {
             return Turn::Reply(Reply::OUT_OF_ORDER);
         };
-        if !mail.keys.contains(&key) {
-            if is_full {
-                self.policy.count(SubmissionEvent::MessageLimit);
-                return self.defer_recipient(Reply::past_the_message(limit));
-            }
-            mail.keys.insert(key);
-            mail.recipients.push(address);
+        let limit = mail.identity.attributes.limits.per_message;
+        if mail.count() >= limit {
+            self.policy.count(SubmissionEvent::MessageLimit);
+            return self.defer_recipient(Reply::past_the_message(limit));
         }
+        mail.recipients.push(&key, address);
         Turn::Reply(Reply::RECIPIENT_TAKEN)
     }
 
+    /// Refuses a recipient of the Suppression list. It is no guess, and counts
+    /// in no limit: an application with an old list sends to the others.
+    fn refuse_suppressed(&mut self, address: String, key: AddressKey, by: SuppressedBy) -> Turn {
+        let Some(Transaction { mail, .. }) = &mut self.transaction else {
+            return Turn::Reply(Reply::OUT_OF_ORDER);
+        };
+        if !mail.suppressed.note(&key, address, by) {
+            return self.defer_recipient(Reply::TOO_MANY_RECIPIENTS);
+        }
+        self.note_refused_recipient();
+        self.policy.count(SubmissionEvent::RecipientSuppressed);
+        self.policy.count(SubmissionEvent::RecipientRefused);
+        Turn::Reply(Reply::suppressed(by))
+    }
+
     /// Checks the message received, has it queued, and gives the verdict.
-    async fn submit(&mut self, mail: Mail, received: Received) -> Turn {
+    async fn submit(&mut self, mut mail: Mail, received: Received) -> Turn {
         // One for all its waits: the client counts from the end of its message.
         let given_up_at = sleep(SMTP_DELIVERY_TIMEOUT).deadline();
         let server = Arc::clone(&self.policy.server);
@@ -614,7 +689,8 @@ impl Session {
             hello: hello.map_or_else(String::new, |hello| hello.name.clone()),
             sender: mail.sender,
             smtputf8: mail.smtputf8,
-            recipients: mail.recipients,
+            recipients: mail.recipients.into_written(),
+            suppressed: mail.suppressed.list(),
             received,
             submitted_at_unix_ms: at_unix_ms,
             given_up_at,
@@ -625,6 +701,8 @@ impl Session {
         self.is_with_the_delivery = false;
         match submitted {
             Submitted::Stored => {
+                mail.suppressed.stored();
+                self.policy.excused = 0;
                 self.brought_a_message();
                 self.policy.count(SubmissionEvent::MessageStored);
                 // Its line is there already.

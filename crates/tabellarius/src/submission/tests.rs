@@ -2,12 +2,18 @@
 //! the services of a server: what the shipped binary does is in the process
 //! tests, and what a session answers in those of `smtp`.
 
+use std::num::NonZeroU64;
+
 use tabellarius_delivery::{Delivery, Reception};
-use tabellarius_queue::{Outbound, SendingPeriod};
+use tabellarius_identity::{Failure, SuppressionPeriod};
+use tabellarius_queue::{DeliveryStatus, Outbound, SendingPeriod, SuppressionCause};
 use tabellarius_smtp::Guesses;
-use tabellarius_store::PausePoint;
+use tabellarius_store::{Batch, DatabaseName, PausePoint};
 use tabellarius_tls::{Certificates, ClientStream, ClientTls, PolicyText, ServerTls, TrustAnchors};
-use tabellarius_types::SystemClock;
+use tabellarius_types::actor::{Actor, Origin, Principal};
+use tabellarius_types::id::{AllocatedId, DeliveryId};
+use tabellarius_types::limits::SUPPRESSION_LIST_RETENTION;
+use tabellarius_types::{Clock as _, SystemClock};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -30,6 +36,7 @@ struct Stage {
     server: Server,
     reception: Reception,
     submissions: Arc<Submissions>,
+    settings: Arc<Settings>,
     metrics: Arc<Metrics>,
     giving_up: CancellationToken,
     secret: String,
@@ -53,6 +60,7 @@ impl Stage {
             ..
         } = assemble().expect("registered");
         let settings = Settings::load(registry, &server.store).await;
+        let settings = Arc::new(settings.expect("loaded").0);
         let clock: Arc<dyn tabellarius_types::Clock> = Arc::new(SystemClock);
         let reception = Reception::new(
             Arc::clone(&clock),
@@ -61,8 +69,13 @@ impl Stage {
         );
         let counts = SendingCounts::load(&server.store, Arc::clone(&clock)).await;
         let counts = Arc::new(counts.expect("read"));
-        let queue = Arc::new(Outbound::new(Arc::clone(&clock)));
-        let submissions = Arc::new(reception.submissions(queue, Arc::clone(&counts)));
+        let queue = Outbound::new(Arc::clone(&clock)).with_suppressions(
+            Arc::clone(&server.identities),
+            outbound.suppression_retention(),
+        );
+        let queue = Arc::new(queue);
+        let submissions = reception.submissions(Arc::clone(&queue), Arc::clone(&counts));
+        let submissions = Arc::new(submissions);
         let (metrics, giving_up) = (Arc::new(Metrics::new()), CancellationToken::new());
         let stored = StoredIdentities {
             store: Arc::clone(&server.store),
@@ -71,11 +84,13 @@ impl Stage {
             directory: Arc::clone(&server.directory),
             submissions: Arc::clone(&submissions),
             counts,
+            queue,
             inbound: smtp_inbound,
             outbound,
-            settings: Arc::new(settings.expect("loaded").0),
+            settings: Arc::clone(&settings),
             metrics: Arc::clone(&metrics),
             faults: SignInFaults::new(Arc::clone(&clock)),
+            lookup_faults: SignInFaults::new(Arc::clone(&clock)),
             giving_up: giving_up.clone(),
         };
 
@@ -117,6 +132,7 @@ impl Stage {
             server,
             reception,
             submissions,
+            settings,
             metrics,
             giving_up,
             secret,
@@ -308,6 +324,75 @@ async fn an_identity_submits_on_either_port_and_no_log_says_who_or_what() {
     ] {
         assert!(!log.contains(private), "{private}: {log}");
     }
+    stage.close().await;
+}
+
+#[tokio::test]
+async fn a_suppressed_recipient_is_refused_and_recorded_with_and_without_a_message() {
+    let (captured, _guard) = capture();
+    let stage = Stage::new("suppressed", PATIENCE).await;
+    stage.server.create_account().await;
+    let (store, identities) = (&stage.server.store, &stage.server.identities);
+    let (identity, _) = identities.snapshot().iter().next().expect("the shop");
+    let now = SystemClock.now_unix_ms();
+    let system = Actor::new(Principal::System);
+    let sending = stage
+        .settings
+        .set(store, system, now, "outbound.sending", "on");
+    sending.await.expect("set");
+    let (alone, with_others) = ("gone@elsewhere.example", "gone2@elsewhere.example");
+    // Another server had the domain of the last one when it said so.
+    let failures = [alone, with_others, USER].map(|recipient| Failure {
+        identity,
+        recipient,
+        cause: SuppressionCause::InvalidAddress,
+        delivery: DeliveryId::from_allocated(NonZeroU64::new(7).expect("not zero")),
+        code: Some(550),
+        enhanced: Some("5.1.1".to_owned()),
+        answer: None,
+    });
+    let period = SuppressionPeriod {
+        now_unix_ms: now,
+        lasts: SUPPRESSION_LIST_RETENTION,
+    };
+    let batch = Batch::new(Actor::new(Principal::System), Origin::System, now);
+    let added = identities.submit_failures(store, batch, &failures, period);
+    added.await.expect("committed");
+
+    let mut client = stage.shop(SubmissionPort::Tls).await;
+    let named = |address: &str| format!("RCPT TO:<{}>\r\n", address.to_uppercase());
+    for (command, code) in [
+        (format!("MAIL FROM:<{SENDER}>\r\n"), "250 2.1.0 "),
+        (named(alone), "550 5.7.1 "),
+        ("DATA\r\n".to_owned(), "554 5.5.1 "),
+        ("RSET\r\n".to_owned(), "250 "),
+        (format!("MAIL FROM:<{SENDER}>\r\n"), "250 2.1.0 "),
+        (named(with_others), "550 5.7.1 "),
+        (named(USER), "250 2.1.5 "),
+        ("DATA\r\n".to_owned(), "354 "),
+        (message(), "250 2.0.0 "),
+    ] {
+        let reply = client.say(&command).await;
+        assert!(reply.starts_with(code), "{command}: {reply}");
+    }
+    stage
+        .shown("tabellarius_submission_events_total{event=\"recipient_suppressed\"} 2")
+        .await;
+    stage.submissions.finish().await;
+    let sql = "SELECT group_concat(line, ' ') FROM (
+                   SELECT recipient_key || ':' || (message IS NULL) AS line
+                   FROM delivery_records WHERE status = ?1 ORDER BY line)";
+    let suppressed = u8::from(DeliveryStatus::Suppressed);
+    let read = store.read(DatabaseName::Queue, move |reader| {
+        reader.query_row(sql, [suppressed], |row| row.get::<_, String>(0))
+    });
+    let expected = format!("{with_others}:0 {alone}:1");
+    assert_eq!(read.await.expect("read"), expected);
+    let log = captured.text();
+    for private in [USER, "elsewhere.example"] {
+        assert!(!log.to_lowercase().contains(private), "{log}");
+    }
+    drop(client);
     stage.close().await;
 }
 

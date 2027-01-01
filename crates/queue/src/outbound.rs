@@ -22,6 +22,7 @@ use crate::outbound_message::{
 };
 use crate::outbound_ops::{PruneOutbound, Sender, SubmitOutbound, SubmittedRecipient};
 use crate::sql;
+use crate::suppressed::prune_suppressed;
 
 /// Makes `message` durable: its body first, then in one commit the message
 /// with a Delivery record for each recipient, and for the local ones the
@@ -291,7 +292,8 @@ pub async fn delivery_record(
 /// `now_unix_ms`, with their Delivery records, in commits of
 /// [`OUTBOUND_MESSAGES_PER_PRUNE`] messages and [`OUTBOUND_EVENTS_PER_PRUNE`]
 /// events at most, or of one message that has more. One that waits for a
-/// recipient stays, however old it is.
+/// recipient stays, however old it is. The Delivery records without a message go
+/// by their own time.
 pub async fn prune_history(
     store: &Store,
     now_unix_ms: i64,
@@ -311,5 +313,5 @@ pub async fn prune_history(
         }));
         store.submit(QUEUE, batch).await?;
     }
-    Ok(())
+    prune_suppressed(store, now_unix_ms, retention).await
 }

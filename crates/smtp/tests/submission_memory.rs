@@ -26,6 +26,7 @@ use tabellarius_tls::verifier::connect_to_go_on_with_handshakes;
 use tabellarius_types::limits::{
     SENDING_RECIPIENTS_PER_MESSAGE_MAX, SESSION_READ_BUFFER_BYTES, SPOOL_MEMORY_PER_MESSAGE_BYTES,
     SUBMISSION_SESSION_BYTES, SUBMISSION_SESSIONS_PER_IDENTITY_MAX,
+    SUPPRESSED_RECIPIENTS_PER_TRANSACTION_MAX,
 };
 use tokio::task::JoinSet;
 use unread::{End, TLS_RECORD_BYTES, Unread, leave_unread};
@@ -37,6 +38,9 @@ fn longest_session() -> Vec<u8> {
     let mut sent = sign_in() + &format!("EHLO {}\r\nMAIL FROM:<{SENDER}>\r\n", "h".repeat(255));
     for number in 0..SENDING_RECIPIENTS_PER_MESSAGE_MAX {
         sent += &format!("RCPT TO:<{number:0>64}@{domain}>\r\n");
+    }
+    for number in 0..SUPPRESSED_RECIPIENTS_PER_TRANSACTION_MAX {
+        sent += &format!("RCPT TO:<gone{number:0>60}@{domain}>\r\n");
     }
     sent += "DATA\r\n";
     let line = "0123456789abcdef0123456789abcd\r\n";
@@ -102,8 +106,10 @@ async fn a_session_that_submits_holds_no_more_than_what_is_reserved() {
     let [with_record, with_message] = measured[..] else {
         panic!("{measured:?}");
     };
-    // The recipients, each with its key, and the cut record.
-    let recipients = SENDING_RECIPIENTS_PER_MESSAGE_MAX as usize * 2 * 240;
+    // The recipients, taken or refused, and the cut record.
+    let recipients =
+        SENDING_RECIPIENTS_PER_MESSAGE_MAX as usize + SUPPRESSED_RECIPIENTS_PER_TRANSACTION_MAX;
+    let recipients = recipients * 240;
     assert!(
         with_record > (recipients + TLS_RECORD_BYTES) as u64,
         "nothing was measured"

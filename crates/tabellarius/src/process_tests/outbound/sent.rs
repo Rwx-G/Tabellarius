@@ -505,6 +505,62 @@ fn mail_leaves_without_dane_and_one_alert_says_so_when_nothing_can_be_validated(
 
 #[test]
 #[ignore = "needs the mail servers of the harness: sh tests/e2e/run.sh mail"]
+fn an_address_another_server_calls_dead_is_refused_until_it_is_taken_off() {
+    let site = Site::new();
+    let desk = Desk::open(&site, "");
+    let mut server = site.serve();
+    server.wait_ready();
+    site.administer(&["domain", "add", DOMAIN]);
+    let secret = submission::add_the_shop(&site);
+    let_it_leave(&site);
+    let dead = format!("refused@{OVER_TLS}");
+    let suppression = |command: &str, more: &[&str]| {
+        let line = ["sending-identity", "suppression", command, submission::SHOP];
+        site.administer(&[&line[..], more].concat())
+    };
+    let submit = || {
+        current_thread().block_on(async {
+            let mut client = desk.sign_in(&secret).await.expect("signed in");
+            client
+                .begin(&[&dead])
+                .await
+                .expect("the recipient is taken");
+            let stored = client.say(&submission::message("An order")).await;
+            let stored = stored.expect("an answer");
+            assert!(stored.starts_with("250 "), "{stored}");
+        });
+    };
+    submit();
+    wait_until("it is on the list", || {
+        suppression("list", &[]).contains(&dead)
+    });
+    let name = dead.to_uppercase();
+    current_thread().block_on(async {
+        let mut client = desk.sign_in(&secret).await.expect("signed in");
+        for (command, code) in [
+            (format!("MAIL FROM:<{}>\r\n", submission::SENDER), "250 "),
+            (format!("RCPT TO:<{name}>\r\n"), "550 5.7.1 "),
+            ("DATA\r\n".to_owned(), "554 5.5.1 "),
+        ] {
+            let reply = client.say(&command).await.expect("an answer");
+            assert!(reply.starts_with(code), "{command}: {reply}");
+        }
+    });
+    suppression("remove", &[&dead]);
+    submit();
+    wait_until("a new bounce adds it again", || {
+        suppression("list", &[]).contains(&dead)
+    });
+    server.stop();
+    let found = records(&site, 3);
+    let statuses = found.iter().map(|(record, _)| record.status);
+    let (failed, refused) = (DeliveryStatus::BouncedSync, DeliveryStatus::Suppressed);
+    assert_eq!(statuses.collect::<Vec<_>>(), [failed, refused, failed]);
+    assert_eq!(found[1].0.message, None);
+}
+
+#[test]
+#[ignore = "needs the mail servers of the harness: sh tests/e2e/run.sh mail"]
 fn a_server_that_is_killed_while_it_delivers_loses_nothing() {
     const MESSAGES: usize = 200;
     let site = Site::new();

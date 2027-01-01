@@ -43,12 +43,13 @@ use tabellarius_store::{
 };
 use tabellarius_types::Clock;
 use tabellarius_types::actor::{Actor, Principal};
+use tabellarius_types::address_key::AddressKey;
 use tabellarius_types::bounce::BounceToken;
 use tabellarius_types::host::{DomainName, HostSet};
 use tabellarius_types::id::{AllocatedId, DeliveryId, SendingIdentityId};
 use tabellarius_types::limits::{
     BOUNCE_KEY_TAKEN_AFTER, DELIVERY_REPORT_SOURCE_MAX_BYTES, SMTP_GUESSES_MAX, SPOOL_MEMORY_BYTES,
-    SPOOL_PIECE_BYTES,
+    SPOOL_PIECE_BYTES, SUPPRESSION_LIST_RETENTION,
 };
 use tabellarius_types::peer::OriginalClient;
 use tabellarius_types::sending::{AllowedSender, SendingIdentityName, SendingIdentityType};
@@ -88,6 +89,7 @@ struct Site {
     stage: Stage,
     keys: Arc<BounceKeys>,
     identities: Arc<Identities>,
+    queue: Arc<Outbound>,
     outcomes: Arc<Mutex<Vec<BounceOutcome>>>,
 }
 
@@ -123,10 +125,16 @@ impl Site {
         let outcomes = Arc::new(Mutex::new(Vec::new()));
         let counted = Arc::clone(&outcomes);
         let clock = Arc::clone(&stage.clock) as Arc<dyn Clock>;
+        let queue = Outbound::new(Arc::clone(&clock)).with_suppressions(
+            Arc::clone(&identities),
+            Box::new(|| SUPPRESSION_LIST_RETENTION),
+        );
+        let queue = Arc::new(queue);
         let bounces = Bounces {
             store: Arc::clone(store),
             keys: Arc::clone(&keys),
             identities: Arc::clone(&identities),
+            queue: Arc::clone(&queue),
             delivery: Arc::new(Delivery::new(Arc::clone(&clock))),
             clock,
             happened: Box::new(move |outcome| counted.lock().unwrap().push(outcome)),
@@ -147,6 +155,7 @@ impl Site {
             stage,
             keys,
             identities,
+            queue,
             outcomes,
         }
     }
@@ -203,7 +212,7 @@ impl Site {
 
     /// Records `result` for the recipients that are due.
     async fn finish(&self, result: AttemptResult) {
-        let outbound = Outbound::new(Arc::clone(&self.stage.clock) as _);
+        let outbound = &self.queue;
         let busy = BTreeSet::new();
         let claim = outbound.claim(self.store(), NOW_UNIX_MS, &busy);
         let claim = claim.await.expect("read").expect("something is due");
@@ -234,6 +243,15 @@ impl Site {
         assert_eq!(last.kind, DeliveryStatus::BouncedAsync);
         let report = last.detail.report.clone();
         *report.expect("a report")
+    }
+
+    /// The delivery that put `address` on the Suppression list of the identity, if
+    /// one did.
+    async fn suppressed_by(&self, address: &str) -> Option<DeliveryId> {
+        let identity = Source::Identity(SendingIdentityId::from_allocated(NonZeroU64::MIN));
+        let address = AddressKey::of(address).expect("an address");
+        let found = self.queue.suppression(self.store(), identity, &address);
+        found.await.expect("read").map(|entry| entry.failure)
     }
 
     /// Everything `queue.db` holds that an op wrote.
@@ -519,6 +537,8 @@ async fn a_failure_is_attributed_once_to_its_delivery_whoever_sends_it() {
     let expected = kept(Some("550 5.1.1 <user01@example.net> is gone"));
     assert_eq!(site.reported(1).await, expected);
     assert_eq!(site.record(2).await.status, DeliveryStatus::Delivered);
+    assert_eq!(site.suppressed_by(TO).await, Some(delivery(1)));
+    assert_eq!(site.suppressed_by("other@example.net").await, None);
 
     let before = site.dump().await;
     assert!(!before.contains("secret"), "{before}");
@@ -538,6 +558,9 @@ async fn a_failure_of_another_address_it_was_sent_on_to_says_so_and_has_no_text(
     assert_eq!(site.reported(1).await, kept(None));
     let dump = site.dump().await;
     assert!(!dump.contains("hidden"), "{dump}");
+    for address in [TO, "hidden@elsewhere.example"] {
+        assert_eq!(site.suppressed_by(address).await, None);
+    }
 }
 
 #[tokio::test]
@@ -579,6 +602,7 @@ async fn what_is_no_failure_of_ours_changes_nothing() {
         (String::new(), BounceOutcome::NoReport),
     ] {
         assert_eq!(site.bounce(1, &text).await, expected, "{text}");
+        // The Suppression lists are in it.
         assert_eq!(site.dump().await, before);
     }
 }

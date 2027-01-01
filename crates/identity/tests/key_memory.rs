@@ -142,7 +142,8 @@ async fn the_keys_of_a_list_are_opened_one_after_the_other() {
     std::fs::create_dir_all(root.join("data")).expect("created");
     let store = open(&root).await;
     fill(&store).await;
-    drop(store);
+    let store = Arc::into_inner(store).expect("nobody else has it");
+    store.close().await.expect("closed");
     let measured = Command::new("taskset")
         .args(["--cpu-list", "0"])
         .arg(std::env::current_exe().expect("this test"))

@@ -1849,6 +1849,11 @@ pub const SMTP_RECIPIENT_COMMANDS_MAX: usize = 1_000;
 /// it the session is closed.
 pub const SMTP_IDLE_COMMANDS_MAX: usize = 100;
 
+/// The transactions of a session that submits, since its start or its last
+/// message, whose every recipient a Suppression list refused and whose commands do
+/// not count in [`SMTP_IDLE_COMMANDS_MAX`]. An initial value.
+pub const SUBMISSION_SUPPRESSED_TRANSACTIONS_MAX: usize = 1_000;
+
 /// The `Received` headers of a message. More of them are a loop (RFC 5321,
 /// section 6.3, asks for 100 at least).
 pub const SMTP_RECEIVED_HEADERS_MAX: usize = 100;
@@ -2061,7 +2066,8 @@ const _: () = assert!(
 /// The memory one session that submits may hold, the text of its message
 /// excluded but for the last chunk, which waits to be sealed in its file: as
 /// [`SMTP_SESSION_BYTES`], but its recipients lead to no account yet, have no
-/// DSN parameters, and no client is checked.
+/// DSN parameters, and no client is checked. Those that the Suppression list
+/// refused are kept as well, to be recorded.
 /// `crates/smtp/tests/submission_memory.rs` measures it.
 pub const SUBMISSION_SESSION_BYTES: u64 = 288 * KIB;
 
@@ -2635,6 +2641,35 @@ const _: () = assert!(
         && SUPPRESSION_LIST_RETENTION.as_secs() <= SUPPRESSION_LIST_RETENTION_MAX.as_secs()
 );
 
+/// How long a recipient that a Suppression list refused to an identity has no
+/// second Delivery record that says so, with a message or without. An initial
+/// value.
+pub const SUPPRESSED_RECORD_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+/// The recipients a Suppression list refuses that one transaction has recorded:
+/// as many as it may have that are taken. One more is refused for now, so that
+/// its submitter names it again in another transaction.
+pub const SUPPRESSED_RECIPIENTS_PER_TRANSACTION_MAX: usize = SMTP_RECIPIENTS_MAX;
+
+/// The transactions without a message whose refused recipients wait to be
+/// recorded at most: past it those of one more are counted in the metrics alone.
+/// An initial value.
+pub const SUPPRESSED_RECORDS_WAITING_MAX: usize = 256;
+
+/// The time a failure for a policy of a receiver holds the alert of its identity
+/// open.
+pub const POLICY_FAILURE_ALERT_SPAN: Duration = Duration::from_secs(DAY_SECONDS);
+
+/// How often the alerts about such failures are checked.
+pub const POLICY_FAILURE_CHECK_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
+/// How often an open one is worded again, whatever changed: each wording is a
+/// commit. One more in that time is for another code.
+pub const POLICY_FAILURE_TOLD_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+/// The domains such an alert names at most.
+pub const POLICY_FAILURE_DOMAINS_TOLD: usize = 3;
+
 /// The entries of the Suppression lists one prune op deletes at most, so that
 /// what else is written to `queue.db` waits for a moment only. An initial
 /// value.
@@ -2656,7 +2691,7 @@ pub const ALERT_RETENTION: Duration = Duration::from_secs(30 * DAY_SECONDS);
 /// The alerts open at once, and the changes to alerts waiting to be stored;
 /// past either, a new alert goes to the log only, and is recorded when it is
 /// raised again with room for it. A capacity chosen here, not measured.
-pub const ALERTS_OPEN_MAX: usize = 256;
+pub const ALERTS_OPEN_MAX: usize = 448;
 
 /// The alerts one listing shows: every open one, then the latest that
 /// cleared.
@@ -5119,9 +5154,9 @@ pub const INBOUND_UNREAD_ALERT: Duration = Duration::from_secs(60);
 pub const INBOUND_ALERTS_MAX: usize = 64;
 
 const _: () = assert!(
-    INBOUND_ALERTS_MAX + INTENT_SWEEP_FAILURES_REPORTED + DKIM_ALERTS_MAX
+    INBOUND_ALERTS_MAX + INTENT_SWEEP_FAILURES_REPORTED + DKIM_ALERTS_MAX + SENDING_IDENTITIES_MAX
         <= ALERTS_OPEN_MAX - ALERTS_OPEN_MAX / 4,
-    "the flows left open and the domains without signatures leave no room for the other alerts"
+    "the flows left open, the domains without signatures and the identities leave no room for the other alerts"
 );
 
 /// One line of the memory budget.

@@ -4,6 +4,7 @@
 use std::num::NonZeroU64;
 
 use serde::{Deserialize, Serialize};
+use tabellarius_identity::SuppressionCause;
 use tabellarius_store::{DatabaseKind, Prepare, Table, Tx};
 use tabellarius_types::address_key::AddressKey;
 use tabellarius_types::clock::milliseconds;
@@ -21,6 +22,9 @@ use crate::outbound_message::{
     OutboundEnvelope, OwnCause, Reply, Source, TlsRequirement, parameters_to_row,
 };
 use crate::sql;
+use crate::suppressed::{
+    EndSuppressed, PruneSuppressed, RecordSuppressed, RefusedRecipient, SuppressedBy,
+};
 
 /// The table of the messages, which their positions are allocated from.
 pub(crate) const MESSAGES: &str = "outbound_messages";
@@ -96,7 +100,7 @@ pub(crate) const ACCOUNTS_TABLE: Table = table(
      ) STRICT, WITHOUT ROWID;",
 );
 
-/// `message` is `NULL` for a recipient that never got into a message. SQLite
+/// `message` is `NULL` for a recipient that was refused with no message. SQLite
 /// ends every index with the `id`, which orders the records of one moment.
 pub(crate) const DELIVERIES_TABLE: Table = table(
     DELIVERIES,
@@ -342,6 +346,7 @@ pub(crate) fn apply_finish(finish: &FinishAttempt, tx: &Tx<'_>) -> Result<(), Qu
             answer: Some(tried.result.answer().clone()),
             next_attempt_at_unix_ms: next,
             report: None,
+            suppressed_by: None,
         };
         add_event(tx, delivery, kind, at, Some(&detail))?;
         match next {
@@ -416,7 +421,7 @@ pub(crate) fn end_local_recipients(
 }
 
 /// Closes the message at `position` unless a recipient of it waits.
-fn close_if_done(tx: &Tx<'_>, position: i64, at: i64) -> Result<(), QueueOpError> {
+pub(crate) fn close_if_done(tx: &Tx<'_>, position: i64, at: i64) -> Result<(), QueueOpError> {
     tx.execute(sql::CLOSE_MESSAGE, (position, at))?;
     Ok(())
 }
@@ -476,6 +481,12 @@ pub(crate) fn golden_samples() -> Vec<QueueOp> {
         text: "come back later".to_owned(),
         remote_id: None,
     };
+    let refused = "User04@example.net";
+    let by = SuppressedBy {
+        cause: SuppressionCause::InvalidAddress,
+        failure: delivery(0),
+        expires_at_unix_ms: Some(AT + 15_552_000_000),
+    };
     let tried = |number, result, next_attempt_at_unix_ms| FinishedTry {
         delivery: delivery(number),
         number: 1,
@@ -530,6 +541,34 @@ pub(crate) fn golden_samples() -> Vec<QueueOp> {
         QueueOp::PruneOutbound(PruneOutbound {
             closed_at_unix_ms: AT,
             position,
+        }),
+        QueueOp::RecordSuppressed(RecordSuppressed {
+            message: Some(message),
+            source: Source::Identity(SendingIdentityId::from_allocated(NonZeroU64::MIN)),
+            at_unix_ms: AT,
+            recipients: AddressKey::of(refused)
+                .map(|key| RefusedRecipient {
+                    delivery: Some(delivery(4)),
+                    address: refused.to_owned(),
+                    key,
+                    by,
+                })
+                .into_iter()
+                .collect(),
+        }),
+        QueueOp::EndSuppressed(EndSuppressed {
+            at_unix_ms: AT + 301_000,
+            recipients: vec![(
+                delivery(0),
+                SuppressedBy {
+                    expires_at_unix_ms: None,
+                    ..by
+                },
+            )],
+        }),
+        QueueOp::PruneSuppressed(PruneSuppressed {
+            at_unix_ms: AT,
+            delivery: delivery(4),
         }),
     ]
 }

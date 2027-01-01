@@ -125,7 +125,8 @@ fn known(store: &Store, kind: &str, subject: &str) -> Result<Option<AlertKey>, S
         | AlertKind::SpamLayer
         | AlertKind::SpamLayerPanics
         | AlertKind::SpamLearning
-        | AlertKind::DomainsUnsigned => true,
+        | AlertKind::DomainsUnsigned
+        | AlertKind::SendingPolicy => true,
         AlertKind::DomainUnsigned => key.unsigned_domain().is_some(),
         AlertKind::SpamRestart => key.restarted_at().is_some(),
     };

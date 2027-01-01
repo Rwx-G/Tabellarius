@@ -2,7 +2,7 @@
 title: 'Story 5.10: Classify bounces and keep a Suppression list for each identity'
 type: 'feature'
 created: '2026-12-31'
-status: 'ready-for-dev'
+status: 'done'
 baseline_commit: 'c4bf4a1e'
 route: 'dispatch'
 review_loop_iteration: 0
@@ -81,14 +81,14 @@ context:
 ## Tasks & Acceptance
 
 **Execution:**
-- [ ] `crates/types` -- range and kind of the intent, alert and key, limits, lifecycle event
+- [x] `crates/types` -- range and kind of the intent, alert and key, limits, lifecycle event
 - [x] `crates/identity` -- Suppression lists: ops, table with its cause, lookup, prune; intent
-- [ ] `crates/queue` -- both tables and the classification, a pure function; event and result `suppressed`, records without message and their prune; ops of `identity` in the commits of `finish` and of a bounce
-- [ ] `crates/smtp` -- submission, worker, bounce path
-- [ ] `crates/admin`, `crates/tabellarius` -- routes, commands, setting, check of the alert, wiring
+- [x] `crates/queue` -- both tables and the classification, a pure function; event and result `suppressed`, records without message and their prune; ops of `identity` in the commits of `finish` and of a bounce
+- [x] `crates/smtp` -- submission, worker, bounce path
+- [x] `crates/admin`, `crates/tabellarius` -- routes, commands, setting, check of the alert, wiring
 - [x] `docs/operations/bounces.md` -- what each class does, with the table of classes; a test compares it with the constant
-- [ ] tests -- each row of the matrix; every row of both tables iterated, at each stage; kill between the deletion and its follow-up; replay, fixtures, fuzz seeds; e2e smoke: a dead address, then its refusal
-- [ ] `docs/security/threat-model.md`, `CHANGELOG.md`, spine AD-4 and AD-27
+- [x] tests -- each row of the matrix; every row of both tables iterated, at each stage; kill between the deletion and its follow-up; replay, fixtures, fuzz seeds; e2e `mail`: a dead address, then its refusal
+- [x] `docs/security/threat-model.md`, `CHANGELOG.md`, spine AD-4 and AD-27
 
 **Acceptance Criteria:**
 - Given each code of the IANA registry kept as a fixture, when it is classified, then it suppresses only if a row says so
@@ -98,7 +98,7 @@ context:
 
 ## Implementation Notes
 
-Part one, which needs neither 5.3, 5.4b nor 5.9b: the tables and the classification, the lists with their intent, the setting, the prune, the administrator's routes and commands. Part two connects them: the event and result `suppressed`, records without a message, the entry in the commits of `finish` and of a bounce, the checks at `RCPT` and before an attempt, the alert about policy with its key, the e2e smoke, and what the threat model says of these. The tasks that are partly done are not ticked.
+Part one, which needs neither 5.3, 5.4b nor 5.9b: the tables and the classification, the lists with their intent, the setting, the prune, the administrator's routes and commands. Part two connects them: the event and result `suppressed`, records without a message, the entry in the commit of `finish`, the checks at `RCPT` and before an attempt, the alert about policy with its key, the e2e test in `mail`, and what the threat model says of these. Part three came on top of story 5.9b: the entry in the commit that records a bounce.
 
 - **Classification.** `queue::FAILURE_CLASSES` and `queue::KNOWN_ANSWERS` are the two constants. `Judgment::of_refusal`, `of_expiry` and `of_report` are pure, and `of_refusal` is told whether the recipient was alone in its transaction; `FailureClass::suppresses` gives the cause.
 - **Words of a known answer.** The text of a reply of several lines repeats the enhanced code at the start of each, so a row has words looked for one by one, never a phrase. The row of Gmail is `receiving` and `rate`.
@@ -107,6 +107,12 @@ Part one, which needs neither 5.3, 5.4b nor 5.9b: the tables and the classificat
 - **A domain without mail.** `OwnCause::NoMx` is a null MX alone, and `DomainAbsent`, which does not suppress, the rest: the names, codes and words of story 5.4b.
 - **The time of an entry** is `Store::prune_time_unix_ms`. One of the future is dated again only when it is past the later of the clock and the recorded time, so that a host that starts in 1970 loses no list.
 - **An entry that expired and is not pruned** gives its place to the next failure: the op has the moment before which an entry no longer counts, so replay gives the same.
+- **Ops of `queue` are numbered 9 to 11**, and the status `suppressed` is 9, since story 5.9b takes the 8 of both: `RecordSuppressed` with or without a message, `EndSuppressed` before an attempt, `PruneSuppressed` for the records without a message. The detail of such an event is the entry alone, at version 3: version 1 is that of an attempt, and 2 that of a report.
+- **`Outbound` has the lists** (`with_suppressions`): one place asks for them at `RCPT`, before an attempt, and when a result is committed. `finish` classifies by itself, so its callers say nothing of it. Its results are those of one transaction: a recipient was alone when no other of them was refused with an answer to the message. Since story 5.9b each recipient has a transaction of its own, for its return path, so that is always so for what the worker sends.
+- **A report** goes through the same table. `Outbound::record_bounce` classifies what is kept of it (`BounceReport`), so that the policy alert, which reads the history later, says the same. The entry is in the batch of `RecordBounce`, whose check refuses a second report whole: an entry an Administrator removed does not come back with it. What is no failure, or is about another recipient, never comes that far.
+- **One record an hour**, with a message or without, is decided in `prepare` of the op, so two transactions that end at once make one. A look before it saves the commit.
+- **At most 100 suppressed recipients of a transaction** are kept, for the memory of the session, each address once, as those that are taken. So a full session holds no more than before, and its reserve stays at 288 KiB. One more is told `452`, so none goes without its record.
+- **A list that cannot be read** refuses nobody for good and sends nothing: `451` at `RCPT`, and the message waits in the queue.
 - **Ops of `identity` are numbered 13 to 16**, since story 5.5a takes those before. None is declared to grow: an entry goes in the commit that ends a recipient, which the reserve of free disk space lets pass.
 - **Reading a list is in the audit log too**, before anything is shown, as the reading of the rejection log is (AD-18). The entry does not say for what was searched.
 - **The setting** is `outbound.suppression_retention`, `90d` for instance: `config` reads and shows days now, for every duration.
@@ -116,6 +122,9 @@ Part one, which needs neither 5.3, 5.4b nor 5.9b: the tables and the classificat
 | Date | Change | Why |
 |------|--------|-----|
 | 2027-01-01 | **Invalid only if ours** (frozen, approved): an answer to the message suppresses only when the transaction had one recipient | to several, it does not say which address is dead, and live ones would be suppressed |
+| 2027-01-01 | **Submission** (frozen, approved): at `RCPT` the list is looked up for recipients at other servers alone | an entry made while another server had the domain would refuse an account of this one for 180 days |
+| 2027-01-01 | **Its record** (frozen, approved): one record an hour for each identity and recipient, with a message too | an application that names a dead address with each message would write a record for each |
+| 2027-01-01 | **Which code counts** (frozen; decided by the coordinator of the epic): a `Status` of an invalid address counts only when the SMTP answer the report repeats, if there is one, says the same by itself; else that answer counts | Sendmail makes up 5.1.1 from a bare 550, 5.1.6 from 551 and 5.1.3 from 553. It only ever prevents a suppression |
 
 ## Review Triage Log
 
@@ -135,6 +144,27 @@ Independent review of part one, 2027-01-01.
 | 10 | The setting is in hours | patch | `config` takes `d` |
 | 11 | The prune and the removal of a list go on for ever when a commit changes nothing, and the maintenance with them (seen in a mutation check) | patch | After a round that left the same first entry they end with an error (`tabellarius_store::Rounds`, as the older loops that clear rows), which the maintenance reports |
 
+Independent review of part two, 2027-01-01. It found no wrong suppression.
+
+| # | Finding | Verdict | What is done |
+|---|---|---|---|
+| 12 | An address of a domain that is hosted here since stays refused for as long as its entry lasts | patch, medium | The list is looked up for recipients at other servers alone |
+| 13 | Nothing bounds the records written with a message | patch, medium | The hourly rule holds for both |
+| 14 | The number in the policy alert has it written again at each check | patch | An open alert is worded again once an hour, and once more in that hour for another code |
+| 15 | The policy alerts are not among those `ALERTS_OPEN_MAX` has room for | patch | It is raised, and the assertion has `SENDING_IDENTITIES_MAX` |
+| 16 | Results given again after an unknown commit put back an entry an Administrator removed meanwhile | patch | No entry for a recipient that no longer waits |
+| 17 | A damaged entry holds back every recipient of its message in that domain | patch | It holds back its own. A store that fails holds back all, as before |
+| 18 | The guide says that no number of refusals closes a session, and the limit of commands does | patch | Transactions whose every recipient is suppressed do not count as idle, up to `SUBMISSION_SUPPRESSED_TRANSACTIONS_MAX`. The guide says that there is an end |
+
+Second review, of the whole on top of stories 5.5b to 5.9b, 2027-01-01.
+
+| # | Finding | Verdict | What is done |
+|---|---|---|---|
+| 19 | A status a relay made up from a bare 550 suppresses a live address | patch, medium-high | The answer the report repeats has to say by itself that the address is none. A policy in it counts for the alert |
+| 20 | Mail that waits for a domain that is hosted here meanwhile ends as suppressed, while a new submission is taken | patch, low | The worker does not look for such a domain |
+| 21 | The guides copy the limits of the records and of the alert by hand | patch, low | A test compares those of `bounces.md` with the constants, and the threat model names them |
+| 22 | The spec says that the e2e test of a dead address is in `smoke` | patch, trivial | It is in `mail` |
+
 ## Design Notes
 
 - **Needs of 5.2 and 5.4b:** `delivery_records.message` may be null; an index by status and time; the event has the codes and the command they answer, and the one before an expiry has the last answer. `finish` classifies by itself, so its signature stays. Story 5.4b makes every refusal before `MAIL` temporary, so a blocked server shows as an expiry.
@@ -147,4 +177,4 @@ Independent review of part one, 2027-01-01.
 **Commands:**
 - `sh scripts/check.sh pr` -- expected: exit 0
 - `sh scripts/check.sh kills`, `audit`, `fuzz` -- expected: exit 0
-- `sh tests/e2e/run.sh smoke` -- expected: exit 0
+- `sh tests/e2e/run.sh mail` -- expected: exit 0

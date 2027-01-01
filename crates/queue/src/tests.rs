@@ -10,6 +10,7 @@ mod outbound;
 mod outcomes;
 mod policies;
 mod sending_counts;
+mod suppressed;
 
 use std::io::Cursor;
 use std::net::{IpAddr, Ipv4Addr};

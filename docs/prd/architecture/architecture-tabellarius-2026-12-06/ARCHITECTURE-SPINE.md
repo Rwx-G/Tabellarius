@@ -149,7 +149,7 @@ Forks under `third_party/` are checked like crates: each may be used only by the
 | `global.db` | rejection log, greylist (keyed hashes, no address) | `spam` | journal |
 | `global.db` | reports of the Shadow modes that ended (counts, no personal data) | `spam` | op-logged |
 | `global.db` | DNS check results | `dnscheck` | ephemeral |
-| `queue.db` | outbound messages with their waiting recipients (`outbound_messages`, `outbound_recipients`, `outbound_accounts`), holds, inbound records, Delivery history (`delivery_records`, `delivery_events`), kept from the close of the message for the time a setting says | `queue` | op-logged |
+| `queue.db` | outbound messages with their waiting recipients (`outbound_messages`, `outbound_recipients`, `outbound_accounts`), holds, inbound records, Delivery history (`delivery_records`, `delivery_events`), kept from the close of the message for the time a setting says, or from the refusal for a suppressed recipient that had no message | `queue` | op-logged |
 | `queue.db` | delivery attempts (also the TLS-RPT source), transport fallback memory, outbound limit counters | `queue` | journal |
 | `queue.db` | the MTA-STS policies of the domains mail went to, until they expire (`mta_sts_policies`) | `queue` | journal |
 | `queue.db` | DMARC evaluation rows for aggregate reports, without local recipient addresses | `queue` | journal |

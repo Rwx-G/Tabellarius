@@ -21,9 +21,9 @@ use crate::{
 };
 
 const HOUR: i64 = 3_600_000;
-const EXPIRES: i64 = AT + 120 * HOUR;
+pub(super) const EXPIRES: i64 = AT + 120 * HOUR;
 
-fn millis(duration: Duration) -> i64 {
+pub(super) fn millis(duration: Duration) -> i64 {
     i64::try_from(duration.as_millis()).expect("small")
 }
 
@@ -41,7 +41,7 @@ fn local(address: &str, accounts: &[u64]) -> OutboundRecipient {
     }
 }
 
-fn leaving(
+pub(super) fn leaving(
     body: &[u8],
     recipients: Vec<OutboundRecipient>,
 ) -> OutboundMessage<impl Fn() -> Cursor<Vec<u8>> + use<>> {
@@ -58,7 +58,7 @@ fn leaving(
     }
 }
 
-async fn try_queue<R: std::io::Read + Send + 'static>(
+pub(super) async fn try_queue<R: std::io::Read + Send + 'static>(
     store: &Store,
     message: OutboundMessage<impl Fn() -> R>,
 ) -> Result<OutboundId, QueueError> {
@@ -85,7 +85,7 @@ async fn claim_at(outbound: &Outbound, store: &Store, now: i64) -> Option<Claim>
     claimed.expect("read")
 }
 
-async fn due_after(outbound: &Outbound, store: &Store, now: i64) -> Option<i64> {
+pub(super) async fn due_after(outbound: &Outbound, store: &Store, now: i64) -> Option<i64> {
     let due = outbound.next_due(store, now, &BTreeSet::new()).await;
     due.expect("read")
 }
@@ -97,7 +97,7 @@ pub(super) async fn claim(outbound: &Outbound, store: &Store) -> Claim {
 }
 
 /// Has the store take the time of its clock for true, unless it jumped.
-async fn record_time(store: &Store) {
+pub(super) async fn record_time(store: &Store) {
     store.maintain(&NoAlerts).await.expect("open");
 }
 
@@ -135,13 +135,13 @@ pub(super) fn delivery(number: u64) -> DeliveryId {
     DeliveryId::from_allocated(NonZeroU64::new(number).expect("not zero"))
 }
 
-async fn history(store: &Store, number: u64) -> DeliveryRecord {
+pub(super) async fn history(store: &Store, number: u64) -> DeliveryRecord {
     let found = delivery_record(store, delivery(number)).await;
     found.expect("read").expect("there")
 }
 
 /// What happened to a recipient, in order.
-async fn kinds(store: &Store, number: u64) -> Vec<DeliveryStatus> {
+pub(super) async fn kinds(store: &Store, number: u64) -> Vec<DeliveryStatus> {
     let record = history(store, number).await;
     let kinds: Vec<_> = record.events.iter().map(|event| event.kind).collect();
     assert_eq!(kinds.last(), Some(&record.status), "the last is the status");
@@ -181,6 +181,7 @@ fn a_status_keeps_its_code() {
             (6, Expired),
             (7, Dropped),
             (8, BouncedAsync),
+            (9, DeliveryStatus::Suppressed),
         ]
     );
 }

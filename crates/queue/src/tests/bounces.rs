@@ -8,7 +8,7 @@ use super::outbound::{all, claim, delivered, delivery, external, outbound, queue
 use super::*;
 use crate::{
     AttemptResult, BounceRefused, BounceReport, DeliveryEvent, DeliveryStatus, EnhancedCode,
-    EventDetail, OwnCause, Source, delivery_record, record_bounce, sent_delivery,
+    EventDetail, OwnCause, Source, delivery_record, sent_delivery,
 };
 
 fn report(text: &str) -> BounceReport {
@@ -62,13 +62,20 @@ async fn one_that_was_delivered_bounces_once_with_what_the_report_says() {
     let sent = sent.expect("there");
     let identity = SendingIdentityId::from_allocated(NonZeroU64::MIN);
     assert_eq!(sent.source, Source::Identity(identity));
+    assert_eq!(sent.address, "User01@example.net");
     assert_eq!(AddressKey::of("user01@example.net"), Some(sent.recipient));
     assert_eq!(sent.status, DeliveryStatus::Delivered);
 
-    let bounced = record_bounce(&store, id, AT + 5, report("gone")).await;
+    let bounced = outbound()
+        .0
+        .record_bounce(&store, id, AT + 5, report("gone"))
+        .await;
     bounced.expect("recorded");
     let before = dump(&store).await;
-    let again = record_bounce(&store, id, AT + 6, report("gone")).await;
+    let again = outbound()
+        .0
+        .record_bounce(&store, id, AT + 6, report("gone"))
+        .await;
     assert_eq!(refused(again), BounceRefused::FailedAlready);
     assert_eq!(dump(&store).await, before);
     store.close().await.expect("closed");
@@ -106,7 +113,10 @@ async fn one_in_any_other_state_stays_as_it_is() {
     for (number, (result, expected)) in (1..).zip(cases) {
         let id = after(&store, number, result).await;
         let before = dump(&store).await;
-        let outcome = record_bounce(&store, id, AT, report("gone")).await;
+        let outcome = outbound()
+            .0
+            .record_bounce(&store, id, AT, report("gone"))
+            .await;
         assert_eq!(refused(outcome), expected);
         assert_eq!(dump(&store).await, before);
     }
@@ -124,7 +134,10 @@ async fn one_in_any_other_state_stays_as_it_is() {
             }
             _ => Some(BounceRefused::FailedAlready),
         };
-        let outcome = record_bounce(&store, id, AT, report("gone")).await;
+        let outcome = outbound()
+            .0
+            .record_bounce(&store, id, AT, report("gone"))
+            .await;
         match expected {
             None => outcome.expect("recorded"),
             Some(expected) => assert_eq!(refused(outcome), expected, "{status:?}"),
@@ -133,7 +146,10 @@ async fn one_in_any_other_state_stays_as_it_is() {
 
     let nobody = delivery(99);
     assert_eq!(sent_delivery(&store, nobody).await.expect("read"), None);
-    let outcome = record_bounce(&store, nobody, AT, report("gone")).await;
+    let outcome = outbound()
+        .0
+        .record_bounce(&store, nobody, AT, report("gone"))
+        .await;
     assert_eq!(refused(outcome), BounceRefused::NoSuchRecord);
 }
 

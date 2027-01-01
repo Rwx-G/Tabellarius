@@ -47,7 +47,8 @@ use tabellarius_pim::{AddressKey, PimFamily, PimOp, Recipient as Correspondent};
 use tabellarius_queue::{
     Answer, AttemptResult, BounceReport, DropReason, Envelope, Findings, InboundId, InboundMessage,
     Notify, OriginalRecipient, Outbound, OutboundMessage, OutboundRecipient, Outcome, OwnCause,
-    Recipient as EnvelopeRecipient, Returned, Route, TlsRequirement, record_bounce,
+    Recipient as EnvelopeRecipient, Returned, Route, SuppressedBy, SuppressedRecipient,
+    TlsRequirement,
 };
 use tabellarius_spam::content::Content;
 use tabellarius_spam::statistics::{
@@ -1267,11 +1268,11 @@ impl Run<'_> {
 
     /// Queues a message that expires a second after it came, for one or two
     /// other servers, and for some accounts too now and then.
-    async fn new_submission(&mut self) {
+    async fn new_submission(&mut self, identity: SendingIdentityId) {
         let mut recipients = Vec::new();
         for number in 0..=self.generator.below(2) {
             let recipient = EnvelopeRecipient {
-                address: format!("r{number}@example.net"),
+                address: format!("user{number}@example.net"),
                 ..self.envelope().recipients.remove(0)
             };
             let route = Route::External;
@@ -1289,9 +1290,7 @@ impl Run<'_> {
             });
         }
         let message = OutboundMessage {
-            source: tabellarius_queue::Source::Identity(SendingIdentityId::from_allocated(
-                NonZeroU64::MIN,
-            )),
+            source: tabellarius_queue::Source::Identity(identity),
             envelope: self.envelope(),
             recipients,
             findings: Findings(vec![1, 2, 3]),
@@ -1307,10 +1306,27 @@ impl Run<'_> {
         queued.await.expect("queued");
     }
 
+    /// Records that `identity` was refused a recipient without a message.
+    async fn record_suppressed(&mut self, identity: SendingIdentityId, at: i64) {
+        let refused = SuppressedRecipient {
+            address: format!("gone-{:x}@example.net", self.generator.next()),
+            by: SuppressedBy {
+                cause: SuppressionCause::InvalidAddress,
+                failure: DeliveryId::from_allocated(NonZeroU64::MIN),
+                expires_at_unix_ms: Some(AT),
+            },
+        };
+        let source = tabellarius_queue::Source::Identity(identity);
+        let recorded =
+            tabellarius_queue::record_suppressed(&self.store, source, at, vec![refused]).await;
+        recorded.expect("recorded");
+    }
+
     /// Commits a random op of the variant `name` of `queue`, one of the
     /// messages that leave.
     async fn submit_outbound(&mut self, name: &str) {
-        self.new_submission().await;
+        let first = SendingIdentityId::from_allocated(NonZeroU64::MIN);
+        self.new_submission(first).await;
         let outbound = Outbound::new(Arc::new(ManualClock::new(AT)));
         match name {
             "SubmitOutbound" => {}
@@ -1350,7 +1366,8 @@ impl Run<'_> {
                             .map(|_| "gone".into()),
                         ..BounceReport::default()
                     };
-                    let bounced = record_bounce(&self.store, recipient.delivery, AT, report);
+                    let bounced =
+                        outbound.record_bounce(&self.store, recipient.delivery, AT, report);
                     bounced.await.expect("recorded");
                 }
             }
@@ -1373,6 +1390,31 @@ impl Run<'_> {
                     let finished = outbound.finish(&self.store, &claim, AT - 1, results).await;
                     finished.expect("committed");
                 }
+                let retention = DELIVERY_HISTORY_RETENTION;
+                let now = AT + i64::try_from(retention.as_millis()).expect("small");
+                let pruned = tabellarius_queue::prune_history(&self.store, now, retention).await;
+                pruned.expect("pruned");
+            }
+            "RecordSuppressed" => self.record_suppressed(first, AT).await,
+            "EndSuppressed" => {
+                self.submit_identity("SuppressRecipient").await;
+                let snapshot = self.identities.snapshot();
+                let (shop, _) = snapshot.iter().max_by_key(|(id, _)| *id).expect("one");
+                self.new_submission(shop).await;
+                let outbound = outbound.with_suppressions(
+                    Arc::clone(&self.identities),
+                    Box::new(|| SUPPRESSION_LIST_RETENTION),
+                );
+                let mut ended = Vec::new();
+                while ended.is_empty() {
+                    let claim = outbound.claim(&self.store, AT, &BTreeSet::new()).await;
+                    let mut claim = claim.expect("read").expect("its recipient waits");
+                    let found = outbound.end_suppressed(&self.store, &mut claim).await;
+                    ended = found.expect("committed");
+                }
+            }
+            "PruneSuppressed" => {
+                self.record_suppressed(first, AT - 1).await;
                 let retention = DELIVERY_HISTORY_RETENTION;
                 let now = AT + i64::try_from(retention.as_millis()).expect("small");
                 let pruned = tabellarius_queue::prune_history(&self.store, now, retention).await;
