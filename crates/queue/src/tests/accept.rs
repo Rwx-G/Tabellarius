@@ -10,7 +10,7 @@ use tabellarius_types::limits::{
     INBOUND_ADDRESS_MAX_BYTES, INBOUND_BODY_WRITES_MAX, INBOUND_ENVELOPE_ID_MAX_BYTES,
     INBOUND_HELLO_MAX_BYTES, INBOUND_ORIGINAL_RECIPIENT_MAX_BYTES, INBOUND_RECEIVED_ID_MAX_BYTES,
     INBOUND_RECEIVED_LINES_MAX, INBOUND_RECIPIENTS_MAX, INBOUND_TARGETS_MAX,
-    SPAM_FINDINGS_RECORD_MAX_BYTES, TRACE_LINE_MAX_BYTES,
+    SMTP_MESSAGE_SIZE_MAX_BYTES, SPAM_FINDINGS_RECORD_MAX_BYTES, TRACE_LINE_MAX_BYTES,
 };
 use tabellarius_types::peer::OriginalClient;
 
@@ -136,7 +136,7 @@ async fn an_empty_body_is_kept_as_one() {
 
 /// The most an Operator may let a message have, and room for the headers the
 /// server puts above it.
-const LARGEST_BODY: u64 = 150_000_000 + 4_096;
+const LARGEST_BODY: u64 = SMTP_MESSAGE_SIZE_MAX_BYTES as u64 + 4_096;
 
 /// Zeros but for the number of each block, at its start: no two are the same.
 struct Pattern {
@@ -619,8 +619,19 @@ const SMALL_FS: &str = "TABELLARIUS_SMALL_FS";
 /// rather than being skipped; `CI` has the same effect.
 const REQUIRE_SMALL_FS: &str = "TABELLARIUS_REQUIRE_SMALL_FS";
 
+/// The size-capped file system, if there is one.
+pub(super) fn small_fs() -> Option<PathBuf> {
+    let small_fs = std::env::var_os(SMALL_FS);
+    if small_fs.is_none() {
+        let required = [REQUIRE_SMALL_FS, "CI"].map(std::env::var_os);
+        assert!(required == [None, None], "{SMALL_FS} is not set");
+        eprintln!("skipped: {SMALL_FS} is not set; scripts/check.sh runs this test");
+    }
+    small_fs.map(PathBuf::from)
+}
+
 /// Fills the file system of `directory`, then frees `left` bytes of it.
-fn fill(directory: &Path, left: u64) {
+pub(super) fn fill(directory: &Path, left: u64) {
     let mut file = std::fs::File::create(directory.join("filler")).expect("created");
     let block = vec![0_u8; 64 * 1024];
     let written = loop {
@@ -637,13 +648,10 @@ fn fill(directory: &Path, left: u64) {
 
 #[tokio::test]
 async fn a_full_disk_refuses_a_message_and_lets_the_others_end() {
-    let Some(small_fs) = std::env::var_os(SMALL_FS) else {
-        let required = [REQUIRE_SMALL_FS, "CI"].map(std::env::var_os);
-        assert!(required == [None, None], "{SMALL_FS} is not set");
-        eprintln!("skipped: {SMALL_FS} is not set; scripts/check.sh runs this test");
+    let Some(small_fs) = small_fs() else {
         return;
     };
-    let site = Site::under(Path::new(&small_fs), "full");
+    let site = Site::under(&small_fs, "full");
     let store = site.open().await;
     let before = for_two(&store, &[7; 100_000]).await;
     let rows = count_rows(&store).await;

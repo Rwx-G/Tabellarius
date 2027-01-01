@@ -90,6 +90,11 @@ pub enum LifecycleEvent {
     /// [`INBOUND_RECORD_RETENTION`](crate::limits::INBOUND_RECORD_RETENTION)
     /// passes (AD-8). The envelope and the body go at once.
     InboundRecordClosed,
+    /// The last recipient of a message that leaves ended, and the retention of
+    /// the Delivery history passes, which the Operator sets
+    /// ([`DELIVERY_HISTORY_RETENTION`](crate::limits::DELIVERY_HISTORY_RETENTION)
+    /// by default). The envelope and the body go at once.
+    OutboundMessageClosed,
     /// The index of the account is merged after its message is destroyed:
     /// [`SEARCH_MERGE_AFTER`](crate::limits::SEARCH_MERGE_AFTER) and
     /// [`SEARCH_UPKEEP_INTERVAL`](crate::limits::SEARCH_UPKEEP_INTERVAL) at

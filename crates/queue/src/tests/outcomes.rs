@@ -483,11 +483,33 @@ async fn a_prune_is_bounded_by_the_targets_it_deletes() {
 async fn closed_records_slow_no_search() {
     let site = Site::new("plans");
     let store = site.open().await;
-    let [reference] = QueueFamily::BLOB_REFERENCES else {
-        panic!("one column names a body");
+    let [inbound, outbound] = QueueFamily::BLOB_REFERENCES else {
+        panic!("two columns name a body");
     };
-    let [names_blob, named_blobs] = blob_reference_statements(reference);
-    let of_the_store = [("a body", &*names_blob), ("the bodies", &*named_blobs)];
+    let [names_blob, named_blobs] = blob_reference_statements(inbound);
+    let [names_outbound, named_outbound] = blob_reference_statements(outbound);
+    let searched = |filter: &str| {
+        format!(
+            "SELECT id FROM delivery_records WHERE {filter} (submitted_at, id) < (?1, ?2)
+             ORDER BY submitted_at DESC, id DESC LIMIT ?3"
+        )
+    };
+    let by_recipient = searched("recipient_key = ?4 AND");
+    let by_submitter = searched("origin = ?4 AND submitter = ?5 AND");
+    let by_time = searched("");
+    let others = [
+        ("a body", &*names_blob),
+        ("the bodies", &*named_blobs),
+        ("a body that leaves", &*names_outbound),
+        ("the bodies that leave", &*named_outbound),
+        ("the history of a recipient", &*by_recipient),
+        ("the history of a submitter", &*by_submitter),
+        ("the history", &*by_time),
+        (
+            "the history by status",
+            "SELECT count(*) FROM delivery_records WHERE status = ?1 AND status_at >= ?2",
+        ),
+    ];
     // What tells an open record, or a target that waits, from the others.
     let chosen = [
         (
@@ -500,8 +522,40 @@ async fn closed_records_slow_no_search() {
         (sql::PRUNE_TARGETS, "inbound_records_by_end (closed_at<?"),
         (&names_blob, "inbound_records_by_body (body=?)"),
         (&named_blobs, "INDEX inbound_records_by_body"),
+        (&names_outbound, "outbound_messages_by_body (body=?)"),
+        (&named_outbound, "INDEX outbound_messages_by_body"),
+        (sql::NEXT_DOMAIN, "outbound_recipients_by_domain (domain>?)"),
+        (sql::NEXT_DOMAIN, "outbound_recipients_by_domain (domain=?)"),
+        (
+            sql::IN_DOMAIN,
+            "outbound_recipients_by_domain (domain=? AND next_attempt_at>? AND next_attempt_at<?)",
+        ),
+        (
+            sql::DUE_RECIPIENTS,
+            "outbound_recipients_by_message (message=? AND domain=?)",
+        ),
+        (sql::COUNT_WAITING, "INDEX outbound_recipients_by_domain"),
+        (sql::EXPIRED, "outbound_messages_by_expiry (expires_at<?)"),
+        (
+            sql::MESSAGES_CLOSED_BEFORE,
+            "outbound_messages_by_end (closed_at<?)",
+        ),
+        (sql::PRUNE_MESSAGES, "outbound_messages_by_end (closed_at<?"),
+        (
+            &by_recipient,
+            "delivery_records_by_recipient (recipient_key=?",
+        ),
+        (
+            &by_submitter,
+            "delivery_records_by_submitter (origin=? AND submitter=?",
+        ),
+        (&by_time, "delivery_records_by_time ("),
+        (
+            others[7].1,
+            "delivery_records_by_status (status=? AND status_at>?)",
+        ),
     ];
-    for &(name, statement) in sql::ALL.iter().chain(&of_the_store) {
+    for &(name, statement) in sql::ALL.iter().chain(&others) {
         let explain = format!("EXPLAIN QUERY PLAN {statement}");
         let plan: Vec<String> = store
             .read(QUEUE, move |connection| {
@@ -519,9 +573,13 @@ async fn closed_records_slow_no_search() {
             .await
             .expect("explained");
         for step in &plan {
-            // The index of the bodies has the open records alone.
-            let reads_all =
-                step.starts_with("SCAN inbound_") && !step.contains("inbound_records_by_body");
+            // The indexes of the bodies have what is open alone, and so does
+            // the table of the recipients that wait.
+            let reads_all = ["inbound_", "outbound_", "delivery_"]
+                .iter()
+                .any(|table| step.starts_with(&format!("SCAN {table}")))
+                && !step.contains("_by_body")
+                && !step.starts_with("SCAN outbound_recipients");
             assert!(
                 !reads_all && !step.contains("TEMP B-TREE"),
                 "{name}: {plan:?}"

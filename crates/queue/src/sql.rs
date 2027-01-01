@@ -1,5 +1,6 @@
 //! The statements this crate runs, in one place so that a test can ask how
-//! SQLite finds the rows of each: none may slow as closed records add up.
+//! SQLite finds the rows of each: none may slow as closed records and messages
+//! add up.
 
 macro_rules! statements {
     ($($(#[$doc:meta])* $name:ident = $sql:expr;)*) => {
@@ -59,4 +60,110 @@ statements! {
     PRUNE_TARGETS = "DELETE FROM inbound_targets WHERE record IN
          (SELECT position FROM inbound_records WHERE (closed_at, position) <= (?1, ?2))";
     PRUNE_RECORDS = "DELETE FROM inbound_records WHERE (closed_at, position) <= (?1, ?2)";
+
+    ADD_MESSAGE = "INSERT INTO outbound_messages (position, id, origin, submitter, sender,
+                received_id, size, tls, submitted_at, expires_at, body, envelope)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?2, ?11)";
+    ADD_DELIVERY = "INSERT INTO delivery_records (id, message, origin, submitter, recipient,
+                recipient_key, submitted_at, status, status_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?7)";
+    ADD_WAITING_RECIPIENT = "INSERT INTO outbound_recipients (delivery, message, domain,
+                next_attempt_at, tries, parameters)
+         VALUES (?1, ?2, ?3, ?4, 0, ?5)";
+    ADD_WAITING_ACCOUNT = "INSERT INTO outbound_accounts (delivery, account) VALUES (?1, ?2)";
+
+    ADD_EVENT = "INSERT INTO delivery_events (delivery, number, kind, at, detail)
+         SELECT ?1, coalesce(max(number), 0) + 1, ?2, ?3, ?4
+         FROM delivery_events WHERE delivery = ?1";
+    SET_STATUS = "UPDATE delivery_records SET status = ?2, status_at = ?3 WHERE id = ?1";
+
+    /// The place of a message.
+    MESSAGE = "SELECT position FROM outbound_messages WHERE id = ?1";
+    /// Whether a message is open.
+    MESSAGE_IS_OPEN = "SELECT closed_at IS NULL FROM outbound_messages WHERE id = ?1";
+    /// The tries a waiting recipient of a message had, and when it expires.
+    TRIES = "SELECT tries, expires_at FROM outbound_recipients
+                CROSS JOIN outbound_messages ON position = message
+         WHERE delivery = ?1 AND id = ?2";
+    DEFER = "UPDATE outbound_recipients SET next_attempt_at = ?2, tries = ?3 WHERE delivery = ?1";
+    END_RECIPIENT = "DELETE FROM outbound_recipients WHERE delivery = ?1";
+    /// The message a recipient waits in.
+    WAITS_IN = "SELECT message FROM outbound_recipients WHERE delivery = ?1";
+    /// What the last event of a recipient says.
+    LAST_DETAIL = "SELECT detail FROM delivery_events WHERE delivery = ?1
+         ORDER BY number DESC LIMIT 1";
+
+    /// The local recipients of a message that wait for an account.
+    WAITING_FOR = "SELECT delivery FROM delivery_records CROSS JOIN outbound_accounts
+                ON delivery = id
+         WHERE message = ?1 AND account = ?2";
+    /// Whether every account of a local recipient has its outcome in a record,
+    /// and whether one is `?3`.
+    LOCAL_OUTCOME = "SELECT min(outcome) > 0, max(outcome = ?3)
+         FROM outbound_accounts CROSS JOIN inbound_targets
+                ON inbound_targets.account = outbound_accounts.account
+         WHERE delivery = ?1
+               AND record = (SELECT position FROM inbound_records WHERE id = ?2)";
+    END_ACCOUNTS = "DELETE FROM outbound_accounts WHERE delivery = ?1";
+    CLOSE_MESSAGE = "UPDATE outbound_messages SET closed_at = ?2, body = NULL, envelope = NULL
+         WHERE position = ?1 AND closed_at IS NULL
+               AND NOT EXISTS (SELECT 1 FROM outbound_recipients WHERE message = ?1)
+               AND NOT EXISTS (SELECT 1 FROM delivery_records CROSS JOIN outbound_accounts
+                                      ON delivery = delivery_records.id
+                               WHERE message = ?1)";
+
+    /// The first domain after another that a recipient waits for, and when the
+    /// first and the last one there are due.
+    NEXT_DOMAIN = "SELECT domain, next_attempt_at,
+                (SELECT max(next_attempt_at) FROM outbound_recipients AS others
+                 WHERE others.domain = first.domain)
+         FROM outbound_recipients AS first
+         WHERE domain > ?1 ORDER BY domain, next_attempt_at LIMIT 1";
+    /// The recipients of a domain that are due from one time to another: the
+    /// message, the tries, the expiry and the time.
+    IN_DOMAIN = "SELECT message, tries,
+                (SELECT expires_at FROM outbound_messages WHERE position = message),
+                next_attempt_at
+         FROM outbound_recipients WHERE domain = ?1 AND next_attempt_at BETWEEN ?2 AND ?3
+         ORDER BY next_attempt_at";
+    /// What an attempt needs of an open message.
+    MESSAGE_TO_SEND = "SELECT id, origin, submitter, sender, received_id, size, tls,
+                submitted_at, expires_at, envelope
+         FROM outbound_messages WHERE position = ?1 AND closed_at IS NULL";
+    /// The recipients of a message in a domain that are due at a time, those
+    /// due after a later one included: no pause is that long.
+    DUE_RECIPIENTS = "SELECT delivery, tries, recipient, parameters FROM outbound_recipients
+                CROSS JOIN delivery_records ON id = delivery
+         WHERE outbound_recipients.message = ?1 AND domain = ?2
+               AND NOT (?3 < next_attempt_at AND next_attempt_at <= ?4)";
+    /// How many recipients wait, and how many of them are due, as above.
+    COUNT_WAITING = "SELECT count(*), count(*) FILTER
+                (WHERE NOT (?1 < next_attempt_at AND next_attempt_at <= ?2))
+         FROM outbound_recipients";
+    /// The waiting recipients of the messages that expired.
+    EXPIRED = "SELECT delivery, message, domain, id
+         FROM outbound_messages INDEXED BY outbound_messages_by_expiry
+                CROSS JOIN outbound_recipients ON message = position
+         WHERE closed_at IS NULL AND expires_at <= ?1 ORDER BY expires_at";
+
+    /// A row for each event of a Delivery record.
+    DELIVERY = "SELECT outbound_messages.id, delivery_records.origin, delivery_records.submitter,
+                recipient, delivery_records.submitted_at, status, status_at, kind, at, detail
+         FROM delivery_records JOIN delivery_events ON delivery = delivery_records.id
+                LEFT JOIN outbound_messages ON position = message
+         WHERE delivery_records.id = ?1 ORDER BY number";
+
+    /// The messages closed before a time, in the order they closed, each with
+    /// the number of its events, counted as its row is read.
+    MESSAGES_CLOSED_BEFORE = "SELECT closed_at, position,
+                (SELECT count(*) FROM delivery_records CROSS JOIN delivery_events
+                        ON delivery = delivery_records.id
+                 WHERE message = position)
+         FROM outbound_messages WHERE closed_at < ?1 ORDER BY closed_at, position LIMIT ?2";
+    PRUNE_EVENTS = "DELETE FROM delivery_events WHERE delivery IN
+         (SELECT id FROM delivery_records WHERE message IN
+             (SELECT position FROM outbound_messages WHERE (closed_at, position) <= (?1, ?2)))";
+    PRUNE_DELIVERIES = "DELETE FROM delivery_records WHERE message IN
+         (SELECT position FROM outbound_messages WHERE (closed_at, position) <= (?1, ?2))";
+    PRUNE_MESSAGES = "DELETE FROM outbound_messages WHERE (closed_at, position) <= (?1, ?2)";
 }

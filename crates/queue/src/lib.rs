@@ -1,6 +1,8 @@
 //! The messages in transit of Tabellarius (layer L2, AD-8), in `queue.db`
-//! and `queue/blobs/`, under the server DEK: so far the inbound messages that
-//! lead to several accounts.
+//! and `queue/blobs/`, under the server DEK: the inbound messages that lead to
+//! several accounts, and those that leave.
+//!
+//! # A message for several accounts
 //!
 //! Such a message takes a commit in the database of each account, and its
 //! sender gets one reply. [`accept`] makes the message durable in between, as
@@ -43,25 +45,51 @@
 //!   the message was acknowledged.
 //! - [`accept`] runs in a task that the end of the SMTP session does not stop.
 //!
+//! # A message that leaves
+//!
+//! [`submit`] makes it durable in one commit: the message with its body, and a
+//! Delivery record for each recipient. The local recipients of a message have
+//! their copies from an inbound record of the same commit, with the same id and
+//! the same body.
+//!
+//! - An external recipient waits until an attempt ends it. [`Outbound`] says who
+//!   is due, gives each to one attempt at a time ([`Claim`]) and commits what
+//!   that gave. It is tried again at growing pauses until its message expires.
+//! - A local one ends in the commit of the last outcome of its accounts.
+//! - The commit that ends the last recipient closes the message, which loses
+//!   its envelope and its body there. The file of the body stays for as long as
+//!   the message or the inbound record names it.
+//! - What remains is the Delivery history: [`delivery_record`] reads what
+//!   happened to one recipient, and [`prune_history`] deletes what is older than
+//!   the Operator wants it.
+//!
+//! Nothing here speaks SMTP, and nothing here checks who may send what.
+//!
 //! # What a record costs
 //!
-//! Only acceptance grows storage ([`StorageEffect`](tabellarius_store::StorageEffect)):
-//! outcomes and pruning are declared not to, for the reserve of free disk
-//! space that will refuse the first and let the others pass (FR-64). Nothing
+//! Only acceptance and submission grow storage
+//! ([`StorageEffect`](tabellarius_store::StorageEffect)): outcomes, the results
+//! of attempts, expiry and pruning are declared not to, for the reserve of free disk
+//! space that will refuse the first two and let the others pass (FR-64). Nothing
 //! refuses yet: on a full disk, each write goes as far as it finds room.
 //!
-//! Nothing here is read when the server starts, and the open records are
-//! found by an index, so the closed ones slow neither.
+//! Nothing here is read when the server starts, and what is open or due is
+//! found by an index, so what is closed slows neither.
 
 #![forbid(unsafe_code)]
 
+mod claims;
 mod inbound;
 mod message;
 mod ops;
+mod outbound;
+mod outbound_message;
+mod outbound_ops;
 mod sql;
 #[cfg(test)]
 mod tests;
 
+pub use claims::{Claim, ClaimedRecipient, Outbound, WaitingRecipients};
 pub use inbound::{
     InboundMessage, InboundRecord, OpenRecord, QueueError, RecordState, RecordedTarget, Waiting,
     accept, count_open, delete_released_body, open_records, outcome_op, prune, read_body, record,
@@ -69,9 +97,16 @@ pub use inbound::{
 };
 pub use message::{
     DropReason, Envelope, EnvelopeError, Findings, InboundId, InvalidMessage, Notify,
-    OriginalRecipient, Outcome, Recipient, Returned, Target, UnknownOutcome,
+    OriginalRecipient, OutboundId, Outcome, Recipient, Returned, Target, UnknownOutcome,
 };
 pub use ops::{
     AcceptInbound, OutcomeRefused, Position, PruneInbound, QueueFamily, QueueOp, QueueOpError,
     SetInboundOutcome,
 };
+pub use outbound::{delivery_record, prune_history, read_outbound_body, submit};
+pub use outbound_message::{
+    Answer, AnsweredCommand, AttemptResult, DamagedRow, DeliveryEvent, DeliveryRecord,
+    DeliveryStatus, EnhancedCode, EventDetail, OutboundEnvelope, OutboundMessage,
+    OutboundRecipient, OwnCause, Reply, Route, Source, TlsRequirement,
+};
+pub use outbound_ops::{ExpireOutbound, FinishAttempt, PruneOutbound, SubmitOutbound};

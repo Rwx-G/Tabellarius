@@ -3,6 +3,7 @@
 
 mod accept;
 mod bodies;
+mod outbound;
 mod outcomes;
 
 use std::io::Cursor;
@@ -53,6 +54,10 @@ impl Site {
     }
 
     async fn open(&self) -> Store {
+        self.open_at(Arc::new(ManualClock::new(AT))).await
+    }
+
+    async fn open_at(&self, clock: Arc<ManualClock>) -> Store {
         let registry = Registry::builder()
             .family::<KeyringFamily>()
             .family::<SequenceFamily>()
@@ -66,7 +71,7 @@ impl Site {
             test_master_keys(&self.0.join("credentials")).expect("KEK"),
             Arc::new(registry),
             Arc::new(handlers.build().expect("handlers")),
-            Arc::new(ManualClock::new(AT)),
+            clock,
         )
         .await
         .expect("opened")

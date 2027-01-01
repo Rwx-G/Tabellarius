@@ -18,41 +18,64 @@ use tabellarius_types::limits::{
 };
 use tabellarius_types::peer::OriginalClient;
 
-/// The id of an inbound record: that of its body, drawn at random when the
-/// body was written, so it is known before the record commits and never
-/// comes back.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct InboundId(QueueBlobId);
+/// Declares the id of a message that is known by its body.
+macro_rules! id_of_body {
+    ($(#[$doc:meta])* $name:ident) => {
+        $(#[$doc])*
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        #[serde(transparent)]
+        pub struct $name(QueueBlobId);
 
-impl InboundId {
-    pub(crate) const fn of_body(body: QueueBlobId) -> Self {
-        Self(body)
-    }
+        impl $name {
+            pub(crate) const fn of_body(body: QueueBlobId) -> Self {
+                Self(body)
+            }
 
-    /// The blob that holds the body while the record is open.
-    pub(crate) const fn body(self) -> QueueBlobId {
-        self.0
-    }
+            /// The blob that holds the body while the message is open.
+            pub(crate) const fn body(self) -> QueueBlobId {
+                self.0
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.0.fmt(formatter)
+            }
+        }
+
+        impl fmt::Debug for $name {
+            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(formatter, concat!(stringify!($name), "({})"), self)
+            }
+        }
+
+        impl FromStr for $name {
+            type Err = Id256Error;
+
+            fn from_str(text: &str) -> Result<Self, Self::Err> {
+                text.parse().map(Self)
+            }
+        }
+    };
 }
 
-impl fmt::Display for InboundId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(formatter)
-    }
+id_of_body! {
+    /// The id of an inbound record: that of its body, drawn at random when the
+    /// body was written, so it is known before the record commits and never
+    /// comes back.
+    InboundId
 }
 
-impl fmt::Debug for InboundId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "InboundId({self})")
-    }
+id_of_body! {
+    /// The id of a message that leaves: that of its body, like [`InboundId`].
+    OutboundId
 }
 
-impl FromStr for InboundId {
-    type Err = Id256Error;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        text.parse().map(Self)
+impl OutboundId {
+    /// The inbound record its local recipients have their copies from, if it
+    /// has any: it was added in the same commit and shares the body.
+    pub const fn inbound(self) -> InboundId {
+        InboundId(self.0)
     }
 }
 
@@ -296,6 +319,17 @@ pub enum InvalidMessage {
         /// How many.
         count: usize,
     },
+    /// It leaves for nobody.
+    #[error("a message that leaves needs a recipient")]
+    NoRecipient,
+    /// A recipient has no address two of them can be compared by
+    /// ([`AddressKey`](tabellarius_types::address_key::AddressKey)), such as
+    /// one at an address literal.
+    #[error("recipient {place} of a message that leaves has no usable address")]
+    Unroutable {
+        /// Its place among the recipients, from 0.
+        place: usize,
+    },
     /// A value is longer than a record may hold.
     #[error("the {field} has {bytes} bytes, and at most {limit}")]
     TooLong {
@@ -342,12 +376,17 @@ pub enum EnvelopeError {
     Codec(#[from] CodecError),
 }
 
+/// `value` as a row holds it, behind the version of its form.
+pub(crate) fn versioned(version: u8, value: &impl Serialize) -> Result<Vec<u8>, CodecError> {
+    let mut row = vec![version];
+    row.extend(encode_payload(value)?);
+    Ok(row)
+}
+
 impl Envelope {
     /// The envelope and what goes with it, as a row holds them.
     pub(crate) fn to_row(&self, findings: &Findings) -> Result<Vec<u8>, CodecError> {
-        let mut row = vec![ENVELOPE_VERSION];
-        row.extend(encode_payload(&(self, findings))?);
-        Ok(row)
+        versioned(ENVELOPE_VERSION, &(self, findings))
     }
 
     /// What a row holds as `row`.
@@ -393,21 +432,19 @@ impl Envelope {
             length(&self.id),
             INBOUND_ENVELOPE_ID_MAX_BYTES,
         )?;
-        for recipient in &self.recipients {
-            bounded(
-                "recipient",
-                recipient.address.len(),
-                INBOUND_ADDRESS_MAX_BYTES,
-            )?;
-            if let Some(original) = &recipient.original {
-                bounded(
-                    "original recipient",
-                    original.kind.len() + original.address.len(),
-                    INBOUND_ORIGINAL_RECIPIENT_MAX_BYTES,
-                )?;
-            }
-        }
-        Ok(())
+        self.recipients.iter().try_for_each(Recipient::check)
+    }
+}
+
+impl Recipient {
+    fn check(&self) -> Result<(), InvalidMessage> {
+        bounded("recipient", self.address.len(), INBOUND_ADDRESS_MAX_BYTES)?;
+        let original = self.original.as_ref();
+        bounded(
+            "original recipient",
+            original.map_or(0, |original| original.kind.len() + original.address.len()),
+            INBOUND_ORIGINAL_RECIPIENT_MAX_BYTES,
+        )
     }
 }
 
