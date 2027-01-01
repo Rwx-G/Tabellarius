@@ -2,7 +2,7 @@
 title: 'Story 5.4b: Deliver queued mail to remote servers with retries'
 type: 'feature'
 created: '2026-12-31'
-status: 'ready-for-dev'
+status: done
 baseline_commit: 'c4bf4a1e'
 route: 'dispatch'
 review_loop_iteration: 0
@@ -82,15 +82,15 @@ context:
 ## Tasks & Acceptance
 
 **Execution:**
-- [ ] `crates/types` -- limits; `MEMORY_BUDGET` line for idle connections and the pauses of domains, a measured bound for transactions under way; `Egress` entry `mail-delivery`
-- [ ] `crates/queue` -- the journal table of attempts, its lifecycle entry and its pruning; our own causes; counts for the gauges, waiting and due, without reading every row
-- [ ] `crates/tls` -- how the certificate is checked becomes an argument: by authorities, or not at all, signature of the handshake included; version and group of a session
-- [ ] `crates/smtp` -- client session over any stream; route; transport decision; release; worker
-- [ ] `crates/tabellarius` -- wiring, drain, metrics: queue sizes, recipients by outcome, attempts by transport, failures by kind, open connections
-- [ ] tests -- each row of the matrix against scripted peers; each command answered by 4xx, 5xx, 421, garbage, silence and a close; fairness; reuse never across transport decisions; panic; failed commit after 250; memory
-- [ ] `fuzz` -- target `smtp_client`: any bytes of a peer, cut anywhere
-- [ ] `tests/e2e` -- a network of documentation addresses with the peer MTA; `run.sh mail`: TLS and plaintext delivery, a refused and a deferred recipient, a kill during deliveries
-- [ ] spine AD-13 and AD-30, `docs/security/threat-model.md`, `docs/testing.md`, `CHANGELOG.md`
+- [x] `crates/types` -- limits; `MEMORY_BUDGET` line for idle connections and the pauses of domains, a measured bound for transactions under way; `Egress` entry `mail-delivery`
+- [x] `crates/queue` -- the journal table of attempts, its lifecycle entry and its pruning; our own causes; counts for the gauges, waiting and due, without reading every row
+- [x] `crates/tls` -- how the certificate is checked becomes an argument: by authorities, or not at all, signature of the handshake included; version and group of a session
+- [x] `crates/smtp` -- client session over any stream; route; transport decision; release; worker
+- [x] `crates/tabellarius` -- wiring, drain, metrics: queue sizes, recipients by outcome, attempts by transport, failures by kind, open connections
+- [x] tests -- each row of the matrix against scripted peers; each command answered by 4xx, 5xx, 421, garbage, silence and a close; fairness; reuse never across transport decisions; panic; failed commit after 250; memory
+- [x] `fuzz` -- target `smtp_client`: any bytes of a peer, cut anywhere
+- [x] `tests/e2e` -- a network of documentation addresses with the peer MTA; `run.sh mail`: TLS and plaintext delivery, a refused and a deferred recipient, a kill during deliveries
+- [x] spine AD-13 and AD-30, `docs/security/threat-model.md`, `docs/testing.md`, `CHANGELOG.md`
 
 **Acceptance Criteria:**
 - Given a kill at any point of deliveries, when the server restarts, then each recipient reaches a final state, and one whose result was committed is not sent to again
@@ -99,9 +99,61 @@ context:
 
 ## Implementation Notes
 
+**Choices**
+
+- `smtp::outbound` has a file for each part: `route` (the servers and their addresses), `transport` (the one decision), `session` (the dialogue over any stream), `release` (what leaves of a claim), `connections` (places, idle connections, domains that wait for a place), `attempt` (one claim) and `mod` (the worker). The network is a trait, so the tests have a DNS and servers of their own; `Internet` is the real one.
+- A domain that found a server full waits until a place of that server is given back, and only as many domains are called as there are places. Thousands of domains behind one provider would otherwise claim their mail to find it full again.
+- Commands go in parts of 16 KiB, each followed by its replies. All at once, a server that cannot get rid of its replies and this one wait for each other.
+- A connection that ended while it waited is no try: the message goes over a new one, to the same address first.
+- A name in a greeting or an `EHLO` reply ends a message only when the message may go in plaintext: otherwise whoever stands between could end it. Our name or an address of this host in the DNS still does.
+- An attempt that dialed nothing says nothing of the servers: a DNS that does not answer leaves no domain alone for a while, and each message has its own retry.
+- A message is refused for good only when each server of the domain is known, and was asked or cannot be. A server asked over one address family counts as asked.
+- A text with a CR or an LF alone is refused for good (`OwnCause::LineEnds`).
+- The server is its own host when an address of the MX can be bound here. Where the host lets any address be bound, only the name and the greeting tell.
+- The results of a transaction are committed before the next one on the same connection, `RSET` included. A commit that fails ends the connection and is made again, at growing pauses.
+- The rows of the attempts go to the journal of the store, which commits them within a second or so. `AttemptSweep` deletes those whose record is gone, a part of the table at each round of the maintenance.
+- Our own causes are more than the four of the spec, since the matrix needs them apart: `OwnCause` has them.
+- One attempt looks at the addresses of 16 servers of a domain at most, those of the best preference first: who has the domain chooses how many it names.
+
+**Memory**
+
+- An attempt in the worst case holds 289 kB, its commit included: 100 recipients with the longest addresses and `ORCPT`, put off by one server with replies of the longest length, then each refused by another one in its own words. When the second server takes them all it is 224 kB. All the attempts wait for the same commit in the measure. `OUTBOUND_TRANSACTION_BYTES` reserves 360 KiB, a quarter more, and each has 32 KiB of the spool.
+- A reply is held once, however many recipients it is for (`Arc<Reply>` in `queue`, stored as before), and the message borrows its envelope from the claim.
+- The rows of the attempts take 512 KiB at most while they wait for the journal (`OUTBOUND_ATTEMPT_ROWS_BYTES`). An attempt that finds no room has the journal written and keeps its place, for a minute at most; its rows are then given up, with an error in the log.
+- The largest value of `smtp.inbound.max_message_size` goes from 140 to 128 MB, decided for this story and 5.3 together. The default stays 50 MB.
+
+**Limits**
+
+- Nothing queues mail for another server before submission (5.3), so the tests put it in the queue themselves, the end-to-end one included.
+- Anybody between the two servers can take the offer of TLS away or show a certificate of their own, until 5.6b and 5.7b.
+- A switch that is turned off stops the next claims: an attempt under way ends.
+
 ## Spec Change Log
 
 ## Review Triage Log
+
+2027-01-01, two independent reviews (R: reliability, S: security). All are fixed, each with a test. E is what the first end-to-end run showed.
+
+| # | Finding | What is done |
+|---|---|---|
+| R1 | A refusal of `MAIL` was forgotten when the connection ended after it | The refusal holds for every recipient, the connection is broken |
+| R2 | A recipient put off at `RCPT` had no other server once another one was accepted | It goes to the next server; only what fails after `RCPT` ends the attempt for it |
+| R3 | Many domains that wait for one server stopped all the others | Past the limit a domain is left alone for a while, and nothing stops |
+| R4, S1 | The id of a reply was not bounded, and the measure missed the commit | Cut where it is read, asserted by the fuzz target; replies are shared, rows have a room of their own, and the measure holds the commit up |
+| R5 | A server with an underscore in its name had no mail, and records that cannot be read ended the message | `DomainName::parse_exchanger`; unreadable records defer |
+| R6 | The kill loop did not see a second copy made after the commit | After each kill it reads what is delivered, and none of that may come again |
+| R7 | The end of an attempt was final with servers that were not asked, or addresses not known | See the choices. The DNS says which addresses it has and whether it said all of them (`HostAddresses`) |
+| R8 | An expiry was counted and logged as a delay, or not at all | Counted and logged as `expired`, those the maintenance ends included |
+| R9 | A session over a connection that was there was not counted | Counted at the first transaction of each connection |
+| R10 | An attempt that dialed nothing ended the pause of its domain | It leaves the pause as it is |
+| R11 | No test had a stop wait for a last reply | One has: one try, delivered |
+| S2 | After a failed handshake another server could have the message in plaintext | None can, for the rest of the attempt |
+| S3 | `unreachable` let ranges through that `is_public` refuses | One list; `is_public` adds the documentation ranges alone |
+| S4 | A quoted local part could end early | A quote that is not escaped, or a last backslash alone, is refused |
+| S5 | A text with a CR or an LF alone left | See the choices |
+| S6 | A name in a greeting ended a message that requires TLS | See the choices |
+| E1 | End-to-end run: after a restart the mail of each domain stood still for five minutes. The worker asked the DNS before the resolver had read its nameservers, which put the messages off and the domain with them | The worker claims nothing before the first check of the DNS ended (`Network::ready`), as the reputation services do |
+| S7 | No test had a good certificate of an authority, nor one for another name | Both are there, for TLS 1.2 and 1.3 |
 
 ## Design Notes
 

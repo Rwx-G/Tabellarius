@@ -98,6 +98,19 @@ Not protected: root on the running host, who can have systemd decrypt the creden
 - **Who decides.** The command makes the checks, since the unit forbids the server to read the state of the clock, and the server never probes port 25 by itself. The server judges the report, and refuses one about another mail host or other addresses. Whoever may use the administration socket could override every check, so a false report gains nothing. The state is the setting `outbound.sending`: no other command turns it on, each change is in the audit log as one that weakens security, and a value the server does not know lets nothing leave.
 - **IPv6.** The server looks up the reverse DNS of its own IPv6 address every hour. Who controls these answers can keep mail to IPv4, or have it leave from an address that receivers judge badly. No answer changes nothing, and a Preflight that finds the reverse DNS wrong takes the address back at once.
 
+## Mail to other servers
+
+The server connects to the mail servers of the recipients. The attacker controls the DNS of a domain, its mail server, or the network between them.
+
+- **Where it connects.** Port 25 of the addresses the DNS gives, never one of a private or otherwise special range, nor one of IPv6 that a translator or a relay sends on to an IPv4 address (`reach::unreachable`), so a domain cannot have the server talk to its own network. One attempt looks at a bounded number of servers, addresses and sessions, whatever a domain names.
+- **What a server can do to the others.** Little: a domain has a few of the attempts at once, and a server a few of the connections. Each step has a time limit, and so has a whole attempt, whatever the server answers meanwhile. Replies are read up to a bounded length, and kept without control characters, cut.
+- **TLS.** It is used wherever it is offered, with any certificate, and the signature of the handshake is not checked. That hides the mail from who listens, and not from who stands between the servers: they can take the offer of TLS away or give a certificate of their own. Checking would only turn this mail to plaintext, since nothing says yet which servers must be checked. What a server sends before the handshake closes the connection, and a handshake that fails never leads to plaintext in the same attempt, with no server of the domain. A message that requires TLS never leaves without it.
+- **Messages in a message.** A text with a CR or an LF alone is refused before it leaves, for some servers see the end of a message in what others take for its text. An address that could end its command early is never written.
+- **Who says that it is us.** Whoever stands between can have a server call itself by the name of this one. That ends a message at once only when it may go in plaintext, and is thus in their hands anyway. Otherwise it is tried again.
+- **Twice rather than never.** A crash between the answer of the server and the commit has the message sent again. While the process lives, no answer is forgotten: a result that cannot be committed is written again until it is.
+- **What is disclosed.** The server of a recipient sees the envelope, the message, and the address and name of this one. The nameservers see the domain. The metrics hold no address, domain or reply, and the log none either: it has the ids, the outcome and the code. The Delivery history has the rest, encrypted as all of `queue.db`.
+- **Limits.** Mail is not signed yet, and no policy of the receiving domain (DANE, MTA-STS) is applied.
+
 ## Administration socket
 
 `tabellarius serve` answers the administration API on a Unix socket, `admin.sock` in its runtime directory, and nowhere else. The attacker is another local user of the host.

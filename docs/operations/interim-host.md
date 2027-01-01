@@ -130,7 +130,7 @@ Shortly after each start it also says `the pictures of messages are looked at in
 
 ### Mail that leaves
 
-Nothing may leave a new server, nor one that was upgraded to this version. This version does not send mail yet: what follows prepares the host for the one that does.
+Nothing may leave a new server, nor one that was upgraded to this version, until this is done. Once it is on, the server needs to reach port 25 of any host: a firewall that holds outgoing connections back has to let these through.
 
 `tabellarius admin outbound enable --reason "..."` makes the checks of `tabellarius preflight` again, shows them, and turns outbound mail on when they pass. It takes the same options: give it the `--address` and `--blocklist` you gave above. It is run as root or as the service user.
 
