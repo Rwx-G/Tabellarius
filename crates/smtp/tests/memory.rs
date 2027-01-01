@@ -291,6 +291,11 @@ async fn silent_checks(scratch: &Scratch) -> ClientChecks {
 /// brings.
 async fn measure_client_checks(scratch: &Scratch) -> [u64; 2] {
     const WARM_UP: usize = 8;
+    // Within it, each question is sent a second time. What a check holds grows
+    // no more then.
+    const SENT_TWICE: Duration = Duration::from_millis(900);
+    // One that waits for its turns sends nothing.
+    const BEGUN: Duration = Duration::from_millis(300);
     let checks = silent_checks(scratch).await;
     let begin = |number: usize| {
         // Each of a network of its own. Those of IPv4 have every list, and leave
@@ -307,19 +312,19 @@ async fn measure_client_checks(scratch: &Scratch) -> [u64; 2] {
     };
     let mut open = Vec::with_capacity(SMTP_CONNECTIONS_MAX);
     let mut measured = [0; 2];
-    // Those before have their turns still, for three seconds.
+    // They have their turns for three seconds, past the end of this. What they
+    // send a second time would count as of those that are measured.
     open.extend((0..WARM_UP).map(begin));
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    for (held, upto) in measured
-        .iter_mut()
-        .zip([CLIENT_CHECKS_AT_ONCE, 4 * CLIENT_CHECKS_AT_ONCE])
-    {
+    tokio::time::sleep(SENT_TWICE).await;
+    for (held, (upto, time)) in measured.iter_mut().zip([
+        (CLIENT_CHECKS_AT_ONCE, SENT_TWICE),
+        (4 * CLIENT_CHECKS_AT_ONCE, BEGUN),
+    ]) {
         let before = private_memory();
         let more = open.len()..upto;
         let count = more.len() as u64;
         open.extend(more.map(begin));
-        // With the second sending of each question.
-        tokio::time::sleep(Duration::from_millis(900)).await;
+        tokio::time::sleep(time).await;
         *held = private_memory().saturating_sub(before) / count;
     }
     // None has an answer that ends it.

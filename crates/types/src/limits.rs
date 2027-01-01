@@ -4133,8 +4133,9 @@ const _: () = assert!(CLIENT_NAMES_PER_NETWORK * 8 <= CLIENT_CHECKS_AT_ONCE);
 
 /// The memory the lookups about one client may hold while all of them are under
 /// way: one in each service about its address, and those of its names.
-/// `crates/smtp/tests/memory.rs` measures it.
-pub const CLIENT_CHECK_BYTES: u64 = 224 * KIB;
+/// `crates/smtp/tests/memory.rs` measures it: up to 224 KiB, by how the allocator
+/// lays it out.
+pub const CLIENT_CHECK_BYTES: u64 = 232 * KIB;
 
 /// [`CLIENT_CHECK_BYTES`] of all the clients asked about at once, taken from
 /// [`INBOUND_RECORDINGS_BYTES`] and [`MOKA_CACHES_BYTES`]. No line of
