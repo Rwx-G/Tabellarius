@@ -23,13 +23,14 @@ mod peers;
 #[expect(dead_code, reason = "the tests of the server use the rest")]
 mod scratch;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -53,6 +54,8 @@ use tokio_util::sync::CancellationToken;
 const CHILD: &str = "TABELLARIUS_OUTBOUND_DURABILITY_CHILD";
 /// Where the mail server of the parent listens.
 const SERVER: &str = "TABELLARIUS_OUTBOUND_DURABILITY_SERVER";
+/// Where the draws of a child process begin, which no other one of the run has.
+const CHILD_SEED: &str = "TABELLARIUS_OUTBOUND_DURABILITY_CHILD_SEED";
 /// The number of forced kills, as for the loop of `store`.
 const KILLS: &str = "TABELLARIUS_KILLS";
 const DEFAULT_KILLS: u64 = 20;
@@ -89,11 +92,13 @@ fn text(seed: u64) -> String {
     format!("Seed: {seed}\r\n\r\n{}", lines.collect::<String>())
 }
 
-/// How many times each message was received whole, by seed.
-type Received = Arc<Mutex<BTreeMap<u64, usize>>>;
+/// The processes each message was received whole from, by seed. A process is
+/// named by how many were killed before it.
+type Received = Arc<Mutex<BTreeMap<u64, Vec<u64>>>>;
 
-/// Takes the mail of one connection, and counts a message before its reply.
-async fn take(stream: TcpStream, received: Received) -> io::Result<()> {
+/// Takes the mail of one connection of `process`, and notes a message before its
+/// reply.
+async fn take(stream: TcpStream, process: u64, received: Received) -> io::Result<()> {
     let mut stream = BufReader::new(stream);
     stream.write_all(b"220 mx ESMTP\r\n").await?;
     loop {
@@ -126,8 +131,8 @@ async fn take(stream: TcpStream, received: Received) -> io::Result<()> {
         let seed = seed.parse().expect("a seed");
         assert!(sent == text(seed), "message {seed} is not as it was queued");
         {
-            let mut counts = received.lock().unwrap_or_else(PoisonError::into_inner);
-            *counts.entry(seed).or_default() += 1;
+            let mut received = received.lock().unwrap_or_else(PoisonError::into_inner);
+            received.entry(seed).or_default().push(process);
         }
         stream.write_all(b"250 ok\r\n").await?;
     }
@@ -232,7 +237,10 @@ async fn delivered(store: &Store) -> Vec<u64> {
         let (seed, _) = to.split_once('@').expect("an address");
         seed.parse().expect("a seed")
     });
-    seeds.collect()
+    let seeds: Vec<u64> = seeds.collect();
+    let distinct: BTreeSet<_> = seeds.iter().collect();
+    assert_eq!(distinct.len(), seeds.len(), "a message was queued twice");
+    seeds
 }
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -253,7 +261,7 @@ fn child_process() {
     let server = server.parse().expect("an address");
     let file = OpenOptions::new().append(true).open(side_channel(&root));
     let mut queued = file.expect("side channel");
-    let mut seeds = Rng(SystemClock.now_unix_ms().cast_unsigned() ^ u64::from(std::process::id()));
+    let mut seeds = Rng(number(CHILD_SEED).expect("set by the parent"));
     runtime().block_on(async {
         let store = open(&root).await;
         let outbound = Arc::new(Outbound::new(Arc::new(SystemClock)));
@@ -301,8 +309,8 @@ fn outbound_mail_survives_forced_kills() {
     File::create(side_channel(root)).expect("side channel");
     let received = Received::default();
     let count = |received: &Received| -> usize {
-        let counts = received.lock().unwrap_or_else(PoisonError::into_inner);
-        counts.values().sum()
+        let received = received.lock().unwrap_or_else(PoisonError::into_inner);
+        received.values().map(Vec::len).sum()
     };
 
     let mut settled: BTreeMap<u64, usize> = BTreeMap::new();
@@ -310,19 +318,25 @@ fn outbound_mail_survives_forced_kills() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await;
         let listener = listener.expect("bound");
         let server = listener.local_addr().expect("an address");
-        let taken = Arc::clone(&received);
+        let process = Arc::new(AtomicU64::new(0));
+        let (from, taken) = (Arc::clone(&process), Arc::clone(&received));
         tokio::spawn(async move {
             loop {
                 let (stream, _) = listener.accept().await.expect("accepted");
-                tokio::spawn(take(stream, Arc::clone(&taken)));
+                let from = from.load(Ordering::Relaxed);
+                tokio::spawn(take(stream, from, Arc::clone(&taken)));
             }
         });
+        let holders = Arc::strong_count(&received);
         for kill in 0..kills {
             let before = count(&received);
             let mut child = Command::new(std::env::current_exe().expect("this binary"))
                 .args(["--exact", "child_process", "--nocapture"])
                 .env(CHILD, root)
                 .env(SERVER, server.to_string())
+                // Each draw moves the generator by a step that is huge beside
+                // the number of kills: those of two children never meet.
+                .env(CHILD_SEED, seed.wrapping_add(kill).to_string())
                 .stdout(Stdio::null())
                 .spawn()
                 .expect("started");
@@ -342,13 +356,28 @@ fn outbound_mail_survives_forced_kills() {
             let status = child.wait().expect("ended");
             assert_eq!(status.signal(), Some(9), "child {kill}: {status}");
             drop_cut_line(&side_channel(root));
+            // What it sent may still be in the sockets: read after the next
+            // child delivered the same message, it would count as a receipt
+            // past the commit. A connection that is not accepted yet had no
+            // greeting, so it has no message.
+            let taken = async {
+                while Arc::strong_count(&received) > holders {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            let taken = tokio::time::timeout(PATIENCE, taken).await;
+            taken.expect("what a child sent is read in time");
+            process.store(kill + 1, Ordering::Relaxed);
             let store = open(root).await;
             for seed in delivered(&store).await {
-                let counts = received.lock().unwrap_or_else(PoisonError::into_inner);
-                let times = counts.get(&seed).copied().unwrap_or_default();
+                let received = received.lock().unwrap_or_else(PoisonError::into_inner);
+                let from = received.get(&seed).map_or(&[][..], Vec::as_slice);
                 // What the first look after its commit found.
-                let then = *settled.entry(seed).or_insert(times);
-                assert!(0 < then && then == times, "message {seed} came again");
+                let then = *settled.entry(seed).or_insert(from.len());
+                assert!(
+                    0 < then && then == from.len(),
+                    "message {seed} came again: from {from:?}, {then} by its commit"
+                );
             }
             let store = Arc::into_inner(store).expect("no other holds it");
             store.close().await.expect("closed");
@@ -374,7 +403,7 @@ fn outbound_mail_survives_forced_kills() {
         worker.await.expect("no panic");
     });
 
-    let counts = received.lock().unwrap_or_else(PoisonError::into_inner);
+    let received = received.lock().unwrap_or_else(PoisonError::into_inner);
     let queued = std::fs::read_to_string(side_channel(root)).expect("read");
     let queued: Vec<u64> = queued
         .lines()
@@ -382,17 +411,21 @@ fn outbound_mail_survives_forced_kills() {
         .collect();
     assert!(queued.len() as u64 >= kills, "nothing was tested");
     for seed in &queued {
-        assert!(counts.contains_key(seed), "message {seed} is lost");
+        assert!(received.contains_key(seed), "message {seed} is lost");
     }
     assert!(!settled.is_empty(), "nothing was delivered before a kill");
     for (seed, times) in &settled {
-        assert_eq!(counts.get(seed), Some(times), "message {seed} came again");
+        let from = &received[seed];
+        assert_eq!(from.len(), *times, "message {seed} came again: {from:?}");
+    }
+    for (seed, from) in received.iter() {
+        // Only a kill has a message sent again.
+        let distinct: BTreeSet<_> = from.iter().collect();
+        assert_eq!(distinct.len(), from.len(), "message {seed}: {from:?}");
     }
     // A kill has at most the transactions under way then made again.
-    let again: usize = counts.values().map(|times| times - 1).sum();
+    let again: usize = received.values().map(|from| from.len() - 1).sum();
     let most = kills as usize * tabellarius_types::limits::OUTBOUND_TRANSACTIONS_MAX;
-    println!("{} messages, {again} received again", counts.len());
+    println!("{} messages, {again} received again", received.len());
     assert!(again <= most, "{again} messages came again");
-    let worst = counts.values().max().copied().unwrap_or_default();
-    assert!(worst as u64 <= 1 + kills, "one came {worst} times");
 }
