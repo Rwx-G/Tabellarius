@@ -328,6 +328,25 @@ async fn a_message_never_read_for_a_day_is_given_up_by_a_server_restarted_each_n
     assert!(try_to_build(&site).await.is_some());
 }
 
+/// The upkeep of every account waits for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_note_that_stays_is_an_error_and_no_endless_loop() {
+    let (site, blob, bytes) = with_an_unreadable_one("build-note-stays").await;
+    assert_eq!(try_to_build(&site).await, None);
+    std::fs::write(&blob, bytes).expect("written");
+    let stays = "CREATE TRIGGER stays BEFORE DELETE ON search_unread
+                 BEGIN SELECT RAISE(IGNORE); END";
+    let added = site.store().tamper(site.database(), stays).await;
+    added.expect("added");
+    let tended = tend(site.store(), &*site.clock, &Unbounded, site.account);
+    let tended = tokio::time::timeout(Duration::from_secs(20), tended).await;
+    let tended = tended.expect("it ends");
+    assert!(
+        matches!(tended, Err(StoreError::NothingCleared)),
+        "{tended:?}"
+    );
+}
+
 /// Nothing says that a disk is well again but reading it: a message the index
 /// does without is tried again for as long as it is there.
 #[tokio::test(flavor = "multi_thread")]

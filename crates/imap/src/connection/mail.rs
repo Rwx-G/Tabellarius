@@ -10,7 +10,7 @@ use imap_types::status::StatusDataItemName;
 use tabellarius_search::{carry, is_carrier};
 use tabellarius_store::{
     Batch, ChangePosition, Committed, DatabaseName, Departed, Mailbox, MailboxError, MailboxFamily,
-    MailboxKey, MailboxName, MailboxOp, Selecting, Store, StoreError,
+    MailboxKey, MailboxName, MailboxOp, Rounds, Selecting, Store, StoreError,
 };
 use tabellarius_types::actor::{Actor, Origin, Principal};
 use tabellarius_types::id::{AccountId, MailboxId};
@@ -562,11 +562,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<'_, S> {
                     return Ok(refusal.answer());
                 }
             }
+            let mut rounds = Rounds::default();
             loop {
                 self.go_on_with_a_slice()?;
                 let store = &self.server.store;
                 let next = store.next_records_to_forget(account, found.id).await?;
                 let Some(forget) = next else { break };
+                rounds.begin(forget.clone())?;
                 // The one that removes nothing refuses what the deletion will.
                 let check = MailboxOp::remove_before_deletion(found.id, Vec::new());
                 if let Err(refusal) = self.commit(account, [check, forget]).await? {

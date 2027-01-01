@@ -105,6 +105,7 @@ Author: Romain G.
 
 ### Fixed
 
+- The maintenance, the upkeep of the search index and the deletion of a large Mailbox end with an error when a commit that is to clear rows leaves them. They would have gone on for ever.
 - A change of a domain, an account or an Alias whose commit fails without telling whether it is stored is answered so, and no longer "not changed". An account it suspends or closes is stopped at once, until the next start tells.
 - The help of `tabellarius admin account`, `account app-password`, `alias` and `spam` says again what goes to the audit log, and that `spam rejections` lists what agrees to every option.
 - A stop no longer runs into its deadline when many accounts are open: their databases close at once instead of one after the other, and a mail client or a server that does not close its connection holds it up for a quarter of a second at the most.

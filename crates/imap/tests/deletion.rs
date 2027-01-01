@@ -10,6 +10,7 @@ mod mail_store;
 mod support;
 
 use std::pin::pin;
+use std::time::Duration;
 
 use client::{Client, Site, USER, user};
 use mail_store::named;
@@ -19,6 +20,7 @@ use tabellarius_store::{
 use tabellarius_types::limits::{
     CHANGE_RECORDS_PER_PRUNE, MAIL_OP_MESSAGES_MAX, REFERENCE_LARGEST_MAILBOX_MESSAGES,
 };
+use tokio::time::timeout;
 
 impl Site {
     /// How many messages `mailbox` has, or `None` when there is none.
@@ -100,6 +102,28 @@ async fn a_deletion_that_is_refused_removes_nothing() {
     let answer = client.ask("DELETE Trash").await;
     assert!(answer.starts_with("NO [CANNOT] "), "{answer}");
     assert_eq!(site.count("Trash").await, Some(all));
+}
+
+/// The client would wait for its answer for ever, and the op log would grow.
+#[tokio::test]
+async fn a_deletion_that_cannot_forget_what_left_the_mailbox_is_answered() {
+    let all = u64::from(CHANGE_RECORDS_PER_PRUNE) + MAIL_OP_MESSAGES_MAX as u64;
+    let site = Site::with(&[USER], "Old", all).await;
+    let database = DatabaseName::Account(user());
+    let stays = "CREATE TRIGGER stays BEFORE DELETE ON vanished
+                 BEGIN SELECT RAISE(IGNORE); END";
+    let tamper = async |sql: &'static str| {
+        let done = site.mail.store.tamper(database, sql).await;
+        done.expect("changed");
+    };
+    tamper(stays).await;
+    let mut client = site.client().await;
+    let answer = timeout(Duration::from_secs(60), client.ask("DELETE Old")).await;
+    let answer = answer.expect("answered");
+    assert!(answer.starts_with("NO [UNAVAILABLE]"), "{answer}");
+    tamper("DROP TRIGGER stays").await;
+    client.hear("DELETE Old").await;
+    assert_eq!(site.count("Old").await, None);
 }
 
 #[tokio::test]

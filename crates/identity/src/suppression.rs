@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tabellarius_audit::{Action, NotRecorded};
-use tabellarius_store::{Batch, Committed, DatabaseName, IntentId, OpenFlow, Store, StoreError};
+use tabellarius_store::{
+    Batch, Committed, DatabaseName, IntentId, OpenFlow, Rounds, Store, StoreError,
+};
 use tabellarius_types::actor::{Actor, Origin, Principal};
 use tabellarius_types::address_key::AddressKey;
 use tabellarius_types::clock::milliseconds;
@@ -182,17 +184,6 @@ pub enum SuppressionError {
     },
 }
 
-/// Why entries that should go are still there.
-#[derive(Debug, thiserror::Error)]
-pub enum ClearingError {
-    /// The store failed.
-    #[error(transparent)]
-    Store(#[from] StoreError),
-    /// A commit changed nothing, and another would do no more.
-    #[error("entries of the Suppression lists stay, though they were to go")]
-    Stuck,
-}
-
 /// Which entries of a Suppression list are read.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct SuppressionQuery {
@@ -325,7 +316,7 @@ async fn page(
 pub async fn prune_suppressions(
     store: &Store,
     period: SuppressionPeriod,
-) -> Result<(), ClearingError> {
+) -> Result<(), StoreError> {
     let prune = PruneSuppressions {
         expired_to_unix_ms: period.expired_to_unix_ms(),
         wall_time_unix_ms: store.wall_time_unix_ms()?,
@@ -342,18 +333,18 @@ pub async fn prune_suppressions(
             rows.collect::<Result<Vec<_>, _>>()
         })
     };
-    let mut due = first_due().await?;
-    while !due.is_empty() {
+    let mut rounds = Rounds::default();
+    loop {
+        let due = first_due().await?;
+        if due.is_empty() {
+            return Ok(());
+        }
+        rounds.begin(due)?;
         let system = Actor::new(Principal::System);
         let mut batch = Batch::new(system, Origin::System, period.now_unix_ms);
         batch.push::<IdentityFamily>(IdentityOp::PruneSuppressions(prune));
         store.submit(QUEUE, batch).await?;
-        let before = std::mem::replace(&mut due, first_due().await?);
-        if due == before {
-            return Err(ClearingError::Stuck);
-        }
     }
-    Ok(())
 }
 
 /// Removes the lists of the identities that are gone, where a deletion stopped
@@ -362,7 +353,7 @@ pub async fn prune_suppressions(
 /// It takes some time for long lists, so it is for the background: what is left
 /// of them counts for nothing meanwhile
 /// ([`Identities::suppression`]).
-pub async fn remove_deleted_lists(store: &Store) -> Result<(), ClearingError> {
+pub async fn remove_deleted_lists(store: &Store) -> Result<(), StoreError> {
     let mut first_failure = Ok(());
     let mut page = store.owned_flows::<RemoveSuppressionList>(None).await?;
     while !page.is_empty() {
@@ -379,7 +370,7 @@ pub async fn remove_deleted_lists(store: &Store) -> Result<(), ClearingError> {
 }
 
 /// Removes the list that the flow `id` is about.
-pub(crate) async fn remove_deleted_list(store: &Store, id: &IntentId) -> Result<(), ClearingError> {
+pub(crate) async fn remove_deleted_list(store: &Store, id: &IntentId) -> Result<(), StoreError> {
     match store.owned_flow(id).await? {
         Some(flow) => remove_list(store, &flow).await,
         // Another run ended it.
@@ -393,7 +384,7 @@ pub(crate) async fn remove_deleted_list(store: &Store, id: &IntentId) -> Result<
 async fn remove_list(
     store: &Store,
     flow: &OpenFlow<RemoveSuppressionList>,
-) -> Result<(), ClearingError> {
+) -> Result<(), StoreError> {
     let identity = flow.payload.id;
     let first_left = || {
         store.read(QUEUE, move |connection| {
@@ -405,7 +396,7 @@ async fn remove_list(
     };
     // First without a look: a failure whose caller went away may still wait to
     // be written, and no read sees it. What is asked for now is written after.
-    let mut before = None;
+    let mut rounds = Rounds::default();
     loop {
         let system = Actor::new(Principal::System);
         let mut batch = Batch::new(system, Origin::System, flow.created_at_unix_ms);
@@ -414,14 +405,10 @@ async fn remove_list(
             most: SUPPRESSIONS_PER_PRUNE,
         }));
         store.submit(QUEUE, batch).await?;
-        let left = first_left().await?;
-        if left.is_none() {
-            return Ok(store.complete_owned(flow).await?);
-        }
-        if left == before {
-            return Err(ClearingError::Stuck);
-        }
-        before = left;
+        let Some(left) = first_left().await? else {
+            return store.complete_owned(flow).await;
+        };
+        rounds.begin(left)?;
     }
 }
 

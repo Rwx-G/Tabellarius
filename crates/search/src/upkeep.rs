@@ -6,7 +6,9 @@ use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use tabellarius_store::{DatabaseName, DerivedBuild, DerivedTx, Reached, Store, StoreError};
+use tabellarius_store::{
+    DatabaseName, DerivedBuild, DerivedTx, Reached, Rounds, Store, StoreError,
+};
 use tabellarius_types::Clock;
 use tabellarius_types::id::{AccountId, AllocatedId, MessageId};
 use tabellarius_types::limits::{
@@ -311,6 +313,7 @@ impl<R: ReadingTurns> Reader<'_, R> {
     async fn try_again(&self, clock: &dyn Clock, round: &mut Round) -> Result<Tended, StoreError> {
         let mut tended = Tended::default();
         let mut failed = Vec::new();
+        let mut rounds = Rounds::default();
         loop {
             let noted = self.noted(failed.len() + SEARCH_REBUILD_STEP_MESSAGES);
             let mut noted = noted.await?;
@@ -319,6 +322,8 @@ impl<R: ReadingTurns> Reader<'_, R> {
             if noted.is_empty() {
                 return Ok(tended);
             }
+            let ids = noted.iter().map(|noted| noted.message.id);
+            rounds.begin(ids.collect::<Vec<_>>())?;
             let mut unread = Vec::new();
             for Noted { message, note } in noted {
                 let pause = Pause::from_now(clock);

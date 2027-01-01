@@ -418,6 +418,23 @@ async fn closed_records_are_pruned_once_their_time_has_passed() {
     ));
 }
 
+/// The maintenance waits for it: a prune whose commits remove nothing ends.
+#[tokio::test]
+async fn a_prune_that_removes_nothing_is_an_error_and_no_endless_loop() {
+    let site = Site::new("prune-stuck");
+    let store = site.open().await;
+    let id = accepted(&store, message(b"", vec![target(1)])).await;
+    let id = id.expect("accepted");
+    let closed = set_outcomes(&store, system(), AT, id, [(account(1), CLOSED)]);
+    closed.await.expect("closed");
+    stays(&store, "DELETE", "inbound_records").await;
+    let pruned = in_time(prune(&store, i64::MAX)).await;
+    assert!(
+        matches!(pruned, Err(StoreError::NothingCleared)),
+        "{pruned:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_backlog_of_closed_records_is_pruned_in_several_commits() {
     let site = Site::new("backlog");

@@ -88,8 +88,8 @@ pub use service::{
 };
 pub use snapshot::{SendingIdentity, Snapshot};
 pub use suppression::{
-    ClearingError, Failure, Suppression, SuppressionError, SuppressionPage, SuppressionPeriod,
-    SuppressionQuery, prune_suppressions, remove_deleted_lists,
+    Failure, Suppression, SuppressionError, SuppressionPage, SuppressionPeriod, SuppressionQuery,
+    prune_suppressions, remove_deleted_lists,
 };
 pub use suppression_ops::{
     DeleteSuppressionList, PruneSuppressions, RemoveSuppression, RemoveSuppressionList,

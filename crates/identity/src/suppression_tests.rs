@@ -19,9 +19,9 @@ use crate::ops::number;
 use crate::suppression_ops::{ONE, STATEMENTS, intent_id};
 use crate::tests::{AT, POINT, Server, Site, held, named, new, peer};
 use crate::{
-    ChangeError, ClearingError, DeleteSuppressionList, Failure, IdentityFamily, IdentityOp,
-    OfIdentity, Refusal, RemoveSuppressionList, Suppression, SuppressionCause, SuppressionError,
-    SuppressionPeriod, SuppressionQuery, prune_suppressions, remove_deleted_lists,
+    ChangeError, DeleteSuppressionList, Failure, IdentityFamily, IdentityOp, OfIdentity, Refusal,
+    RemoveSuppressionList, Suppression, SuppressionCause, SuppressionError, SuppressionPeriod,
+    SuppressionQuery, prune_suppressions, remove_deleted_lists,
 };
 
 const QUEUE: DatabaseName = DatabaseName::Queue;
@@ -670,11 +670,10 @@ async fn what_does_not_go_is_an_error_and_no_endless_loop() {
         let done = store.tamper(QUEUE, sql.to_owned()).await;
         done.expect("changed");
     };
-    let in_time =
-        async |clearing: &mut (dyn Future<Output = Result<(), ClearingError>> + Unpin)| {
-            let ended = tokio::time::timeout(Duration::from_secs(20), clearing).await;
-            ended.expect("it ends")
-        };
+    let in_time = async |clearing: &mut (dyn Future<Output = Result<(), StoreError>> + Unpin)| {
+        let ended = tokio::time::timeout(Duration::from_secs(20), clearing).await;
+        ended.expect("it ends")
+    };
     for change in ["DELETE", "UPDATE"] {
         tamper(&format!(
             "CREATE TRIGGER stays_{change} BEFORE {change} ON sending_suppressions
@@ -688,9 +687,15 @@ async fn what_does_not_go_is_an_error_and_no_endless_loop() {
     for (time, now) in [(expired, at(end)), (future, at(AT))] {
         fill(store, shop, 1, time).await;
         let pruned = in_time(&mut Box::pin(prune_suppressions(store, now))).await;
-        assert!(matches!(pruned, Err(ClearingError::Stuck)), "{pruned:?}");
+        assert!(
+            matches!(pruned, Err(StoreError::NothingCleared)),
+            "{pruned:?}"
+        );
         let removed = in_time(&mut Box::pin(remove_deleted_lists(store))).await;
-        assert!(matches!(removed, Err(ClearingError::Stuck)), "{removed:?}");
+        assert!(
+            matches!(removed, Err(StoreError::NothingCleared)),
+            "{removed:?}"
+        );
         tamper("DROP TRIGGER stays_DELETE").await;
         tamper("DELETE FROM sending_suppressions").await;
         tamper(

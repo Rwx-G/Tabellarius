@@ -847,6 +847,7 @@ mod replay;
 mod resync_reads;
 mod retention;
 mod rotation;
+mod rounds;
 #[cfg(any(test, feature = "test-families"))]
 mod seams;
 
@@ -952,6 +953,7 @@ pub use registry::{GoldenProblem, Registry, RegistryBuilder, RegistryError};
 pub use remove_messages::{DeleteMailbox, RemoveMessages};
 pub use resync_reads::{AbsentUids, Departed};
 pub use retention::Retained;
+pub use rounds::Rounds;
 pub use secret::{SealedSecret, Secret};
 pub use sequence::{RaiseSequence, SEQ_RAISE_MAX, SequenceError, SequenceFamily, SequenceOp};
 pub use shadow::{EndingShadow, ShadowBegun, ShadowEnded, ShadowMark};

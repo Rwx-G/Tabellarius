@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use tabellarius_store::{Batch, Spooled, Store, StoreError};
+use tabellarius_store::{Batch, Rounds, Spooled, Store, StoreError};
 use tabellarius_types::actor::{Actor, Origin, Principal};
 use tabellarius_types::address_key::AddressKey;
 use tabellarius_types::clock::milliseconds;
@@ -299,9 +299,11 @@ pub async fn prune_history(
 ) -> Result<(), StoreError> {
     let cutoff = now_unix_ms.saturating_sub(milliseconds(retention));
     let limits = (OUTBOUND_MESSAGES_PER_PRUNE, OUTBOUND_EVENTS_PER_PRUNE);
-    while let Some((closed_at_unix_ms, position)) =
-        last_to_prune(store, sql::MESSAGES_CLOSED_BEFORE, cutoff, limits).await?
+    let mut rounds = Rounds::default();
+    while let Some(last) = last_to_prune(store, sql::MESSAGES_CLOSED_BEFORE, cutoff, limits).await?
     {
+        rounds.begin(last)?;
+        let (closed_at_unix_ms, position) = last;
         let mut batch = Batch::new(Actor::new(Principal::System), Origin::System, now_unix_ms);
         batch.push::<QueueFamily>(QueueOp::PruneOutbound(PruneOutbound {
             closed_at_unix_ms,

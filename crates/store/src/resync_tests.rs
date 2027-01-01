@@ -18,7 +18,7 @@ use crate::mail_ops_tests::fill;
 use crate::mail_test_support::{AT, ReadFlags, Site, account, database, keywords_of, run};
 use crate::{
     ACCOUNT_IDLE_CLOSE, ChangePosition, Departed, FlagAction, FlagChange, Keyword, MailboxOp,
-    MailboxRole, VanishedUid,
+    MailboxRole, StoreError, VanishedUid,
 };
 
 const DAY: i64 = 86_400_000;
@@ -249,6 +249,26 @@ fn many_records_are_pruned_in_slices() {
             .expect("deleted");
         assert!(site.rows("SELECT * FROM mailbox_floors").await.is_empty());
         site.check().await;
+    });
+}
+
+/// The maintenance waits for it: a prune whose ops remove nothing ends.
+#[test]
+fn a_prune_that_removes_nothing_is_an_error_and_no_endless_loop() {
+    run(async {
+        let site = Site::open("prune-stuck").await;
+        let inbox = site.role(MailboxRole::Inbox).await;
+        site.append(AT, inbox, b'a', &[]).await;
+        let stays = "CREATE TRIGGER stays BEFORE DELETE ON changelog
+                     BEGIN SELECT RAISE(IGNORE); END";
+        site.store().tamper(database(), stays).await.expect("added");
+        let pruned = site.store().prune_changes(account(), i64::MAX);
+        let pruned = tokio::time::timeout(Duration::from_secs(20), pruned).await;
+        let pruned = pruned.expect("it ends");
+        assert!(
+            matches!(pruned, Err(StoreError::NothingCleared)),
+            "{pruned:?}"
+        );
     });
 }
 
