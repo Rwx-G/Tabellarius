@@ -94,6 +94,7 @@ context:
 - Given any message `submit` accepts, when it is signed and the fork verifies it, then both signatures pass
 - Given a message in the e2e harness, when the peer MTA received it, then the other verifier passes each signature by itself, and `d=` is the domain of `From`
 - Given the largest message the server takes, when it is released, then the memory of the signer stays under the limit of a header and a few chunks
+- A worker holds the keys it signs with until the message is signed, even when they have left the open keys meanwhile: its budget line counts, for each message signed at once, the keys of one domain (`DkimKeyType::ALL.len()` times `DKIM_OPEN_KEY_BYTES`).
 - Given a type of outgoing mail added later, when it names no rule for signing, then the build fails
 
 ## Implementation Notes
