@@ -38,6 +38,14 @@ networks:
       config:
         - subnet: 2002:c000:200:3::/64
 
+  # Where mail leaves for. No mail goes to a private address, and no host has one
+  # of this range of the documentation.
+  abroad:
+    internal: true
+    ipam:
+      config:
+        - subnet: 198.51.100.0/24
+
 volumes:
   # The DS and DNSKEY records of the signed `test.` zone, written by knot:
   # the trust anchors of the resolver and of the signed-zone tests.
@@ -165,6 +173,25 @@ services:
       e2e:
         # The mail exchanger of the providers in the zones of the harness.
         ipv4_address: 10.253.53.125
+      abroad:
+        ipv4_address: 198.51.100.125
+
+  # The same without TLS, for mail of the server under test alone.
+  peer-mta-plain:
+    build: ./peer-mta
+    hostname: plain
+    profiles: ["mail"]
+    environment:
+      PEER_LOG: /var/log/peer/plain.log
+      PEER_TLS: none
+    volumes:
+      # It asks for the name of its client.
+      - ./dns/resolv.conf:/etc/resolv.conf:ro
+      - peer-log:/var/log/peer
+    networks:
+      e2e: {}
+      abroad:
+        ipv4_address: 198.51.100.126
 
   # Server under test: the release binary on the CI image. Until a
   # test needs it to serve, it prints its version and stays up idle.
@@ -267,8 +294,8 @@ services:
 
   # The tests that have the peer MTA relay mail to the server under test, at the
   # address of the mail exchanger of `letters.test`, where the server gets a
-  # certificate too. They start the server as another user, so they run as
-  # root.
+  # certificate too, and those that have the server send mail to the two peers.
+  # They start the server as another user, so they run as root.
   mail:
     build:
       context: ../..
@@ -282,6 +309,7 @@ services:
     environment:
       TABELLARIUS_E2E_PEER: 10.253.53.125:25
       TABELLARIUS_E2E_PEER_LOG: /var/log/peer/mail.log
+      TABELLARIUS_E2E_PLAIN_LOG: /var/log/peer/plain.log
     volumes:
       - ./dns/resolv.conf:/etc/resolv.conf:ro
       - certs:/etc/ssl/certs:ro
@@ -289,9 +317,13 @@ services:
     depends_on:
       knot:
         condition: service_healthy
+      peer-mta-plain:
+        condition: service_healthy
     networks:
       e2e:
         ipv4_address: 10.253.53.81
+      abroad:
+        ipv4_address: 198.51.100.81
       named:
         ipv6_address: 2002:c000:200:1::81
       nameless:

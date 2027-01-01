@@ -2,7 +2,7 @@
 # CI_IMAGE is the tag scripts/ci-image.sh prints; run.sh passes it. The
 # target `signed-zone` holds the tests of the crates `dns` and `dnscheck`
 # against the zones of the harness instead, and `mail` the server with the
-# tests of the binary that have the peer MTA send to it. The target
+# tests of the binary that have the peer MTA send to it, and take its mail. The target
 # `host-files` is what docs/operations/interim-host.md copies to a host, and
 # `host` such a host: systemd, without those files, which `run.sh host` gives
 # it. `mail-reader` is what writes out the mail such a host holds. The target
@@ -63,7 +63,7 @@ COPY --from=build-mail /usr/local/bin/tabellarius-tests /usr/local/bin/tabellari
 ENV TABELLARIUS_SERVER_BINARY=/usr/local/bin/tabellarius
 # One at a time: each has port 25.
 CMD ["tabellarius-tests", "--ignored", "--nocapture", "--test-threads=1", \
-    "process_tests::inbound::relayed::"]
+    "process_tests::inbound::relayed::", "process_tests::outbound::sent::"]
 
 # The same on a host with an OpenSSH server, which leads to its loopback address.
 FROM mail AS labeling
