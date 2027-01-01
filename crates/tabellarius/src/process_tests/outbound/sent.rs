@@ -13,6 +13,7 @@ use tabellarius_queue::{
 };
 use tabellarius_store::DatabaseName;
 use tabellarius_types::clock::DAY_MS;
+use tabellarius_types::dkim::DkimKeyType;
 use tabellarius_types::id::{DeliveryId, SendingIdentityId};
 use tabellarius_types::limits::OUTBOUND_RETRY_PAUSES;
 
@@ -23,21 +24,32 @@ use super::*;
 /// The logs of the two mail servers of the harness.
 const LOG: &str = "TABELLARIUS_E2E_PEER_LOG";
 const PLAIN_LOG: &str = "TABELLARIUS_E2E_PLAIN_LOG";
+/// What another verifier finds of the signatures of the mail for [`VERIFIED`].
+const DKIM_LOG: &str = "TABELLARIUS_E2E_DKIM_LOG";
+const VERIFIED: &str = "verified@over-tls.test";
+/// The Hosted domain whose zone takes updates, on each of these nameservers.
+const AUTHOR_DOMAIN: &str = "late.test";
+const ITS_NAMESERVERS: [&str; 2] = ["10.253.53.53", "10.253.53.54"];
 /// The domains they take mail for.
 const OVER_TLS: &str = "over-tls.test";
 const PLAIN: &str = "plain.test";
 
-/// Queues a message of `lines` lines for each of `recipients`, and nothing else
-/// has the store then.
-fn queue(site: &Site, recipients: &[String], lines: usize) {
+/// A message of `lines` lines, whose id has `number`.
+fn text_of(number: usize, lines: usize) -> String {
+    format!(
+        "Message-ID: <{number}@sent.example>\r\nSubject: hello\r\n\r\n{}",
+        ".0123456789 a line that begins with a dot\r\n".repeat(lines)
+    )
+}
+
+/// Queues for each of `recipients` the message `text` gives for its place, and
+/// nothing else has the store then.
+fn queue(site: &Site, recipients: &[String], text: impl Fn(usize) -> String) {
     let runtime = tokio::runtime::Runtime::new().expect("a runtime");
     runtime.block_on(async {
         let store = open_store(site, Registries::assemble(), Arc::new(SystemClock)).await;
         for (number, address) in recipients.iter().enumerate() {
-            let text = format!(
-                "Message-ID: <{number}@sent.example>\r\nSubject: hello\r\n\r\n{}",
-                ".0123456789 a line that begins with a dot\r\n".repeat(lines)
-            );
+            let text = text(number);
             let now = SystemClock.now_unix_ms();
             let recipient = Recipient {
                 address: address.clone(),
@@ -164,7 +176,7 @@ fn mail_leaves_over_tls_and_without_and_each_recipient_has_its_answer() {
         format!("refused@{OVER_TLS}"),
         format!("deferred@{OVER_TLS}"),
     ];
-    queue(&site, &recipients, 20_000);
+    queue(&site, &recipients, |number| text_of(number, 20_000));
     let (before, plain_before) = (read(LOG).len(), read(PLAIN_LOG).len());
     // This same server, which also shows its metrics. It asks the nameserver of
     // the harness too.
@@ -209,6 +221,78 @@ fn mail_leaves_over_tls_and_without_and_each_recipient_has_its_answer() {
         };
         assert!(is_as_offered, "{protection:?}");
     }
+}
+
+/// Publishes the records of the keys of [`AUTHOR_DOMAIN`] as the command shows
+/// them for a zone.
+fn publish_its_keys(site: &Site) {
+    let shown = site.administer(&["dkim", "show", AUTHOR_DOMAIN]);
+    let lines = shown.lines().filter_map(|line| {
+        let (name, strings) = line.trim_start().strip_prefix("zone ")?.split_once(" ")?;
+        Some((
+            name.trim_end_matches('.'),
+            strings.split('"').skip(1).step_by(2),
+        ))
+    });
+    let mut published = 0;
+    for (name, strings) in lines {
+        for server in ITS_NAMESERVERS {
+            let status = std::process::Command::new("perl")
+                .args(["/sut/publish.pl", server, AUTHOR_DOMAIN, name])
+                .args(strings.clone())
+                .status();
+            assert!(status.expect("perl runs").success(), "{name} at {server}");
+        }
+        published += 1;
+    }
+    assert_eq!(published, DkimKeyType::ALL.len(), "{shown}");
+}
+
+/// Another verifier than that of the server, in another mail server, over what
+/// came through the queue, over the network and through that server's own queue.
+#[test]
+#[ignore = "needs the mail servers of the harness: sh tests/e2e/run.sh mail"]
+fn another_verifier_passes_each_signature_of_what_leaves() {
+    let site = Site::new();
+    let mut server = site.serve();
+    server.wait_ready();
+    site.administer(&["domain", "add", AUTHOR_DOMAIN]);
+    site.administer(&["dkim", "create", AUTHOR_DOMAIN]);
+    publish_its_keys(&site);
+    site.administer(&["dkim", "confirm", AUTHOR_DOMAIN]);
+    server.stop();
+
+    let texts = [
+        "From: user01@late.test\r\nSubject: hello\r\nMessage-ID: <0@late.test>\r\n\r\n.\r\nhello\r\n",
+        "From: \"Ann\"\r\n\t<user01@LATE.TEST>\r\nSubject:  a \t b\r\n c \r\nTo: a@example.net\r\n\
+         Message-ID: <1@late.test>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain;\r\n charset=utf-8\r\n\
+         Content-Transfer-Encoding: 8bit\r\n\r\n\u{e9}t\u{e9}  \t \r\n\r\n\r\n",
+        // No body.
+        "From: user01@late.test\r\nMessage-ID: <2@late.test>\r\n\r\n",
+    ];
+    site.take_back();
+    queue(&site, &[(); 3].map(|()| VERIFIED.to_owned()), |number| {
+        texts[number].to_owned()
+    });
+    let mut server = site.serve();
+    server.wait_ready();
+    let_it_leave(&site);
+    let verified = || {
+        let mut lines: Vec<String> = read(DKIM_LOG).lines().map(str::to_owned).collect();
+        lines.sort();
+        lines
+    };
+    let expected: Vec<String> = (0..texts.len())
+        .flat_map(|number| {
+            ["ed25519-sha256", "rsa-sha256"]
+                .map(|algorithm| format!("<{number}@late.test> {AUTHOR_DOMAIN} {algorithm} pass"))
+        })
+        .collect();
+    wait_until("the other verifier saw each signature", || {
+        verified().len() >= expected.len()
+    });
+    server.stop();
+    assert_eq!(verified(), expected);
 }
 
 #[test]
@@ -259,7 +343,7 @@ fn a_server_that_is_killed_while_it_delivers_loses_nothing() {
     let recipients: Vec<String> = (0..MESSAGES)
         .map(|number| format!("user01@{}", [OVER_TLS, PLAIN][number % 2]))
         .collect();
-    queue(&site, &recipients, 500);
+    queue(&site, &recipients, |number| text_of(number, 500));
     let from = [LOG, PLAIN_LOG].map(|log| (log, read(log).len()));
     let all_taken = || {
         let mut all = BTreeMap::new();

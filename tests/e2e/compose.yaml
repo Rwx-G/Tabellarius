@@ -310,13 +310,18 @@ services:
       TABELLARIUS_E2E_PEER: 10.253.53.125:25
       TABELLARIUS_E2E_PEER_LOG: /var/log/peer/mail.log
       TABELLARIUS_E2E_PLAIN_LOG: /var/log/peer/plain.log
+      TABELLARIUS_E2E_DKIM_LOG: /var/log/peer/dkim.log
     volumes:
+      # What publishes a record.
+      - ./sut:/sut:ro
       - ./dns/resolv.conf:/etc/resolv.conf:ro
       - certs:/etc/ssl/certs:ro
       - peer-log:/var/log/peer:ro
     depends_on:
       knot:
         condition: service_healthy
+      knot-late:
+        condition: service_started
       peer-mta-plain:
         condition: service_healthy
     networks:

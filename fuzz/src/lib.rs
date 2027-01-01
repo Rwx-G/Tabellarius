@@ -31,6 +31,7 @@ use tabellarius_types::id::QueueBlobId;
 pub mod strict_reader;
 
 pub mod sent;
+pub mod signed;
 
 /// The peer and the server the tests of `tabellarius-smtp` use.
 #[path = "../../crates/smtp/tests/support/mod.rs"]
