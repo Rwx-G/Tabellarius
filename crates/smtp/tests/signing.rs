@@ -8,6 +8,7 @@
 #[path = "support/certificate.rs"]
 mod certificate;
 mod hosted;
+mod logs;
 #[expect(dead_code, reason = "the tests of the delivery use the rest")]
 mod peers;
 #[expect(dead_code, reason = "the tests of the server use the rest")]
@@ -90,7 +91,10 @@ impl Site {
     async fn look_again(&self) {
         let open: Vec<AlertKey> = self.hosted.alerts.raised().iter().map(Alert::key).collect();
         let signer = &self.stage.signer;
-        signer.look_again(&self.stage.scratch.store, &open).await;
+        let now = self.stage.clock.now_unix_ms();
+        signer
+            .look_again(&self.stage.scratch.store, &open, now)
+            .await;
     }
 
     /// What `sent` has on top when its signatures are those `domain` makes now of
@@ -255,7 +259,14 @@ async fn without_a_key_that_can_be_used_mail_waits_and_nobody_is_connected_to() 
     site.damage(Some(DkimKeyType::Rsa)).await;
     let sent = site.deliver(TEXT).await;
     site.assert_signed(&sent, DOMAIN, 1).await;
-    assert_eq!(site.hosted.alerts.raised(), [], "the other key signs");
+    let alert = |effect| Alert::DomainUnsigned {
+        domain: name(DOMAIN),
+        effect,
+        has_waiting: false,
+    };
+    let lacks_one = alert(UnsignedEffect::LacksOne);
+    let raised = site.hosted.alerts.raised();
+    assert_eq!(raised, std::slice::from_ref(&lacks_one));
 
     site.damage(None).await;
     site.stage.net.domain("other.example", 2, Peer::new(&[]));
@@ -272,12 +283,8 @@ async fn without_a_key_that_can_be_used_mail_waits_and_nobody_is_connected_to() 
     assert_eq!(site.stage.net.dialed().len(), dialed);
     let rows = attempts(&site.stage.scratch.store, peers::delivery(number)).await;
     assert_eq!(rows.expect("read"), []);
-    let alert = Alert::DomainUnsigned {
-        domain: name(DOMAIN),
-        effect: UnsignedEffect::Waits,
-        has_waiting: false,
-    };
-    assert_eq!(site.hosted.alerts.raised(), [alert]);
+    let waits = alert(UnsignedEffect::Waits);
+    assert_eq!(site.hosted.alerts.raised(), [lacks_one, waits]);
 
     site.hosted.rotate(DOMAIN).await;
     site.hosted.confirm(DOMAIN).await;
@@ -292,6 +299,67 @@ async fn without_a_key_that_can_be_used_mail_waits_and_nobody_is_connected_to() 
         site.hosted.alerts.cleared().contains(&key),
         "its mail tells"
     );
+}
+
+/// Nobody has to send for the alert to go.
+#[tokio::test]
+async fn a_key_that_takes_the_place_of_the_one_that_was_lost_ends_the_alert() {
+    let mut site = Site::start("lacks-one").await;
+    site.hosted.with_keys(DOMAIN).await;
+    site.damage(Some(DkimKeyType::Ed25519)).await;
+    let sent = site.deliver(TEXT).await;
+    site.assert_signed(&sent, DOMAIN, 1).await;
+    site.hosted.rotate(DOMAIN).await;
+    site.look_again().await;
+    assert_eq!(site.hosted.alerts.cleared(), []);
+    let has_waiting = |alert: &Alert| match alert {
+        Alert::DomainUnsigned {
+            effect: UnsignedEffect::LacksOne,
+            has_waiting,
+            ..
+        } => *has_waiting,
+        other => panic!("{other:?}"),
+    };
+    let raised = site.hosted.alerts.raised();
+    let raised: Vec<bool> = raised.iter().map(has_waiting).collect();
+    assert_eq!(raised, [false, true]);
+    site.hosted.confirm(DOMAIN).await;
+    site.look_again().await;
+    let key = AlertKey::domain_unsigned(&name(DOMAIN));
+    assert_eq!(site.hosted.alerts.cleared().last(), Some(&key));
+}
+
+/// The command the alert names repairs it, and what it gives up without having
+/// read it is in the log.
+#[tokio::test]
+async fn a_rotation_takes_the_place_of_keys_this_server_cannot_read() {
+    let mut site = Site::start("unreadable").await;
+    site.hosted.with_keys(DOMAIN).await;
+    site.stage.stop().await;
+    site.hosted.make_unreadable().await;
+    let (lines, _guards) = logs::Lines::capture();
+    site.hosted.rotate(DOMAIN).await;
+    let logged = lines.take();
+    assert!(!logged.contains("its private key deleted"), "{logged}");
+    site.hosted.confirm(DOMAIN).await;
+    let logged = lines.take();
+    let gone = logged.lines();
+    let gone = gone.filter(|line| {
+        line.contains("retired, and its private key deleted") && line.contains("selector=\"a_")
+    });
+    assert_eq!(gone.count(), DkimKeyType::ALL.len(), "{logged}");
+    assert_eq!(
+        site.hosted.signers(DOMAIN).await.len(),
+        DkimKeyType::ALL.len()
+    );
+
+    site.hosted.rotate(DOMAIN).await;
+    site.hosted.make_unreadable().await;
+    lines.take();
+    site.hosted.discard(DOMAIN).await;
+    let logged = lines.take();
+    let gone = logged.lines().filter(|line| line.contains("was deleted"));
+    assert_eq!(gone.count(), DkimKeyType::ALL.len(), "{logged}");
 }
 
 /// The mail goes as it came, and a domain that comes back is told of again.

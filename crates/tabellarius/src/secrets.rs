@@ -51,7 +51,7 @@ pub(crate) async fn keep_sealed(
 /// Deletes the DKIM keys of the domains that are hosted no longer, now and after
 /// each change of `hosts`, and seals the others again, every `interval` at the
 /// latest, so that an earlier server DEK can retire. Has `signer` look again then,
-/// and after each change of a key, at the domains nothing signs for, of which
+/// and after each change of a key, at the domains that lack a signature, of which
 /// `alerts` has those that were told.
 pub(crate) async fn keep_dkim_keys(
     keys: Arc<DkimKeys>,
@@ -75,8 +75,9 @@ pub(crate) async fn keep_dkim_keys(
             tracing::error!("the DKIM keys cannot be sealed again: {}", describe(&error));
         }
         changes.borrow_and_update();
-        let open = alerts.open(AlertKind::DomainUnsigned);
-        signer.look_again(&store, &open).await;
+        let mut open = alerts.open(AlertKind::DomainUnsigned);
+        open.append(&mut alerts.open(AlertKind::DomainsUnsigned));
+        signer.look_again(&store, &open, clock.now_unix_ms()).await;
         tokio::select! {
             Ok(()) = hosts.changed() => {}
             Ok(()) = changes.changed() => {}

@@ -14,15 +14,18 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::task::{Context, Poll};
 
 use libfuzzer_sys::fuzz_target;
+use tabellarius_delivery::OutgoingOrigin;
 use tabellarius_fuzz::{StreamInput, master_keys, runtime, scratch_dir};
+use tabellarius_identity::DkimKeys;
 use tabellarius_queue::{Answer, Notify, OriginalRecipient, Protection, Reply, TlsRequirement};
 use tabellarius_smtp::outbound::{
-    ClientSession, Deadline, Failure, NotOpened, Opening, Outgoing, Receiver, Transaction,
+    ClientSession, Deadline, Failure, NotOpened, Opening, Outgoing, Receiver, Signer, Transaction,
     Unsigned, Verdict, decide,
 };
 use tabellarius_store::{Registry, Store};
 use tabellarius_tls::{ClientTls, PolicyText};
 use tabellarius_types::SystemClock;
+use tabellarius_types::alert::NoAlerts;
 use tabellarius_types::host::DomainName;
 use tabellarius_types::limits::{OUTBOUND_ANSWER_TEXT_MAX_BYTES, OUTBOUND_REMOTE_ID_MAX_BYTES};
 use tabellarius_types::text::is_one_line;
@@ -40,7 +43,7 @@ struct Client {
     runtime: Runtime,
     message: Outgoing<'static>,
     tls: ClientTls,
-    _store: Store,
+    _store: Arc<Store>,
 }
 
 fn client() -> &'static Client {
@@ -55,7 +58,7 @@ fn client() -> &'static Client {
                 registry,
                 Arc::new(SystemClock),
             );
-            let store = store.await.expect("a store");
+            let store = Arc::new(store.await.expect("a store"));
             let mut text = store.outbound_spool().receive();
             text.append(TEXT).await.expect("room");
             let text = text.finish().await.expect("whole");
@@ -80,18 +83,27 @@ fn client() -> &'static Client {
             "us\u{e9}r@example.net",
             "user03@example.net",
         ];
+        let message = Unsigned {
+            return_path: Some("sender@example.org".into()),
+            recipients: addresses.map(receiver).into(),
+            head: Vec::new(),
+            text: text.clone(),
+            has_eight_bit: false,
+            has_utf8_header: false,
+            returned: None,
+            id: Some("a+b"),
+        };
+        // Passed on for somebody else, it is not signed.
+        let signer = Signer::new(Arc::new(DkimKeys::default()), Arc::new(NoAlerts));
+        let message = runtime.block_on(async {
+            let origin = OutgoingOrigin::AliasForward;
+            let read = signer.read(&store, text, origin).await.expect("lines");
+            let finished = signer.finish(&store, message, &read, 0).await;
+            finished.expect("no key is asked for").0
+        });
         Client {
             runtime,
-            message: Outgoing::unsigned(Unsigned {
-                return_path: Some("sender@example.org".into()),
-                recipients: addresses.map(receiver).into(),
-                head: Vec::new(),
-                text,
-                has_eight_bit: false,
-                has_utf8_header: false,
-                returned: None,
-                id: Some("a+b"),
-            }),
+            message,
             tls: ClientTls::new(Arc::new(PolicyText::default), Arc::new(SystemClock)),
             _store: store,
         }

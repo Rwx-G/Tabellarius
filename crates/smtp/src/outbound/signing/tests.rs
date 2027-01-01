@@ -76,7 +76,9 @@ impl Site {
         text: &str,
     ) -> Result<(String, Option<Signatures>), ReleaseError> {
         let message = self.message(head, text).await;
-        let finished = self.signer.finish(&self.store, message, origin, MADE_AT);
+        let read = self.signer.read(&self.store, message.text.clone(), origin);
+        let read = read.await?;
+        let finished = self.signer.finish(&self.store, message, &read, MADE_AT);
         let (outgoing, signatures) = finished.await?;
         let head = String::from_utf8(outgoing.head.clone()).expect("text");
         Ok((head, signatures))
@@ -122,23 +124,21 @@ async fn copies_of_a_text_are_each_signed_with_what_is_above_it() {
     let signers = site.hosted.signers(DOMAIN).await;
     let domain = DomainName::parse(DOMAIN).expect("a name");
     let text = site.message("", TEXT).await.text;
-    let (_, covered) = read_text(&site.store.blocking(), &text, true)
-        .await
-        .expect("read");
-    let covered = Arc::new(covered.expect("it is signed"));
+    let origin = OutgoingOrigin::IdentitySubmission;
+    let read = site.signer.read(&site.store, text, origin).await;
+    let read = read.expect("read");
     let mut all = std::collections::BTreeSet::new();
     for copy in 0..3 {
         let head = format!(
             "List-Unsubscribe: <https://example.org/{copy}>\r\n\
              List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n"
         );
-        let message = Unsigned {
-            text: text.clone(),
-            ..site.message(&head, "").await
-        };
-        let signed = site.signer.sign(&site.store, message, &covered, MADE_AT);
+        // It leaves with the text that was read, whatever it had.
+        let message = site.message(&head, "another").await;
+        let signed = site.signer.finish(&site.store, message, &read, MADE_AT);
         let (outgoing, signatures) = signed.await.expect("signed");
-        assert_eq!(signatures, Signatures::Both);
+        assert_eq!(signatures, Some(Signatures::Both));
+        assert_eq!(outgoing.text.size(), TEXT.len());
         let whole = [head.as_bytes(), TEXT.as_bytes()];
         let made = signatures_of(whole, &domain, &signers, MADE_AT).expect("signed");
         assert!(made[0].contains("List-Unsubscribe:List-Unsubscribe-Post"));
@@ -195,6 +195,18 @@ async fn what_is_too_large_to_sign_leaves_unsigned() {
     assert!(length <= DKIM_SIGNATURE_MAX_BYTES);
     assert_eq!(signatures(&many(fits)).await, (0, Signatures::None));
     assert_eq!(site.hosted.alerts.raised(), [], "the domain has its keys");
+}
+
+/// Without being read whole, and without a signature that is thrown away.
+#[tokio::test]
+async fn thousands_of_short_fields_leave_unsigned() {
+    let site = Site::open("short-fields").await;
+    site.hosted.with_keys(DOMAIN).await;
+    let fields = "Sender:\r\n".repeat(SIGNED_FIELDS_BYTES_MAX / 2 / "Sender:\r\n".len());
+    let origin = OutgoingOrigin::IdentitySubmission;
+    let finished = site.finished(origin, "", &format!("{fields}{TEXT}")).await;
+    let expected = (String::new(), Some(Signatures::None));
+    assert_eq!(finished.expect("released"), expected);
 }
 
 /// The digests the two RFC give, or that openssl gives for the body they ask for.
@@ -259,25 +271,121 @@ async fn a_signature_is_folded_where_it_may_be() {
     }
 }
 
-/// A server of a hundred thousand domains remembers a part of them.
+fn numbered(number: usize) -> DomainName {
+    DomainName::parse(&format!("d{number}.example")).expect("a name")
+}
+
+const NO_KEY: Standing = Standing::Lacking {
+    effect: UnsignedEffect::Leaves,
+    has_waiting: false,
+};
+
+/// The alerts that are open when a sink with room for all took each call.
+fn open(alerts: &tabellarius_types::alert::RecordingAlerts) -> BTreeSet<AlertKey> {
+    let cleared = alerts.cleared();
+    let raised = alerts.raised();
+    let raised = raised.iter().map(Alert::key);
+    raised.filter(|key| !cleared.contains(key)).collect()
+}
+
+/// The other alerts of the server keep their room.
+#[tokio::test]
+async fn so_many_domains_have_an_alert_each_and_the_others_are_counted_in_one() {
+    const DOMAINS: usize = 300;
+    let site = Site::open("many").await;
+    let alerts = &site.hosted.alerts;
+    for number in 0..DOMAINS {
+        site.signer.tell(&numbered(number), NO_KEY, MADE_AT);
+    }
+    let unnamed = DOMAINS - DKIM_ALERTS_MAX;
+    assert_eq!(
+        alerts.raised().last(),
+        Some(&Alert::DomainsUnsigned { unnamed })
+    );
+    assert_eq!(open(alerts).len(), DKIM_ALERTS_MAX + 1);
+
+    // One that is well again leaves its alert to another.
+    let last = numbered(DOMAINS - 1);
+    site.signer.tell(&numbered(0), Standing::Well, MADE_AT);
+    assert!(!open(alerts).contains(&AlertKey::domain_unsigned(&numbered(0))));
+    let later = MADE_AT + again_ms();
+    site.signer.tell(&last, NO_KEY, later);
+    let raised = alerts.raised();
+    let [.., named, others] = &raised[..] else {
+        panic!("{raised:?}");
+    };
+    assert_eq!(named.key(), AlertKey::domain_unsigned(&last));
+    let unnamed = unnamed - 1;
+    assert_eq!(*others, Alert::DomainsUnsigned { unnamed });
+
+    // None of them is hosted here, which the next look finds.
+    site.signer.look_again(&site.store, &[], later).await;
+    let cleared = alerts.cleared();
+    for number in 0..DOMAINS {
+        let key = AlertKey::domain_unsigned(&numbered(number));
+        assert!(cleared.contains(&key), "{number}");
+    }
+    assert_eq!(
+        cleared
+            .iter()
+            .filter(|key| **key == AlertKey::domains_unsigned())
+            .count(),
+        1
+    );
+}
+
+/// An earlier run of the server left alerts, one of them about a domain that is
+/// not named any more.
+#[tokio::test]
+async fn the_alerts_of_an_earlier_run_go_when_nothing_holds_them() {
+    let site = Site::open("earlier").await;
+    let gone = AlertKey::domain_unsigned(&numbered(0));
+    let before = [gone.clone(), AlertKey::domains_unsigned()];
+    site.signer.look_again(&site.store, &before, MADE_AT).await;
+    assert_eq!(site.hosted.alerts.cleared(), before);
+
+    for number in 1..=DKIM_ALERTS_MAX {
+        site.signer.tell(&numbered(number), NO_KEY, MADE_AT);
+    }
+    site.signer.tell(&numbered(0), NO_KEY, MADE_AT);
+    assert_eq!(site.hosted.alerts.cleared().last(), Some(&gone));
+}
+
+/// The sink may have had no room, and does not say so.
+#[tokio::test]
+async fn what_was_told_is_offered_again_after_a_while_and_not_before() {
+    let site = Site::open("again").await;
+    let tell = |at| site.signer.tell(&numbered(0), NO_KEY, at);
+    let raised = || site.hosted.alerts.raised().len();
+    tell(MADE_AT);
+    tell(MADE_AT + again_ms() - 1);
+    assert_eq!(raised(), 1);
+    tell(MADE_AT + again_ms());
+    assert_eq!(raised(), 2);
+    // The clock was set back.
+    tell(MADE_AT);
+    assert_eq!(raised(), 3);
+}
+
+/// A server of a hundred thousand domains remembers a part of them, and those
+/// that lack something first.
 #[tokio::test]
 async fn what_was_told_is_remembered_of_so_many_domains() {
     let site = Site::open("told").await;
-    let no_key = DkimSigning::NoKey { has_waiting: false };
-    let domain = |number: usize| {
-        let name = format!("d{number}.example");
-        DomainName::parse(&name).expect("a name")
-    };
-    let tell = |number| site.signer.tell(&domain(number), &no_key);
+    let remembered = || site.signer.told().domains.len();
     for number in 0..DKIM_TOLD_DOMAINS_MAX {
-        tell(number);
+        let standing = if number == 0 { NO_KEY } else { Standing::Well };
+        site.signer.tell(&numbered(number), standing, MADE_AT);
+    }
+    assert_eq!(remembered(), DKIM_TOLD_DOMAINS_MAX);
+    let tell = |number| {
+        let domain = numbered(DKIM_TOLD_DOMAINS_MAX + number);
+        site.signer.tell(&domain, NO_KEY, MADE_AT);
+    };
+    tell(0);
+    assert_eq!(remembered(), 2);
+    for number in 1..=DKIM_TOLD_DOMAINS_MAX {
         tell(number);
     }
-    let raised = || site.hosted.alerts.raised().len();
-    assert_eq!(raised(), DKIM_TOLD_DOMAINS_MAX);
-    tell(DKIM_TOLD_DOMAINS_MAX);
-    assert!(site.signer.told().len() <= DKIM_TOLD_DOMAINS_MAX);
-    // Asked about again, which opens no other alert.
-    tell(0);
-    assert_eq!(raised(), DKIM_TOLD_DOMAINS_MAX + 2);
+    assert_eq!(remembered(), DKIM_TOLD_DOMAINS_MAX);
 }

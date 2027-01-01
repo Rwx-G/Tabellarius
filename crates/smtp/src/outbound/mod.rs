@@ -69,10 +69,10 @@ use attempt::{Attempt, Ended};
 use connections::{Connection, Connections};
 
 pub use internet::Internet;
-pub use release::{Receiver, Unsigned};
+pub use release::{Receiver, ReleaseError, Unsigned};
 pub use route::{Network, Route, Sources};
 pub use session::{ClientSession, Deadline, Failure, NotOpened, Opening, Transaction, Verdict};
-pub use signing::{Outgoing, Signatures, Signer, signatures_of, vouches_for_author};
+pub use signing::{Outgoing, ReadText, Signatures, Signer, signatures_of, vouches_for_author};
 pub use transport::{Transport, decide};
 
 /// What happened, for the metrics.

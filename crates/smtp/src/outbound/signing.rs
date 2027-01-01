@@ -1,7 +1,7 @@
 //! The last step before a message leaves: its DKIM signatures (RFC 6376 and
 //! RFC 8463).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -14,13 +14,14 @@ use tabellarius_mime::{RelaxedBody, SignedFields, SignedFieldsReader, relaxed_fi
 use tabellarius_queue::Source;
 use tabellarius_store::{Blocking, Spooled, Store};
 use tabellarius_types::alert::{Alert, AlertKey, AlertSink, UnsignedEffect};
+use tabellarius_types::clock::milliseconds;
 use tabellarius_types::dkim::DkimKeyType;
 use tabellarius_types::host::DomainName;
 use tabellarius_types::limits::{
-    DKIM_SIGNATURE_MAX_BYTES, DKIM_TOLD_DOMAINS_MAX, OUTBOUND_PIECE_BYTES, OUTBOUND_SIGNINGS_MAX,
-    SIGNED_FIELDS_BYTES_MAX,
+    DKIM_ALERTS_MAX, DKIM_SIGNATURE_MAX_BYTES, DKIM_TOLD_AGAIN, DKIM_TOLD_DOMAINS_MAX,
+    OUTBOUND_PIECE_BYTES, OUTBOUND_SIGNINGS_MAX, SIGNED_FIELDS_BYTES_MAX,
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use super::release::{ReleaseError, Seen, Unsigned};
 
@@ -89,7 +90,7 @@ impl Signatures {
 }
 
 /// A message as it leaves, its signatures on top. Nothing changes it any more,
-/// for nothing but the signing makes one.
+/// for nothing but [`Signer::finish`] makes one.
 #[derive(Clone, Debug)]
 pub struct Outgoing<'a>(Unsigned<'a>);
 
@@ -103,11 +104,6 @@ impl<'a> Deref for Outgoing<'a> {
 }
 
 impl<'a> Outgoing<'a> {
-    /// `message` as it is: one nobody here vouches for, or that cannot be signed.
-    pub fn unsigned(message: Unsigned<'a>) -> Self {
-        Self(message)
-    }
-
     fn signed(mut message: Unsigned<'a>, signatures: &str) -> Self {
         message.head.splice(..0, signatures.bytes());
         Self(message)
@@ -192,23 +188,102 @@ async fn read_text(
     Ok((has_utf8_header, reading.covered.map(CoveredSoFar::end)))
 }
 
-/// How the mail of a domain stands, as the Administrator was last told.
+/// A text that was read, for every message that has it: its copies are signed
+/// without it being read again.
+pub struct ReadText<'s> {
+    text: Spooled,
+    has_utf8_header: bool,
+    /// `None` when nobody here vouches for the author.
+    covered: Option<Arc<Covered>>,
+    /// Held as long as `covered` is.
+    _turn: Option<SemaphorePermit<'s>>,
+}
+
+/// How the mail of a domain stands.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Told {
-    /// Nothing is wrong: it is signed, or the domain is not hosted.
+enum Standing {
+    /// Nothing is wrong: every key signs it, or the domain is not hosted.
     Well,
-    Unsigned {
+    Lacking {
         effect: UnsignedEffect,
         has_waiting: bool,
     },
 }
 
+impl Standing {
+    fn of(signing: &DkimSigning) -> Self {
+        let (effect, has_waiting) = match signing {
+            DkimSigning::NotHosted | DkimSigning::With(_) => return Self::Well,
+            DkimSigning::NoKey { has_waiting } => (UnsignedEffect::Leaves, *has_waiting),
+            DkimSigning::Partly { has_waiting, .. } => (UnsignedEffect::LacksOne, *has_waiting),
+            DkimSigning::NoneOpens { has_waiting } => (UnsignedEffect::Waits, *has_waiting),
+        };
+        Self::Lacking {
+            effect,
+            has_waiting,
+        }
+    }
+}
+
+/// What the Administrator was told.
+#[derive(Default)]
+struct Told {
+    /// How each domain stood, and when that was told, UTC Unix milliseconds:
+    /// [`DKIM_TOLD_DOMAINS_MAX`] of them at most.
+    domains: BTreeMap<DomainName, (Standing, i64)>,
+    /// Those with an alert of their own, [`DKIM_ALERTS_MAX`] at most.
+    named: BTreeSet<DomainName>,
+    /// Whether the others were counted in one more.
+    are_others_told: bool,
+}
+
+impl Told {
+    fn is_recent(&self, domain: &DomainName, standing: Standing, now_unix_ms: i64) -> bool {
+        // The clock may have been set back.
+        let is_recent = |at: i64| now_unix_ms.abs_diff(at) < again_ms().unsigned_abs();
+        let last = self.domains.get(domain);
+        last.is_some_and(|(last, at)| *last == standing && is_recent(*at))
+    }
+
+    /// Remembers how `domain` stands, if there is room: those that lack
+    /// something are kept before the others.
+    fn note(&mut self, domain: &DomainName, standing: Standing, now_unix_ms: i64) {
+        let is_known = self.domains.contains_key(domain);
+        if !is_known && self.domains.len() >= DKIM_TOLD_DOMAINS_MAX {
+            self.domains
+                .retain(|_, (standing, _)| *standing != Standing::Well);
+        }
+        if is_known || self.domains.len() < DKIM_TOLD_DOMAINS_MAX {
+            self.domains.insert(domain.clone(), (standing, now_unix_ms));
+        }
+    }
+
+    /// The domains known to lack something.
+    fn lacking(&self) -> impl Iterator<Item = &DomainName> {
+        let domains = self.domains.iter();
+        let lacking = domains.filter(|(_, (standing, _))| *standing != Standing::Well);
+        lacking.map(|(domain, _)| domain)
+    }
+
+    /// How many of them have no alert of their own.
+    fn others(&self) -> usize {
+        let others = self.lacking();
+        others
+            .filter(|domain| !self.named.contains(*domain))
+            .count()
+    }
+}
+
+fn again_ms() -> i64 {
+    milliseconds(DKIM_TOLD_AGAIN)
+}
+
 /// Signs the mail that leaves with the DKIM keys of its author's domain, and
-/// tells the Administrator of the domains no key signs for.
+/// tells the Administrator of the domains that lack a signature.
 pub struct Signer {
     keys: Arc<DkimKeys>,
     alerts: Arc<dyn AlertSink>,
-    told: Mutex<BTreeMap<DomainName, Told>>,
+    told: Mutex<Told>,
     turns: Semaphore,
 }
 
@@ -223,84 +298,129 @@ impl Signer {
         }
     }
 
-    /// The last step of the release of `message` from `origin`: reads its text
-    /// whole, which no line may end but with CR LF, and signs it when the server
-    /// vouches for its author. How many signatures it has is told then alone.
-    pub(super) async fn finish<'a>(
+    /// Reads `text` of a message from `origin` whole, which no line may end but
+    /// with CR LF, once for all the messages of a release that have it.
+    pub async fn read(
         &self,
         store: &Arc<Store>,
-        mut message: Unsigned<'a>,
+        text: Spooled,
         origin: OutgoingOrigin,
-        now_unix_ms: i64,
-    ) -> Result<(Outgoing<'a>, Option<Signatures>), ReleaseError> {
+    ) -> Result<ReadText<'_>, ReleaseError> {
         let is_signed = vouches_for_author(origin);
-        let _turn = match is_signed {
+        let turn = match is_signed {
             // It is never closed.
             true => self.turns.acquire().await.ok(),
             false => None,
         };
         let pool = store.blocking();
-        let (has_utf8_header, covered) = read_text(&pool, &message.text, is_signed).await?;
-        message.has_utf8_header |= has_utf8_header;
-        let Some(covered) = covered else {
-            return Ok((Outgoing::unsigned(message), None));
+        let (has_utf8_header, covered) = read_text(&pool, &text, is_signed).await?;
+        Ok(ReadText {
+            text,
+            has_utf8_header,
+            covered: covered.map(Arc::new),
+            _turn: turn,
+        })
+    }
+
+    /// The last step of the release of `message`, whose text becomes `read`:
+    /// signs it when the server vouches for its author. How many signatures it
+    /// has is told then alone.
+    pub async fn finish<'a>(
+        &self,
+        store: &Arc<Store>,
+        mut message: Unsigned<'a>,
+        read: &ReadText<'_>,
+        now_unix_ms: i64,
+    ) -> Result<(Outgoing<'a>, Option<Signatures>), ReleaseError> {
+        message.text = read.text.clone();
+        message.has_utf8_header |= read.has_utf8_header;
+        let Some(covered) = &read.covered else {
+            return Ok((Outgoing(message), None));
         };
-        let covered = Arc::new(covered);
-        let signed = self.sign(store, message, &covered, now_unix_ms);
+        let signed = self.sign(store, message, covered, now_unix_ms);
         let (outgoing, signatures) = signed.await?;
         Ok((outgoing, Some(signatures)))
     }
 
-    /// Looks again at the domains of `open`, the alerts that are: after a change
-    /// of the keys or of the Hosted domains, and now and then. An alert that
-    /// holds is raised again, the others are cleared.
-    pub async fn look_again(&self, store: &Arc<Store>, open: &[AlertKey]) {
-        self.told().clear();
-        for domain in open.iter().filter_map(AlertKey::unsigned_domain) {
+    /// Looks again at `now_unix_ms` at the domains that lacked something, those of
+    /// `open`, the alerts that are, among them: after a change of the keys or of
+    /// the Hosted domains, and now and then. An alert that holds is raised again,
+    /// the others are cleared.
+    pub async fn look_again(&self, store: &Arc<Store>, open: &[AlertKey], now_unix_ms: i64) {
+        let mut domains: BTreeSet<DomainName> = self.told().lacking().cloned().collect();
+        domains.extend(open.iter().filter_map(AlertKey::unsigned_domain));
+        let mut found = Vec::new();
+        for domain in domains {
             match self.keys.signing(store, &domain).await {
-                Ok(signing) => self.tell(&domain, &signing),
+                Ok(signing) => found.push((domain, Standing::of(&signing))),
                 Err(error) => {
                     tracing::error!("cannot look at the DKIM keys of a domain again: {error}");
                 }
             }
         }
+        // Those that are well leave their alerts to others.
+        found.sort_by_key(|(_, standing)| *standing != Standing::Well);
+        let mut told = self.told();
+        for (domain, standing) in found {
+            self.say(&mut told, &domain, standing, now_unix_ms);
+        }
+        let others = AlertKey::domains_unsigned();
+        if told.others() == 0 && open.contains(&others) {
+            self.alerts.clear(&others);
+        }
     }
 
-    fn told(&self) -> std::sync::MutexGuard<'_, BTreeMap<DomainName, Told>> {
+    fn told(&self) -> std::sync::MutexGuard<'_, Told> {
         self.told.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Tells how the mail of `domain` stands, unless that was told.
-    fn tell(&self, domain: &DomainName, signing: &DkimSigning) {
-        let unsigned = |effect, &has_waiting: &bool| Told::Unsigned {
-            effect,
-            has_waiting,
-        };
-        let now = match signing {
-            DkimSigning::NotHosted | DkimSigning::With(_) => Told::Well,
-            DkimSigning::NoKey { has_waiting } => unsigned(UnsignedEffect::Leaves, has_waiting),
-            DkimSigning::NoneOpens { has_waiting } => unsigned(UnsignedEffect::Waits, has_waiting),
-        };
+    /// Tells how the mail of `domain` stands, unless that was told not long ago.
+    fn tell(&self, domain: &DomainName, standing: Standing, now_unix_ms: i64) {
         let mut told = self.told();
-        if told.get(domain) == Some(&now) {
-            return;
+        if !told.is_recent(domain, standing, now_unix_ms) {
+            // While nobody else tells another thing of it: no call blocks.
+            self.say(&mut told, domain, standing, now_unix_ms);
         }
-        if told.len() >= DKIM_TOLD_DOMAINS_MAX {
-            told.clear();
-        }
-        told.insert(domain.clone(), now);
-        // While nobody else tells another thing of it: neither call blocks.
-        match now {
-            Told::Well => self.alerts.clear(&AlertKey::domain_unsigned(domain)),
-            Told::Unsigned {
+    }
+
+    fn say(&self, told: &mut Told, domain: &DomainName, standing: Standing, now_unix_ms: i64) {
+        told.note(domain, standing, now_unix_ms);
+        let own = AlertKey::domain_unsigned(domain);
+        let mut is_unnamed = false;
+        match standing {
+            Standing::Well => {
+                told.named.remove(domain);
+                self.alerts.clear(&own);
+            }
+            Standing::Lacking {
                 effect,
                 has_waiting,
-            } => self.alerts.raise(Alert::DomainUnsigned {
-                domain: domain.clone(),
-                effect,
-                has_waiting,
-            }),
+            } => {
+                if told.named.len() < DKIM_ALERTS_MAX {
+                    told.named.insert(domain.clone());
+                }
+                is_unnamed = !told.named.contains(domain);
+                if is_unnamed {
+                    // An earlier run may have named it.
+                    self.alerts.clear(&own);
+                } else {
+                    self.alerts.raise(Alert::DomainUnsigned {
+                        domain: domain.clone(),
+                        effect,
+                        has_waiting,
+                    });
+                }
+            }
         }
+        // This one may not be remembered.
+        let others = told.others().max(usize::from(is_unnamed));
+        if others > 0 {
+            self.alerts
+                .raise(Alert::DomainsUnsigned { unnamed: others });
+        } else if told.are_others_told {
+            self.alerts.clear(&AlertKey::domains_unsigned());
+        }
+        told.are_others_told = others > 0;
     }
 
     /// Signs `message`, whose text has `covered`, at `now_unix_ms` with the keys
@@ -315,19 +435,19 @@ impl Signer {
         let mut above = SignedFieldsReader::new(SIGNED_FIELDS_BYTES_MAX);
         above.push(&message.head);
         let (Some(above), Some(fields)) = (above.finish(), &covered.fields) else {
-            return Ok((Outgoing::unsigned(message), Signatures::None));
+            return Ok((Outgoing(message), Signatures::None));
         };
         let Some(domain) = SignedFields::author_domain(&[&above, fields]) else {
-            return Ok((Outgoing::unsigned(message), Signatures::None));
+            return Ok((Outgoing(message), Signatures::None));
         };
         let signing = self.keys.signing(store, &domain).await?;
-        self.tell(&domain, &signing);
+        self.tell(&domain, Standing::of(&signing), now_unix_ms);
         let signers = match signing {
             DkimSigning::NotHosted | DkimSigning::NoKey { .. } => {
-                return Ok((Outgoing::unsigned(message), Signatures::None));
+                return Ok((Outgoing(message), Signatures::None));
             }
             DkimSigning::NoneOpens { .. } => return Err(ReleaseError::DkimKeysUnusable),
-            DkimSigning::With(signers) => signers,
+            DkimSigning::With(signers) | DkimSigning::Partly { signers, .. } => signers,
         };
         let covered = Arc::clone(covered);
         let sign = move || {
@@ -382,12 +502,20 @@ fn signatures(
     signers: &[DkimSigner],
     now_unix_ms: i64,
 ) -> Result<Vec<String>, CryptoError> {
-    let mut names = Vec::new();
+    // A header of a few bytes a field has thousands: they are left alone once
+    // their names alone are too long.
+    let mut names = String::new();
     let mut digest = Sha256Hasher::default();
     SignedFields::each(fields, |name, field| {
-        names.push(name);
-        digest.update(field);
+        if names.len() <= DKIM_SIGNATURE_MAX_BYTES {
+            names.push_str(name);
+            names.push(':');
+            digest.update(field);
+        }
     });
+    if names.len() > DKIM_SIGNATURE_MAX_BYTES {
+        return Ok(Vec::new());
+    }
     let written: usize = fields.iter().map(|part| part.written_bytes()).sum();
     let body_digest = STANDARD.encode(body_digest);
     let mut signers: Vec<&DkimSigner> = signers.iter().collect();
@@ -401,11 +529,13 @@ fn signatures(
         header.word(&format!("d={domain};"));
         header.word(&format!("s={};", signer.selector));
         header.word(&format!("t={};", now_unix_ms.div_euclid(1_000)));
-        for (at, name) in names.iter().enumerate() {
-            let end = if at + 1 == names.len() { ';' } else { ':' };
-            match at {
-                0 => header.word(&format!("h={name}{end}")),
-                _ => header.more(&format!("{name}{end}")),
+        let mut names = names.trim_end_matches(':').split_inclusive(':').peekable();
+        let mut lead = Some("h=");
+        while let Some(name) = names.next() {
+            let end = if names.peek().is_none() { ";" } else { "" };
+            match lead.take() {
+                Some(lead) => header.word(&format!("{lead}{name}{end}")),
+                None => header.more(&format!("{name}{end}")),
             }
         }
         header.word(&format!("bh={body_digest};"));

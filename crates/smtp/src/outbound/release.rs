@@ -91,7 +91,7 @@ impl Unsigned<'_> {
 
 /// Why a message does not leave now.
 #[derive(Debug, thiserror::Error)]
-pub(super) enum ReleaseError {
+pub enum ReleaseError {
     /// The message cannot be read.
     #[error(transparent)]
     Queue(#[from] QueueError),
@@ -192,11 +192,10 @@ pub(super) async fn release<'a>(
         returned: envelope.returned,
         id: envelope.id.as_deref(),
     };
+    let signer = &site.signer;
     let origin = origin_of(&claim.source);
-    let (outgoing, signatures) = site
-        .signer
-        .finish(store, message, origin, now_unix_ms)
-        .await?;
+    let read = signer.read(store, message.text.clone(), origin).await?;
+    let (outgoing, signatures) = signer.finish(store, message, &read, now_unix_ms).await?;
     if let Some(signatures) = signatures {
         if signatures == Signatures::None {
             tracing::debug!(message = %claim.message, "an outbound message leaves unsigned");

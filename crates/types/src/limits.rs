@@ -2919,7 +2919,8 @@ pub const OUTBOUND_SIGNINGS_MAX: usize = 4;
 /// The memory of one of them, the pieces of the message excluded: the fields a
 /// signature covers, in a buffer that grows, and the keys of a domain, which are
 /// held until it is signed even when they left the open ones
-/// ([`DKIM_OPEN_KEYS_BYTES`]). `crates/smtp/tests/signing_memory.rs` measures it.
+/// ([`DKIM_OPEN_KEYS_BYTES`]). `crates/smtp/tests/signing_memory.rs` measures it
+/// as the system counts, and `fuzz/tests/signing_memory.rs` each allocation.
 pub const OUTBOUND_SIGNING_BYTES: u64 = 2 * SIGNED_FIELDS_BYTES_MAX as u64
     + crate::dkim::DkimKeyType::ALL.len() as u64 * DKIM_OPEN_KEY_BYTES;
 
@@ -2936,6 +2937,14 @@ pub const OUTBOUND_TRANSACTIONS_BYTES: u64 = OUTBOUND_TRANSACTIONS_MAX as u64
 /// their DKIM keys, so that the alerts are not asked about at each message. Past
 /// it they are asked again. An initial value.
 pub const DKIM_TOLD_DOMAINS_MAX: usize = 1_024;
+
+/// How long what was told is not told again while mail of the domain leaves: an
+/// alert that found no room is offered again after it. An initial value.
+pub const DKIM_TOLD_AGAIN: Duration = Duration::from_secs(60);
+
+/// The domains without all their signatures that have an alert each; the others
+/// are counted in one more.
+pub const DKIM_ALERTS_MAX: usize = 64;
 
 /// What the connections that wait for a message hold.
 pub const OUTBOUND_IDLE_CONNECTIONS_BYTES: u64 =
@@ -4991,8 +5000,9 @@ pub const INBOUND_UNREAD_ALERT: Duration = Duration::from_secs(60);
 pub const INBOUND_ALERTS_MAX: usize = 64;
 
 const _: () = assert!(
-    INBOUND_ALERTS_MAX + INTENT_SWEEP_FAILURES_REPORTED < ALERTS_OPEN_MAX,
-    "the flows left open leave no room for the other alerts"
+    INBOUND_ALERTS_MAX + INTENT_SWEEP_FAILURES_REPORTED + DKIM_ALERTS_MAX
+        <= ALERTS_OPEN_MAX - ALERTS_OPEN_MAX / 4,
+    "the flows left open and the domains without signatures leave no room for the other alerts"
 );
 
 /// One line of the memory budget.

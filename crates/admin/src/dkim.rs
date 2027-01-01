@@ -173,6 +173,7 @@ pub(crate) fn status_of(refusal: &DkimRefusal) -> StatusCode {
         | DkimRefusal::NoneWaits { .. }
         | DkimRefusal::Changed { .. }
         | DkimRefusal::Unusable { .. }
+        | DkimRefusal::Unreadable { .. }
         | DkimRefusal::TooManyRetired { .. }
         | DkimRefusal::SelectorTaken { .. }
         | DkimRefusal::Signs { .. } => StatusCode::CONFLICT,
