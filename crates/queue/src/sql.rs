@@ -154,7 +154,7 @@ statements! {
          WHERE delivery_records.id = ?1 ORDER BY number";
 
     /// What a bounce needs of a Delivery record.
-    SENT_DELIVERY = "SELECT origin, submitter, recipient_key, status FROM delivery_records
+    SENT_DELIVERY = "SELECT origin, submitter, recipient, status FROM delivery_records
          WHERE id = ?1";
 
     /// Adds the next address of a try.
@@ -201,6 +201,29 @@ statements! {
     PRUNE_DELIVERIES = "DELETE FROM delivery_records WHERE message IN
          (SELECT position FROM outbound_messages WHERE (closed_at, position) <= (?1, ?2))";
     PRUNE_MESSAGES = "DELETE FROM outbound_messages WHERE (closed_at, position) <= (?1, ?2)";
+
+    /// Whether a recipient has a Delivery record with a status, submitted from one
+    /// time to another.
+    RECORDED_SINCE = "SELECT 1
+         FROM delivery_records INDEXED BY delivery_records_by_recipient
+         WHERE recipient_key = ?1 AND submitted_at BETWEEN ?2 AND ?3
+               AND origin = ?4 AND submitter = ?5 AND status = ?6 LIMIT 1";
+    /// The Delivery records without a message that ended before a time, in order.
+    SUPPRESSED_BEFORE = "SELECT status_at, id
+         FROM delivery_records INDEXED BY delivery_records_by_status
+         WHERE status = ?1 AND status_at < ?2 AND message IS NULL
+         ORDER BY status_at, id LIMIT ?3";
+    PRUNE_SUPPRESSED_EVENTS = "DELETE FROM delivery_events WHERE delivery IN
+         (SELECT id FROM delivery_records INDEXED BY delivery_records_by_status
+          WHERE status = ?1 AND (status_at, id) <= (?2, ?3) AND message IS NULL)";
+    PRUNE_SUPPRESSED = "DELETE FROM delivery_records INDEXED BY delivery_records_by_status
+         WHERE status = ?1 AND (status_at, id) <= (?2, ?3) AND message IS NULL";
+    /// The Delivery records that came to a status from one time to another, each
+    /// with what its last event says.
+    ENDED_BETWEEN = "SELECT origin, submitter, recipient_key, status_at,
+                (SELECT detail FROM delivery_events WHERE delivery = id
+                 ORDER BY number DESC LIMIT 1)
+         FROM delivery_records WHERE status = ?1 AND status_at BETWEEN ?2 AND ?3";
 
     /// What the Sending identities sent from a minute on.
     SENDING_COUNTS = "SELECT identity, minute, recipients FROM sending_counts WHERE minute >= ?1";

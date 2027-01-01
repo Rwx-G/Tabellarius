@@ -165,6 +165,11 @@ fn a_bounce_reaches_its_record_and_a_forged_one_does_not() {
         };
         assert_eq!(counted(&server, outcome), expected, "{outcome:?}");
     }
+    let list = ["sending-identity", "suppression", "list", submission::SHOP];
+    let list = site.administer(&list);
+    for (recipient, is_there) in recipients.iter().zip([true, false, true]) {
+        assert_eq!(list.contains(recipient), is_there, "{list}");
+    }
     let log = server.stop();
     assert!(!log.contains("elsewhere"), "{log}");
     assert_eq!(log.matches("bounce received").count(), 3, "{log}");

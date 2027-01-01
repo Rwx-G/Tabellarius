@@ -118,7 +118,7 @@ development_status:
   5-7-authenticate-receivers-with-dane: done
   5-8-offer-post-quantum-tls-with-a-classical-fallback-and-an-oppo: ready-for-dev
   5-9-attribute-every-bounce-to-its-message-and-recipient: done
-  5-10-classify-bounces-and-keep-a-suppression-list-per-identity: in-progress
+  5-10-classify-bounces-and-keep-a-suppression-list-per-identity: done
   5-11-search-the-delivery-history-and-read-a-decoded-delivery-reco: ready-for-dev
   5-12-add-one-click-unsubscribe-for-list-identities: ready-for-dev
   epic-5-retrospective: optional

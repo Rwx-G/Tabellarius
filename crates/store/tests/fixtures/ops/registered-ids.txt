@@ -79,6 +79,9 @@
 9 queue 6 ExpireOutbound does-not-grow
 9 queue 7 PruneOutbound does-not-grow
 9 queue 8 RecordBounce grows
+9 queue 9 RecordSuppressed grows
+9 queue 10 EndSuppressed does-not-grow
+9 queue 11 PruneSuppressed does-not-grow
 10 auth 1 IssueActivationLink grows
 10 auth 2 RedeemActivationLink grows
 10 auth 3 ReplacePasswordHash grows

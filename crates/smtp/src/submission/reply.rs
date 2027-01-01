@@ -3,7 +3,8 @@
 use std::time::Duration;
 
 use tabellarius_mime::InvalidHeader;
-use tabellarius_queue::NoPlaces;
+use tabellarius_queue::{NoPlaces, SuppressedBy};
+use tabellarius_types::utc::Utc;
 
 use crate::reply::{Reply, fixed};
 
@@ -99,6 +100,24 @@ impl Reply {
             )
             .into(),
             ..Self::TOO_MANY_RECIPIENTS
+        }
+    }
+
+    /// The Suppression list of the identity has the recipient. Who submits may
+    /// know why and for how long: it is their list.
+    pub(super) fn suppressed(by: SuppressedBy) -> Self {
+        let until = by
+            .expires_at_unix_ms
+            .map(|at| format!(" until {}", Utc(at)));
+        Self {
+            code: 550,
+            enhanced: Some((7, 1)),
+            text: format!(
+                "The Suppression list of this identity has this recipient ({}){}",
+                by.cause,
+                until.unwrap_or_default()
+            )
+            .into(),
         }
     }
 

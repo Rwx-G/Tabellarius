@@ -60,6 +60,12 @@
 //! come back at once, without a try being counted, as long as the attempt gave one
 //! of the others a final result.
 //!
+//! # Who gets nothing
+//!
+//! Before each attempt the recipients are looked up in the Suppression list of
+//! their identity, which may have them since they were queued. One that is there
+//! ends without a connection, unless this server hosts its domain by now.
+//!
 //! # What stays apart
 //!
 //! A domain has a part of the attempts under way
@@ -140,6 +146,9 @@ pub enum Event<'a> {
         /// again.
         is_expired: bool,
     },
+    /// A recipient ended without an attempt, since the Suppression list of its
+    /// identity has it, and that is committed.
+    Suppressed,
     /// An address was connected to, or a message went over a connection that
     /// was there, and this is how it was protected.
     Connected(&'a Protection),
@@ -427,8 +436,44 @@ impl<N: Network> Delivery<N> {
     }
 }
 
+/// Ends the recipients of `claim` that a Suppression list has by now. Whether
+/// one is left to deliver to.
+///
+/// No list counts for a domain that is hosted here now: its entries are from
+/// when another server had it, and who submits is not refused for them either.
+async fn is_anybody_left<N: Network>(shared: &Shared<N>, claim: &mut Claim) -> bool {
+    if (shared.site.is_hosted)(&claim.domain) {
+        return true;
+    }
+    let message = claim.message;
+    let ended = shared.outbound.end_suppressed(&shared.store, claim).await;
+    match ended {
+        Ok(ended) => {
+            for delivery in ended {
+                tracing::info!(%message, %delivery, outcome = "suppressed", "not sent");
+                (shared.site.happened)(Event::Suppressed);
+            }
+            !claim.recipients.is_empty()
+        }
+        Err(error) => {
+            tracing::error!(%message, %error, "cannot look for the recipients of a message in the Suppression lists");
+            false
+        }
+    }
+}
+
 /// Makes the attempt of `claim`, which ends alone if it panics.
-async fn attempt<N: Network>(shared: &Arc<Shared<N>>, claim: Claim) -> Ended {
+async fn attempt<N: Network>(shared: &Arc<Shared<N>>, mut claim: Claim) -> Ended {
+    let is_anybody_left = unless_panic(is_anybody_left(shared, &mut claim)).await;
+    if is_anybody_left != Some(true) {
+        if is_anybody_left.is_none() {
+            let message = claim.message;
+            tracing::error!(%message, "a look into the Suppression lists panicked");
+            (shared.site.happened)(Event::Panicked);
+        }
+        shared.connections.stop_waiting(&claim.domain);
+        return Ended::NotDialed;
+    }
     let mut attempt = Attempt::new(shared, &claim);
     let Some(ended) = unless_panic(attempt.run()).await else {
         let message = claim.message;

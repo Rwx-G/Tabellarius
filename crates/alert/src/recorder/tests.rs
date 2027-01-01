@@ -1,6 +1,7 @@
 //! The sink over real stores: one alert per condition, what a refused or
 //! late op costs, pruning, listing and replay.
 
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
@@ -11,6 +12,7 @@ use tabellarius_types::ManualClock;
 use tabellarius_types::alert::{HeldEffect, UnsignedEffect};
 use tabellarius_types::egress::reputation::Asked;
 use tabellarius_types::host::DomainName;
+use tabellarius_types::id::{AllocatedId, SendingIdentityId};
 use tabellarius_types::intent::IntentKind;
 use tabellarius_types::limits::{ALERT_RETENTION, ALERTS_LISTED_MAX};
 
@@ -393,6 +395,13 @@ async fn what_the_server_checks_is_still_open_after_a_start() {
             has_waiting: false,
         }),
         AlertKind::DomainsUnsigned => Some(Alert::DomainsUnsigned { unnamed: 1 }),
+        AlertKind::SendingPolicy => Some(Alert::SendingRefusedForPolicy {
+            identity: SendingIdentityId::from_allocated(NonZeroU64::MIN),
+            name: "shop".to_owned(),
+            recipients: 1,
+            last_code: "5.7.26".to_owned(),
+            domains: vec!["example.net".to_owned()],
+        }),
     };
     let raised: Vec<Alert> = AlertKind::ALL.into_iter().filter_map(alert_of).collect();
     let site = Site::new();

@@ -55,7 +55,8 @@
 #           enforces one goes there alone, and waits where no server is as the
 #           policy asks; one that is tested changes nothing. The server can
 #           validate nothing there: mail goes out without DANE, and one alert
-#           says so.
+#           says so. An address a peer calls dead is refused to the identity
+#           after that, until it is taken off the Suppression list.
 #   imap    imaptest, the tester of Dovecot, runs each of its scripts against
 #           the server, then many clients at once: in one Mailbox, as they
 #           are, with QRESYNC, and with stops to compare what they know, then

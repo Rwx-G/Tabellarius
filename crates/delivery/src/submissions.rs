@@ -10,14 +10,18 @@ use std::time::Duration;
 use tabellarius_directory::{AccountState, Directory, Resolution, Snapshot};
 use tabellarius_queue::{
     Envelope, InvalidMessage, NoPlaces, Outbound, OutboundId, OutboundMessage, OutboundRecipient,
-    Places, QueueError, Recipient, Route, SendingCounts, Source, Target, TlsRequirement, submit,
+    Places, QueueError, QueueFamily, Recipient, Route, SendingCounts, Source, SuppressedRecipient,
+    Target, TlsRequirement, record_suppressed, submit, suppressed_op,
 };
 use tabellarius_spam::ServerFindings;
 use tabellarius_store::{DatabaseName, Store};
 use tabellarius_types::actor::{Actor, Principal};
 use tabellarius_types::address_key::AddressKey;
 use tabellarius_types::clock::milliseconds;
-use tabellarius_types::limits::{SUBMISSIONS_ACCEPTED_AT_ONCE, SUBMISSIONS_LARGE_ACCEPTED_AT_ONCE};
+use tabellarius_types::limits::{
+    SUBMISSIONS_ACCEPTED_AT_ONCE, SUBMISSIONS_LARGE_ACCEPTED_AT_ONCE,
+    SUPPRESSED_RECORDS_WAITING_MAX,
+};
 use tabellarius_types::sending::SendingLimits;
 use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore};
 
@@ -37,6 +41,9 @@ pub struct SubmittedMail<S> {
     /// them back if nothing of it is stored, and keeps them if that is not
     /// known. Without them it is not taken ([`SubmitError::NoPlaces`]).
     pub limits: SendingLimits,
+    /// The recipients they may not write to. The message does not go there, and
+    /// they take no place: each has its Delivery record, with the message.
+    pub suppressed: Vec<SuppressedRecipient>,
     /// What the client said of it, its size, and the lines of the `Received`
     /// header to put above it. The address of the client is kept for the
     /// copies of the local recipients alone.
@@ -207,6 +214,8 @@ pub struct Submissions {
     /// Taken before one of `turns`, by the large messages.
     large_turns: Arc<Semaphore>,
     turns: Arc<Semaphore>,
+    /// The room for refused recipients that wait to be recorded.
+    refusals: Arc<Semaphore>,
     recordings: Tasks,
 }
 
@@ -231,6 +240,7 @@ impl Submissions {
             counts,
             large_turns: Arc::new(Semaphore::new(SUBMISSIONS_LARGE_ACCEPTED_AT_ONCE)),
             turns: Arc::new(Semaphore::new(SUBMISSIONS_ACCEPTED_AT_ONCE)),
+            refusals: Arc::new(Semaphore::new(SUPPRESSED_RECORDS_WAITING_MAX)),
             recordings: Tasks::default(),
         }
     }
@@ -284,6 +294,36 @@ impl Submissions {
         };
         let queued = self.recordings.start(recording).await;
         queued.unwrap_or(Err(SubmitError::Unknown(None)))
+    }
+
+    /// Records `recipients`, each address once, which `source` may not write to
+    /// and which a transaction without a message named at `at_unix_ms`. Returns
+    /// at once. They are not recorded, which the log says, while those of
+    /// [`SUPPRESSED_RECORDS_WAITING_MAX`] transactions wait.
+    pub fn note_suppressed(
+        &self,
+        store: &Arc<Store>,
+        source: Source,
+        at_unix_ms: i64,
+        recipients: Vec<SuppressedRecipient>,
+    ) {
+        let count = recipients.len();
+        let Ok(room) = Arc::clone(&self.refusals).try_acquire_owned() else {
+            tracing::warn!(
+                count,
+                "suppressed recipients are not recorded, too many at once"
+            );
+            return;
+        };
+        let store = Arc::clone(store);
+        // Nobody waits for it.
+        drop(self.recordings.start(async move {
+            let recorded = record_suppressed(&store, source, at_unix_ms, recipients);
+            if let Err(error) = recorded.await {
+                tracing::error!(count, "suppressed recipients are not recorded: {error}");
+            }
+            drop(room);
+        }));
     }
 
     /// Waits for the turn of a message with `envelope`, and says where its
@@ -415,19 +455,21 @@ where
     let external = recipients.len() - local;
     let (size, text) = (mail.envelope.size, mail.text);
     let id = mail.envelope.received_id.clone();
-    let Source::Identity(identity) = mail.source;
+    let (source, submitted_at_unix_ms) = (mail.source, mail.submitted_at_unix_ms);
+    let Source::Identity(identity) = source;
+    let suppressed = mail.suppressed;
     let permit = StorePermit::new(mail.may_be_stored);
     let recorded = store.recorded_time_unix_ms();
     let recorded = recorded.map_err(|error| SubmitError::NotStored(Box::new(error.into())))?;
-    let tried_from = mail.submitted_at_unix_ms.max(recorded);
+    let tried_from = submitted_at_unix_ms.max(recorded);
     let asked = Arc::clone(&permit);
     let message = OutboundMessage {
-        source: mail.source,
+        source,
         envelope: mail.envelope,
         recipients,
         findings: kept(&ServerFindings::default()),
         tls: mail.tls,
-        submitted_at_unix_ms: mail.submitted_at_unix_ms,
+        submitted_at_unix_ms,
         expires_at_unix_ms: tried_from.saturating_add(milliseconds(mail.lifetime)),
         body: move || Permitted {
             text: Announced::new(text(), size),
@@ -436,8 +478,12 @@ where
     };
     let is_asked = AtomicBool::new(false);
     let actor = Actor::new(Principal::System);
-    let queued = submit(store, actor, message, |message, batch| {
+    let queued = submit(store, actor, message, |message, mut batch| {
         is_asked.store(true, Ordering::Relaxed);
+        if !suppressed.is_empty() {
+            let op = suppressed_op(Some(message), source, submitted_at_unix_ms, suppressed);
+            batch.push::<QueueFamily>(op);
+        }
         async move {
             if local > 0 {
                 let started = start_fan_out(store, fan_outs, message.inbound(), batch);

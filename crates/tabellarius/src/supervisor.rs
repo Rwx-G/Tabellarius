@@ -83,7 +83,7 @@ use crate::shadow::{Shadow, Turns, Writing};
 use crate::spam::{self, RejectionLog};
 use crate::submission::{StoredIdentities, SubmissionPorts};
 use crate::web_pages;
-use crate::{dns_status, exit_status, logging, maintenance, secrets, watchdog};
+use crate::{dns_status, exit_status, logging, maintenance, policy_refusals, secrets, watchdog};
 
 /// What a caller of [`serve`] adds to the server: it receives the admin API,
 /// the store and the alerts it acts on, the metrics and the background tasks of
@@ -492,7 +492,15 @@ impl Server {
             Arc::clone(&delivery),
             Arc::clone(&directory),
         ));
-        let outbound = Arc::new(Outbound::new(Arc::clone(&self.clock)));
+        let identities = Identities::load(store)
+            .await
+            .map_err(|error| format!("cannot load the Sending identities: {}", describe(&error)))?;
+        let identities = Arc::new(identities);
+        let outbound = Outbound::new(Arc::clone(&self.clock)).with_suppressions(
+            Arc::clone(&identities),
+            self.outbound.suppression_retention(),
+        );
+        let outbound = Arc::new(outbound);
         let sending_counts = SendingCounts::load(store, Arc::clone(&self.clock))
             .await
             .map_err(|error| {
@@ -512,10 +520,6 @@ impl Server {
             missed: Arc::default(),
             writing: Writing::default(),
         });
-        let identities = Identities::load(store)
-            .await
-            .map_err(|error| format!("cannot load the Sending identities: {}", describe(&error)))?;
-        let identities = Arc::new(identities);
         let bounce_keys = BounceKeys::load(store, self.clock.now_unix_ms())
             .await
             .map_err(|error| {
@@ -530,6 +534,7 @@ impl Server {
             store: Arc::clone(store),
             keys: Arc::clone(&bounce_keys),
             identities: Arc::clone(&identities),
+            queue: Arc::clone(&outbound),
             delivery: Arc::clone(&delivery),
             clock: Arc::clone(&self.clock),
             happened: Box::new(move |outcome| metrics.count_bounce(outcome)),
@@ -583,11 +588,13 @@ impl Server {
             directory: Arc::clone(&directory),
             submissions: Arc::clone(&submissions),
             counts: Arc::clone(&sending_counts),
+            queue: Arc::clone(&outbound),
             inbound: self.smtp_inbound.clone(),
             outbound: self.outbound.clone(),
             settings: Arc::clone(&settings),
             metrics: Arc::clone(&self.metrics),
             faults: SignInFaults::new(Arc::clone(&self.clock)),
+            lookup_faults: SignInFaults::new(Arc::clone(&self.clock)),
             giving_up: giving_up.clone(),
         };
         let submission = SubmissionPorts::new(
@@ -738,6 +745,16 @@ impl Server {
                 self.scrubber.clone(),
                 Arc::clone(&self.clock),
                 MAINTENANCE_INTERVAL,
+            ),
+        ));
+        background.spawn(job(
+            "policy-refusals",
+            stop.child_token(),
+            policy_refusals::watch(
+                Arc::clone(store),
+                Arc::clone(&self.clock),
+                Arc::clone(&identities),
+                Arc::clone(alerts),
             ),
         ));
         let (recorder, recorded_in) = (Arc::clone(alerts), Arc::clone(store));

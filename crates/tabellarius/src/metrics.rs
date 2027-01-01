@@ -66,6 +66,7 @@ const fn submission_event_name(event: SubmissionEvent) -> &'static str {
         SubmissionEvent::HourLimit => "hour_limit",
         SubmissionEvent::DayLimit => "day_limit",
         SubmissionEvent::RecipientRefused => "recipient_refused",
+        SubmissionEvent::RecipientSuppressed => "recipient_suppressed",
         SubmissionEvent::RecipientDeferred => "recipient_deferred",
         SubmissionEvent::MessageLimit => "message_limit",
         SubmissionEvent::SendingOff => "sending_off",
@@ -539,7 +540,7 @@ impl Metrics {
         let outbound_recipients = Family::default();
         registry.register(
             "outbound_recipients",
-            "Results of the attempts to deliver to mail servers, one for each recipient",
+            "Results of the mail for other servers, one for each recipient and attempt",
             outbound_recipients.clone(),
         );
         let outbound_failures = Family::default();
@@ -783,6 +784,10 @@ impl Metrics {
         match event {
             OutboundEvent::Recipient { result, is_expired } => {
                 self.count_result(result, is_expired);
+            }
+            OutboundEvent::Suppressed => {
+                let outcome = ("outcome", "suppressed");
+                self.outbound_recipients.get_or_create(&[outcome]).inc();
             }
             OutboundEvent::Connected(protection) => {
                 let protection = ("protection", protection_name(protection));
@@ -1107,6 +1112,7 @@ mod tests {
             is_expired: true,
         });
         metrics.count_expired(2);
+        metrics.count_outbound(OutboundEvent::Suppressed);
         let tls = Protection::Tls {
             version: "TLSv1.3".to_owned(),
             group: None,
@@ -1130,6 +1136,7 @@ mod tests {
             "tabellarius_outbound_recipients_total{outcome=\"deferred\"} 1",
             "tabellarius_outbound_recipients_total{outcome=\"refused\"} 1",
             "tabellarius_outbound_recipients_total{outcome=\"expired\"} 3",
+            "tabellarius_outbound_recipients_total{outcome=\"suppressed\"} 1",
             "tabellarius_outbound_failures_total{cause=\"reply\"} 3",
             "tabellarius_outbound_panics_total 1",
             "tabellarius_outbound_connections 3",

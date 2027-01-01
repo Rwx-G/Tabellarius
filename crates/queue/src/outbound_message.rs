@@ -20,6 +20,7 @@ use crate::message::{
     versioned,
 };
 use crate::ops::stored;
+use crate::suppressed::SuppressedBy;
 
 /// Why a row of the messages that leave cannot be read.
 #[derive(Debug, thiserror::Error)]
@@ -109,6 +110,9 @@ coded! {
     Dropped = 7,
     /// The receiver had taken it, and reported by mail that it gave it up.
     BouncedAsync = 8,
+    /// The Suppression list of its identity had the recipient, so nothing was
+    /// sent to it.
+    Suppressed = 9,
 }
 
 coded! {
@@ -227,6 +231,8 @@ const PARAMETERS_VERSION: u8 = 1;
 const DETAIL_VERSION: u8 = 1;
 /// The report alone: a bounce has nothing else.
 const REPORT_VERSION: u8 = 2;
+/// What suppressed the recipient, alone too.
+const SUPPRESSED_VERSION: u8 = 3;
 
 /// The value of `row`, which has `version`.
 pub(crate) fn of_version<T: for<'de> Deserialize<'de>>(
@@ -500,24 +506,33 @@ pub struct EventDetail {
     /// What the receiver reported, for a bounce, which has nothing else.
     #[serde(skip)]
     pub report: Option<Box<BounceReport>>,
+    /// What kept the recipient from being written to, when something did: there
+    /// is nothing else then.
+    #[serde(skip)]
+    pub suppressed_by: Option<SuppressedBy>,
 }
 
 impl EventDetail {
     pub(crate) fn to_row(&self) -> Result<Vec<u8>, CodecError> {
-        match &self.report {
-            Some(report) => versioned(REPORT_VERSION, report),
-            None => versioned(DETAIL_VERSION, self),
+        match (&self.report, &self.suppressed_by) {
+            (Some(report), _) => versioned(REPORT_VERSION, report),
+            (None, Some(by)) => versioned(SUPPRESSED_VERSION, by),
+            (None, None) => versioned(DETAIL_VERSION, self),
         }
     }
 
     pub(crate) fn from_row(row: &[u8]) -> Result<Self, EnvelopeError> {
-        if row.first() == Some(&REPORT_VERSION) {
-            return Ok(Self {
+        match row.first() {
+            Some(&REPORT_VERSION) => Ok(Self {
                 report: Some(of_version(row, REPORT_VERSION)?),
                 ..Self::default()
-            });
+            }),
+            Some(&SUPPRESSED_VERSION) => Ok(Self {
+                suppressed_by: Some(of_version(row, SUPPRESSED_VERSION)?),
+                ..Self::default()
+            }),
+            _ => of_version(row, DETAIL_VERSION),
         }
-        of_version(row, DETAIL_VERSION)
     }
 }
 

@@ -200,7 +200,7 @@ impl Server {
         done.await.expect("resumed");
     }
 
-    async fn delete(&self) {
+    pub(crate) async fn delete(&self) {
         let done = self.identities.delete(&self.store, peer(), AT, shop());
         done.await.expect("deleted");
     }

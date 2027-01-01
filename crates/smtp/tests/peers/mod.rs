@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+use tabellarius_audit::AuditFamily;
 use tabellarius_crypto::{SigningKey, SigningKeyType};
 use tabellarius_directory::DirectoryFamily;
 use tabellarius_dns::rdata::MX;
@@ -17,7 +18,7 @@ use tabellarius_dns::{Absence, Answer as Dns, Dane, Found, HostAddresses, RData,
 use tabellarius_fetch::{
     Failure, FailureKind, Found as Applied, KeepError, KeptPolicy, Policy, PolicyId,
 };
-use tabellarius_identity::DkimKeys;
+use tabellarius_identity::{DkimKeys, IdentityFamily};
 use tabellarius_queue::{
     Attempt, DeliveryRecord, DeliveryStatus, Envelope, Findings, Outbound, OutboundMessage,
     OutboundRecipient, QueueFamily, Recipient, Route, Source, TlsRequirement, attempts,
@@ -25,7 +26,8 @@ use tabellarius_queue::{
 };
 use tabellarius_smtp::outbound::{Delivery, Event, Network, ReturnPath, Signer, Site, Sources};
 use tabellarius_store::{
-    DatabaseName, IntentRegistry, JOURNAL_COMMIT_INTERVAL, KeyringFamily, Registry, SequenceFamily,
+    DatabaseName, IntentRegistry, JOURNAL_COMMIT_INTERVAL, KeyringFamily, MailboxFamily, Registry,
+    SequenceFamily,
 };
 use tabellarius_tls::{
     Accepted, Certificate, Certificates, ClientTls, PolicyText, ServerTls, Serves, TrustAnchors,
@@ -737,6 +739,12 @@ impl Counts {
             .count()
     }
 
+    /// How many recipients ended since a Suppression list has them.
+    pub fn suppressed(&self) -> usize {
+        let events = self.0.lock().unwrap();
+        events.iter().filter(|event| *event == "Suppressed").count()
+    }
+
     /// How many recipients ended because their time was over.
     pub fn expired(&self) -> usize {
         let events = self.0.lock().unwrap();
@@ -775,8 +783,11 @@ pub fn registry() -> Registry {
     let registry = Registry::builder()
         .family::<KeyringFamily>()
         .family::<SequenceFamily>()
+        .family::<AuditFamily>()
         // Whoever signs looks there whether the domain of an author is hosted.
         .family::<DirectoryFamily>()
+        .family::<MailboxFamily>()
+        .family::<IdentityFamily>()
         .family::<QueueFamily>();
     registry.build().expect("a registry")
 }

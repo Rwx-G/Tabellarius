@@ -1,6 +1,6 @@
 # Bounces and Suppression lists
 
-What the server makes of a message that another server refuses for good, and who an application writes to no more because of it. In this version the lists are there, and nothing adds to them yet: a failure is in the Delivery history alone.
+What the server makes of a message that another server refuses for good, and who an application writes to no more because of it. A failure is what a server answers while the message is given to it, or what the report says that comes back later to the return path of the message.
 
 Each Sending identity has a Suppression list: the recipients it writes to no more, because their server said that the address is none. Mail to dead addresses is what ruins the reputation of a server first. The list is that of one identity: another one, and the Users, still write to the address.
 
@@ -9,7 +9,7 @@ Each Sending identity has a Suppression list: the recipients it writes to no mor
 A failure has one of three classes:
 
 - **Invalid address.** The recipient goes on the Suppression list of the identity.
-- **Policy.** The receiver wants no mail of this sender or of this server. The address is good, so it goes on no list.
+- **Policy.** The receiver wants no mail of this sender or of this server. The address is good, so it goes on no list, and an alert tells the Administrator.
 - **Other.** The message failed, and nothing else follows. Everything the table below does not name is of this class: a full mailbox (`5.2.2`), a domain that does not exist (`5.1.2`), which may be back tomorrow, or a `550` without an enhanced code, which servers give for a missing mailbox and for a policy alike. Some large receivers name no enhanced code, so mail to their dead addresses goes on failing.
 
 | Codes | What they say | Class | Source |
@@ -29,9 +29,9 @@ How the codes are read:
 
 - The basic code says whether a failure is for good. `450 5.1.1` is not, so the message is tried again. An enhanced code counts when it agrees with the basic one, and then it decides.
 - A message whose time in the queue is over puts nobody on a list, whatever the last answer was.
-- An address is invalid only when the answer is to the recipient, or to a message that went to this one recipient, never to what comes before. An answer to a message that went to several does not say which address is none.
+- An address is invalid only when the answer is to the recipient, or to a message that went to this one recipient, never to what comes before. The server gives the message to each recipient apart, so that an answer is about one.
 - A domain whose DNS says that it takes no mail (a null MX) is as `5.1.10`, without a question to a server. One that does not exist, or has no server, is as `5.1.2`.
-- In a report that comes back later, the `Status` counts, unless it is only `5.0.0` and the report repeats an answer that says more. The report has to be about the address that was written to: one about the address a forward there leads to does not count. Some servers, such as Exim, name the address they were given even then, and nothing tells the two apart.
+- A report that comes back later counts once, for the recipient whose return path it came to, and only when it says that the message failed: a notice that it is late or went on, and an automatic answer, change nothing. Its `Status` counts, unless it is only `5.0.0` and the report repeats an answer that says more. A `Status` of an invalid address needs the answer to say the same, when the report repeats one of SMTP: some relays make up `5.1.1` from a bare `550`. Otherwise that answer counts, so a policy in it has its alert. The report has to be about the address that was written to: one about the address a forward there leads to does not count. Some servers, such as Exim, name the address they were given even then, and nothing tells the two apart.
 
 ## Answers that are known
 
@@ -40,6 +40,28 @@ A few receivers give one code to several things. An answer of this table, from a
 | Receiver | Code | Words | What it is | Source, and when it was read |
 |---|---|---|---|---|
 | `google.com` `googlemail.com` | `5.2.1` | `receiving` `rate` | too much mail at once | <https://knowledge.workspace.google.com/admin/support/troubleshooting/gmail-smtp-errors-and-codes>, 2027-01-01 |
+
+## What becomes of mail to an address on the list
+
+The application is told at `RCPT`, with the reason and the end of the entry:
+
+```text
+550 5.7.1 The Suppression list of this identity has this recipient (invalid-address) until 2027-06-30 08:15:00 UTC
+```
+
+- The other recipients of the message are taken, and this one counts in no limit of the identity. A message to each address of an old list closes no session either, short of a number that is there for a client that never ends (`SUBMISSION_SUPPRESSED_TRANSACTIONS_MAX`).
+- The Delivery history has the refusal, with the entry that caused it: with the message when one was accepted for the others, else alone. The same recipient has one such record in 60 minutes at most, whatever the messages. The metric `tabellarius_submission_events_total{event="recipient_suppressed"}` counts each.
+- One transaction has as many such recipients recorded as a message may have at most. The next one is told `452`, to be named again in another transaction.
+- An address of a domain that this server hosts is never refused so: whether it is there is known here.
+- While the list cannot be read, a recipient is told `451`, to come again later.
+
+Mail that waits in the queue already is looked at again before each attempt: it ends as `suppressed`, and no server is asked. Here too the list does not count for a domain that this server hosts by then.
+
+## The alert about a policy
+
+An identity has one alert while a receiver refused a message of it for a policy in the last 24 hours. `tabellarius admin alerts list` shows it: how many recipients, the last code, and the last 3 domains. A message whose time in the queue was over counts when its last answer was about a policy, `4.7` included. The alert is checked every 5 minutes from the Delivery history, and goes by itself once it finds no such refusal in that time. The number and the domains are brought up to date once in 60 minutes. Another code is there at the next check, once in that time.
+
+What to look at first: SPF, DKIM and DMARC of the domain the identity sends as, then the reputation of the address the server sends from, then what the application sends.
 
 ## The list of an identity
 

@@ -10,7 +10,9 @@
 //! [`serve_submission`] takes mail from Sending identities, over TLS alone.
 //! What it needs is in [`SubmissionSite`]. An identity sends as the addresses it
 //! has, in `MAIL` and in `From`, and to as many recipients as its limits say:
-//! they are looked at before the message is sent, and taken by who stores it.
+//! they are looked at before the message is sent, and taken by who stores it. A
+//! recipient on the Suppression list of its identity is refused, and the others
+//! proceed.
 //! [`SubmittedText`] is the message with its header written again: without blind
 //! recipients and without the address of the client, which no header, reply or
 //! line of the logs has. An access that is over ends its session at once, but for
@@ -196,5 +198,5 @@ pub use server::{
 pub use submission::{
     AccessEnd, Submission, SubmissionAccess, SubmissionClient, SubmissionCredential,
     SubmissionEvent, SubmissionRefusal, SubmissionServer, SubmissionSite, SubmissionStart,
-    Submitted, SubmittedReader, SubmittedText, serve_submission,
+    Submitted, SubmittedReader, SubmittedText, SuppressionUnread, serve_submission,
 };

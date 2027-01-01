@@ -568,6 +568,26 @@ async fn closed_records_slow_no_search() {
         ),
         (&by_time, "delivery_records_by_time ("),
         (
+            sql::RECORDED_SINCE,
+            "delivery_records_by_recipient (recipient_key=? AND submitted_at>? AND submitted_at<?)",
+        ),
+        (
+            sql::SUPPRESSED_BEFORE,
+            "delivery_records_by_status (status=? AND status_at<?)",
+        ),
+        (
+            sql::PRUNE_SUPPRESSED,
+            "delivery_records_by_status (status=? AND status_at<?)",
+        ),
+        (
+            sql::PRUNE_SUPPRESSED_EVENTS,
+            "delivery_records_by_status (status=? AND status_at<?)",
+        ),
+        (
+            sql::ENDED_BETWEEN,
+            "delivery_records_by_status (status=? AND status_at>? AND status_at<?)",
+        ),
+        (
             others[7].1,
             "delivery_records_by_status (status=? AND status_at>?)",
         ),

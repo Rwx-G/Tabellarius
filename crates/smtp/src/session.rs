@@ -113,6 +113,13 @@ pub(crate) trait Policy: Sized + Send {
         pending()
     }
 
+    /// Whether the commands of a transaction that the peer gives up, which had
+    /// `mail` and so many `RCPT`, are not counted as commands that brought
+    /// nothing ([`SMTP_IDLE_COMMANDS_MAX`]).
+    fn is_excused(&mut self, _: &Self::Mail, _recipient_commands: usize) -> bool {
+        false
+    }
+
     /// Says in the reply to `EHLO` what this session offers.
     fn offer(session: &Session<Self>, reply: &mut EhloResponse<&str>);
 
@@ -234,12 +241,18 @@ pub(crate) struct Introduction {
     pub(crate) is_extended: bool,
 }
 
+/// What a client says for a message none of whose recipients is taken, beside
+/// `RCPT`: `MAIL`, `DATA` and `RSET`.
+const COMMANDS_WITHOUT_RECIPIENT: usize = 3;
+
 /// What came since `MAIL`.
 pub(crate) struct Transaction<Mail> {
     pub(crate) mail: Mail,
     max_size: usize,
     /// The `RCPT` commands, whatever came of them.
     recipient_commands: usize,
+    /// The commands since `MAIL`, and that one, that count as idle.
+    idle_commands: usize,
     is_recipient_refused: bool,
     is_recipient_deferred: bool,
     incoming: Option<Incoming>,
@@ -252,6 +265,7 @@ impl<Mail> Transaction<Mail> {
             mail,
             max_size,
             recipient_commands: 0,
+            idle_commands: 1,
             is_recipient_refused: false,
             is_recipient_deferred: false,
             incoming: None,
@@ -381,6 +395,9 @@ impl<P: Policy> Session<P> {
     ) -> io::Result<Turn<P::Event>> {
         if self.is_idle(&line) {
             self.idle_commands += 1;
+            if let Some(transaction) = &mut self.transaction {
+                transaction.idle_commands += 1;
+            }
             if self.idle_commands > SMTP_IDLE_COMMANDS_MAX {
                 return Ok(Turn::Close(
                     Reply::TOO_MANY_COMMANDS,
@@ -767,7 +784,14 @@ impl<P: Policy> Session<P> {
 
     /// Leaves nothing of the transaction, if there is one.
     pub(crate) fn give_up(&mut self) {
-        self.transaction = None;
+        if let Some(transaction) = self.transaction.take()
+            && self
+                .policy
+                .is_excused(&transaction.mail, transaction.recipient_commands)
+        {
+            let spent = transaction.idle_commands.min(COMMANDS_WITHOUT_RECIPIENT);
+            self.idle_commands = self.idle_commands.saturating_sub(spent);
+        }
         self.policy.forget_message();
         self.refused_chunks = None;
         if self.message_id.is_some() && !self.is_with_the_delivery {

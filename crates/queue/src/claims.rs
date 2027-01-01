@@ -5,9 +5,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use tabellarius_identity::{Failure, Identities, SuppressionPeriod};
 use tabellarius_store::{Batch, Rounds, Store, StoreError};
 use tabellarius_types::Clock;
 use tabellarius_types::actor::{Actor, Origin, Principal};
+use tabellarius_types::address_key::AddressKey;
 use tabellarius_types::clock::milliseconds;
 use tabellarius_types::host::DomainName;
 use tabellarius_types::id::DeliveryId;
@@ -16,14 +18,17 @@ use tabellarius_types::limits::{
 };
 use tokio::sync::Notify;
 
+use crate::failure_classes::Judgment;
 use crate::inbound::{QUEUE, QueueError, is_open, release};
 use crate::message::{OutboundId, Recipient};
-use crate::ops::{QueueFamily, QueueOp};
+use crate::ops::{QueueFamily, QueueOp, stored};
 use crate::outbound_message::{
-    AttemptResult, DamagedRow, OutboundEnvelope, Source, TlsRequirement, id_of, parameters_from_row,
+    Answer, AnsweredCommand, AttemptResult, DamagedRow, OutboundEnvelope, Source, TlsRequirement,
+    id_of, parameters_from_row,
 };
 use crate::outbound_ops::{ExpireOutbound, FinishAttempt, FinishedTry};
 use crate::sql;
+use crate::suppressed::{EndSuppressed, SuppressedBy};
 
 /// The recipients of one message in one domain: its position, and the domain
 /// in the form the DNS has it.
@@ -128,6 +133,14 @@ impl Hold {
     }
 }
 
+impl Hold {
+    /// Notes that the recipients that `have_ended` have.
+    fn let_go(&self, have_ended: impl Fn(&DeliveryId) -> bool) {
+        let mut left = self.left.lock().unwrap_or_else(PoisonError::into_inner);
+        left.retain(|delivery| !have_ended(delivery));
+    }
+}
+
 impl Drop for Hold {
     fn drop(&mut self) {
         let share = std::mem::take(&mut self.share);
@@ -212,10 +225,17 @@ pub struct WaitingRecipients {
     pub due: u64,
 }
 
+/// Where the Suppression lists are, and how long an entry counts.
+struct Suppressions {
+    identities: Arc<Identities>,
+    lasts: Box<dyn Fn() -> Duration + Send + Sync>,
+}
+
 /// The messages that leave, for whoever delivers them: one for the server,
 /// since it knows who has what in hand. A restart forgets that, and all that
 /// is due can be claimed again.
 pub struct Outbound {
+    suppressions: Option<Suppressions>,
     holds: Arc<Holds>,
     /// Held while the rows are read, and until what was found is held or
     /// ended: none is both claimed and expired.
@@ -224,14 +244,110 @@ pub struct Outbound {
 }
 
 impl Outbound {
-    /// Nothing is claimed yet.
+    /// Nothing is claimed yet. No recipient is suppressed and no failure puts
+    /// one on a list before [`Outbound::with_suppressions`].
     pub fn new(clock: Arc<dyn Clock>) -> Self {
         let shares = Mutex::default();
         Self {
+            suppressions: None,
             holds: Arc::new(Holds { clock, shares }),
             looking: tokio::sync::Mutex::default(),
             queued: Notify::new(),
         }
+    }
+
+    /// Has the Suppression lists of `identities` count, an entry for as long as
+    /// `lasts` says at each call.
+    #[must_use]
+    pub fn with_suppressions(
+        self,
+        identities: Arc<Identities>,
+        lasts: Box<dyn Fn() -> Duration + Send + Sync>,
+    ) -> Self {
+        Self {
+            suppressions: Some(Suppressions { identities, lasts }),
+            ..self
+        }
+    }
+
+    /// The lists, and the moment it is for them.
+    pub(crate) fn suppressions(
+        &self,
+        store: &Store,
+    ) -> Result<Option<(&Identities, SuppressionPeriod)>, StoreError> {
+        let Some(Suppressions { identities, lasts }) = &self.suppressions else {
+            return Ok(None);
+        };
+        let now = self.holds.clock.now_unix_ms();
+        let period = SuppressionPeriod::now(store, now, lasts())?;
+        Ok(Some((identities, period)))
+    }
+
+    /// What keeps `source` from writing to `address` now, if something does. An
+    /// index finds it, however long the list is.
+    pub async fn suppression(
+        &self,
+        store: &Store,
+        source: Source,
+        address: &AddressKey,
+    ) -> Result<Option<SuppressedBy>, QueueError> {
+        let Some((identities, period)) = self.suppressions(store)? else {
+            return Ok(None);
+        };
+        let Source::Identity(identity) = source;
+        let found = identities.suppression(store, identity, address, period);
+        Ok(found.await?.as_ref().map(SuppressedBy::from))
+    }
+
+    /// Ends the recipients of `claim` that a Suppression list has by now, which
+    /// may be since an earlier attempt or another message, and takes them out of
+    /// the claim. Returns them. Nothing may have been sent to them: this comes
+    /// before the attempt. A claim that has no recipient left is over.
+    ///
+    /// One whose entry cannot be read is taken out too, with a line in the log: it
+    /// may be one nobody may write to. It has no result, so it is due again after
+    /// [`OUTBOUND_CLAIM_LOST_PAUSE`], and the others are delivered to.
+    ///
+    /// After an error the claim is as it was.
+    pub async fn end_suppressed(
+        &self,
+        store: &Store,
+        claim: &mut Claim,
+    ) -> Result<Vec<DeliveryId>, QueueError> {
+        let (mut recipients, mut unread) = (Vec::new(), Vec::new());
+        for claimed in &claim.recipients {
+            // Every one that waits has a key: its row has the domain of it.
+            let Some(key) = AddressKey::of(&claimed.recipient.address) else {
+                continue;
+            };
+            let delivery = claimed.delivery;
+            match self.suppression(store, claim.source, &key).await {
+                Ok(None) => {}
+                Ok(Some(by)) => recipients.push((delivery, by)),
+                Err(error @ QueueError::Suppression(_)) => {
+                    tracing::error!(message = %claim.message, %delivery, %error, "a recipient is left for later");
+                    unread.push(delivery);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let ended: Vec<_> = recipients.iter().map(|(delivery, _)| *delivery).collect();
+        if !ended.is_empty() {
+            let at_unix_ms = self.holds.clock.now_unix_ms();
+            let mut batch = batch(at_unix_ms);
+            batch.push::<QueueFamily>(QueueOp::EndSuppressed(EndSuppressed {
+                at_unix_ms,
+                recipients,
+            }));
+            store.submit(QUEUE, batch).await?;
+            claim.hold.let_go(|delivery| ended.contains(delivery));
+            release_if_closed(store, claim.message).await;
+        }
+        claim.recipients.retain(|claimed| {
+            let delivery = &claimed.delivery;
+            !ended.contains(delivery) && !unread.contains(delivery)
+        });
+        Ok(ended)
     }
 
     /// Says that a message was queued.
@@ -293,10 +409,17 @@ impl Outbound {
     /// others end. The last one to end closes the message, whose body goes
     /// unless local recipients wait for their copy.
     ///
+    /// A recipient that the answer says is none goes on the Suppression list of
+    /// its identity in the same commit ([`Judgment::of_refusal`]). An answer to
+    /// the message itself says so only to a transaction of one recipient, so
+    /// `results` are of one transaction: a recipient was alone when no other of
+    /// them was refused with such an answer.
+    ///
     /// Returns whether those that are deferred ended as expired.
     ///
     /// After an error the same results may be given again: those that were
-    /// committed change nothing.
+    /// committed change nothing, nor do they put back an entry that an
+    /// Administrator removed since.
     pub async fn finish(
         &self,
         store: &Store,
@@ -319,6 +442,8 @@ impl Outbound {
         });
         let results: Option<Vec<_>> = of_claim.collect();
         let results = results.ok_or(QueueError::OtherResults { message })?;
+        let refused = refused(&results);
+        let failures = still_waiting(store, failures(claim, &refused)).await?;
         let mut batch = batch(at_unix_ms);
         batch.push::<QueueFamily>(QueueOp::FinishAttempt(FinishAttempt {
             message,
@@ -326,10 +451,14 @@ impl Outbound {
             aged_to_unix_ms,
             results,
         }));
-        store.submit(QUEUE, batch).await?;
-        let left = claim.hold.left.lock();
-        left.unwrap_or_else(PoisonError::into_inner)
-            .retain(|delivery| !ended.contains(delivery));
+        match self.suppressions(store)? {
+            Some((identities, period)) if !failures.is_empty() => {
+                let submitted = identities.submit_failures(store, batch, &failures, period);
+                submitted.await?
+            }
+            _ => store.submit(QUEUE, batch).await?,
+        };
+        claim.hold.let_go(|delivery| ended.contains(delivery));
         release_if_closed(store, message).await;
         Ok(claim.expires_at_unix_ms <= aged_to_unix_ms)
     }
@@ -477,6 +606,77 @@ impl Outbound {
             due: due.cast_unsigned(),
         })
     }
+}
+
+/// The recipients refused in the `results` of one transaction, each with what it
+/// was answered and what that is about.
+fn refused(results: &[FinishedTry]) -> Vec<(DeliveryId, Answer, Judgment)> {
+    let refused = results.iter().filter_map(|tried| match &tried.result {
+        AttemptResult::Refused(answer) => Some((tried.delivery, answer)),
+        AttemptResult::Delivered(_) | AttemptResult::Deferred(_) => None,
+    });
+    let of_message = |answer: &Answer| matches!(answer, Answer::Reply(reply) if reply.command != AnsweredCommand::RcptTo);
+    let told_together = refused.clone().filter(|(_, answer)| of_message(answer));
+    let was_alone = told_together.count() == 1;
+    refused
+        .map(|(delivery, answer)| {
+            let judgment = Judgment::of_refusal(answer, was_alone);
+            (delivery, answer.clone(), judgment)
+        })
+        .collect()
+}
+
+/// Those of `refused` that put a recipient of `claim` on a Suppression list.
+fn failures<'a>(
+    claim: &'a Claim,
+    refused: &'a [(DeliveryId, Answer, Judgment)],
+) -> Vec<Failure<'a>> {
+    let Source::Identity(identity) = claim.source;
+    let failures = refused.iter().filter_map(|(delivery, answer, judgment)| {
+        let mut recipients = claim.recipients.iter();
+        let claimed = recipients.find(|claimed| claimed.delivery == *delivery)?;
+        Some(Failure {
+            identity,
+            recipient: &claimed.recipient.address,
+            cause: judgment.class.suppresses()?,
+            delivery: *delivery,
+            code: judgment.code,
+            enhanced: judgment.enhanced.map(|code| code.to_string()),
+            answer: match answer {
+                Answer::Reply(reply) => Some(&reply.text),
+                Answer::Own(_) => None,
+            },
+        })
+    });
+    failures.collect()
+}
+
+/// Those of `failures` whose recipient waits still. Another has its result since a
+/// commit nobody knew the outcome of, and no result comes from anywhere else while
+/// it is claimed.
+async fn still_waiting<'a>(
+    store: &Store,
+    failures: Vec<Failure<'a>>,
+) -> Result<Vec<Failure<'a>>, StoreError> {
+    if failures.is_empty() {
+        return Ok(failures);
+    }
+    let asked: Vec<_> = failures.iter().map(|failure| failure.delivery).collect();
+    let waiting = store.read(QUEUE, move |connection| {
+        let mut waits = connection.prepare(sql::WAITS_IN)?;
+        let mut waiting = BTreeSet::new();
+        for delivery in asked {
+            if waits.exists([stored(delivery)])? {
+                waiting.insert(delivery);
+            }
+        }
+        Ok(waiting)
+    });
+    let waiting = waiting.await?;
+    let failures = failures.into_iter();
+    Ok(failures
+        .filter(|failure| waiting.contains(&failure.delivery))
+        .collect())
 }
 
 fn batch(at_unix_ms: i64) -> Batch {

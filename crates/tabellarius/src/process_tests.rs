@@ -3090,7 +3090,8 @@ fn create_sending_credential(site: &Site, label: &str) -> (String, String) {
     (id, secret.to_owned())
 }
 
-/// Nothing fills a list yet, so this one stays empty.
+/// No mail leaves here, so the list stays empty. The tests of outbound mail fill
+/// one.
 #[test]
 fn the_suppression_list_of_an_identity_is_read_and_its_time_set() {
     let site = Site::new();
