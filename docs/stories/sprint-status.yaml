@@ -112,13 +112,13 @@ development_status:
   5-1-manage-sending-identities-and-their-credentials: done
   5-2-queue-outbound-mail-durably-through-delivery-submit: done
   5-3-accept-submissions-from-sending-identities-on-ports-465-and: in-progress
-  5-4-deliver-queued-mail-to-remote-servers-with-retries: in-progress
+  5-4-deliver-queued-mail-to-remote-servers-with-retries: done
   5-5-sign-outgoing-mail-with-ed25519-and-rsa-dkim-keys: in-progress
   5-6-enforce-mta-sts-through-the-one-fetcher: in-progress
   5-7-authenticate-receivers-with-dane: in-progress
   5-8-offer-post-quantum-tls-with-a-classical-fallback-and-an-oppo: ready-for-dev
   5-9-attribute-every-bounce-to-its-message-and-recipient: in-progress
-  5-10-classify-bounces-and-keep-a-suppression-list-per-identity: ready-for-dev
+  5-10-classify-bounces-and-keep-a-suppression-list-per-identity: in-progress
   5-11-search-the-delivery-history-and-read-a-decoded-delivery-reco: ready-for-dev
   5-12-add-one-click-unsubscribe-for-list-identities: ready-for-dev
   epic-5-retrospective: optional
