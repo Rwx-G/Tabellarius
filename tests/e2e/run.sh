@@ -146,7 +146,7 @@ trap 'exit 130' INT TERM
 # A run killed before its trap ran leaves its project behind.
 compose --profile runner --profile mail --profile imaptest --profile shadow --profile browser --profile labeling down --volumes --remove-orphans --timeout 5
 if [ "$COMMAND" = online ]; then
-  compose build online offline
+  compose build --with-dependencies online offline
   compose run --rm offline sh /sut/quiet.sh
   compose run --rm online sh /sut/online.sh
   exit 0
@@ -219,14 +219,14 @@ case $COMMAND in
     compose run --rm web sh /sut/renewal.sh
     ;;
   mail)
-    compose build mail
+    compose build --with-dependencies mail
     compose run --rm mail | tee /dev/stderr | grep '^test result: ok\. [1-9][0-9]* passed' > /dev/null || {
       echo "FAIL: the tests of the mail failed or did not run" >&2
       exit 1
     }
     ;;
   imap)
-    compose build imaptest
+    compose build --with-dependencies imaptest
     compose run --rm imaptest sh /imaptest/run.sh
     ;;
   host)
@@ -236,7 +236,7 @@ case $COMMAND in
     compose exec -T host bash /host/check.sh
     ;;
   shadow)
-    compose build shadow
+    compose build --with-dependencies shadow
     compose run --rm shadow
     ;;
 esac
