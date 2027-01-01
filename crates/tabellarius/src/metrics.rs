@@ -18,6 +18,7 @@ use tabellarius_queue::{
     PolicyMode, Protection,
 };
 use tabellarius_sandbox::Answer;
+use tabellarius_smtp::BounceOutcome;
 use tabellarius_smtp::outbound::{Event as OutboundEvent, Signatures};
 use tabellarius_smtp::{Event, Guesses, SubmissionEvent};
 use tabellarius_spam::learning;
@@ -160,6 +161,7 @@ const fn own_cause_name(cause: OwnCause) -> &'static str {
         OwnCause::DkimKeysUnusable => "dkim_keys_unusable",
         OwnCause::DaneUnmet => "dane_unmet",
         OwnCause::DaneUnknown => "dane_unknown",
+        OwnCause::NoTurn => "no_turn",
     }
 }
 
@@ -350,6 +352,8 @@ pub(crate) struct Metrics {
     /// What would have become of them, by verdict.
     shadow_verdicts: Family<[(&'static str, &'static str); 1], Counter>,
     inbound_usage: InboundUsage,
+    /// What came to the addresses of the bounces, by outcome: never of whom.
+    bounces: Family<[(&'static str, &'static str); 1], Counter>,
     /// What the attempts to deliver gave, by recipient, never by domain.
     outbound_recipients: Family<[(&'static str, &'static str); 1], Counter>,
     /// Why those that did not deliver did not.
@@ -526,6 +530,12 @@ impl Metrics {
         );
         let inbound_usage = InboundUsage::default();
         registry.register_collector(Box::new(inbound_usage.clone()));
+        let bounces = Family::default();
+        registry.register(
+            "bounces",
+            "Recipients refused and messages received at the addresses bounces come back to, by outcome",
+            bounces.clone(),
+        );
         let outbound_recipients = Family::default();
         registry.register(
             "outbound_recipients",
@@ -614,6 +624,7 @@ impl Metrics {
             shadow_copies,
             shadow_verdicts,
             inbound_usage,
+            bounces,
             outbound_recipients,
             outbound_failures,
             outbound_attempts,
@@ -757,6 +768,13 @@ impl Metrics {
                 .get_or_create(&[("service", service.name()), answer])
                 .inc();
         }
+    }
+
+    /// Counts what came to an address that bounces come back to.
+    pub(crate) fn count_bounce(&self, outcome: BounceOutcome) {
+        self.bounces
+            .get_or_create(&[("outcome", outcome.name())])
+            .inc();
     }
 
     /// Counts what happens to the mail that leaves.
@@ -992,6 +1010,8 @@ mod tests {
         assert_counted_under_their_names("reputation_answers", &label, Counted::ALL, count);
         let count = Metrics::count_patience;
         assert_counted_under_their_names("greylist", "client", Patience::ALL, count);
+        let count = Metrics::count_bounce;
+        assert_counted_under_their_names("bounces", "outcome", BounceOutcome::ALL, count);
         let known = [Answer::Plain, Answer::Faint];
         let count = |metrics: &Metrics, answer| metrics.pictures()(answer);
         assert_counted_under_their_names("sandbox_pictures", "answer", &known, count);

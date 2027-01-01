@@ -14,6 +14,7 @@ use tabellarius_types::limits::{
     OUTBOUND_ANSWER_TEXT_MAX_BYTES, OUTBOUND_HOST_MAX_BYTES, OUTBOUND_REMOTE_ID_MAX_BYTES,
 };
 
+use crate::bounces::BounceReport;
 use crate::message::{
     Envelope, EnvelopeError, Notify, OriginalRecipient, OutboundId, Recipient, Returned, Target,
     versioned,
@@ -106,6 +107,8 @@ coded! {
     Expired = 6,
     /// Every account of the local recipient was closed or gone meanwhile.
     Dropped = 7,
+    /// The receiver had taken it, and reported by mail that it gave it up.
+    BouncedAsync = 8,
 }
 
 coded! {
@@ -222,8 +225,10 @@ pub struct OutboundEnvelope {
 const OUTBOUND_ENVELOPE_VERSION: u8 = 1;
 const PARAMETERS_VERSION: u8 = 1;
 const DETAIL_VERSION: u8 = 1;
+/// The report alone: a bounce has nothing else.
+const REPORT_VERSION: u8 = 2;
 
-/// The value of a row of which there is one version so far.
+/// The value of `row`, which has `version`.
 pub(crate) fn of_version<T: for<'de> Deserialize<'de>>(
     row: &[u8],
     version: u8,
@@ -323,6 +328,9 @@ coded! {
     DaneUnmet = 17,
     /// Whether the servers that are left have TLSA records cannot be told.
     DaneUnknown = 18,
+    /// The connection, or the time of the attempt, ended before the recipient was
+    /// named to a server.
+    NoTurn = 19,
 }
 
 impl OwnCause {
@@ -339,7 +347,7 @@ impl OwnCause {
             Self::DomainAbsent => (1, 2),
             Self::NoAddress => (4, 4),
             Self::NoDnsAnswer | Self::DaneUnknown => (4, 3),
-            Self::ConnectionLost => (4, 2),
+            Self::ConnectionLost | Self::NoTurn => (4, 2),
             Self::TlsFailed | Self::MtaStsUnmet | Self::DaneUnmet => (7, 5),
             Self::Utf8Missing => (6, 7),
             Self::Internal | Self::MtaStsUnknown => (3, 0),
@@ -489,14 +497,26 @@ pub struct EventDetail {
     pub answer: Option<Answer>,
     /// When the next attempt is due, after one that failed for now.
     pub next_attempt_at_unix_ms: Option<i64>,
+    /// What the receiver reported, for a bounce, which has nothing else.
+    #[serde(skip)]
+    pub report: Option<Box<BounceReport>>,
 }
 
 impl EventDetail {
     pub(crate) fn to_row(&self) -> Result<Vec<u8>, CodecError> {
-        versioned(DETAIL_VERSION, self)
+        match &self.report {
+            Some(report) => versioned(REPORT_VERSION, report),
+            None => versioned(DETAIL_VERSION, self),
+        }
     }
 
     pub(crate) fn from_row(row: &[u8]) -> Result<Self, EnvelopeError> {
+        if row.first() == Some(&REPORT_VERSION) {
+            return Ok(Self {
+                report: Some(of_version(row, REPORT_VERSION)?),
+                ..Self::default()
+            });
+        }
         of_version(row, DETAIL_VERSION)
     }
 }

@@ -42,7 +42,7 @@ use tabellarius_delivery::{
 use tabellarius_directory::{Directory, Resolution};
 use tabellarius_smtp::{
     CopyOutcome, Deliver, Event, Guesses, Message, OpenSessions, Outcome, RefusedRecipients,
-    Returned, Server, ShadowCopy, Site, TURNED_AWAY, serve,
+    Returned, Server, ShadowCopy, Site, TURNED_AWAY, TakeBounces, serve,
 };
 use tabellarius_spam::shadow::Missed;
 use tabellarius_spam::{ClientCheck, ClientChecks, LayerFailure, SenderCheck, SenderChecks};
@@ -94,6 +94,10 @@ impl Site for InboundSite {
 
     fn resolve(&self, local_part: &str, domain: Option<&str>) -> Resolution {
         tabellarius_smtp::resolve(&self.directory.snapshot(), local_part, domain)
+    }
+
+    fn hosts(&self, domain: &DomainName) -> bool {
+        self.directory.snapshot().domains().contains_key(domain)
     }
 
     fn max_message_size(&self) -> usize {
@@ -619,6 +623,7 @@ pub(crate) struct Smtp {
 impl Smtp {
     pub(crate) fn new(
         site: InboundSite,
+        bounces: Arc<dyn TakeBounces>,
         tls: Arc<ServerTls>,
         clock: Arc<dyn tabellarius_types::Clock>,
         patience: impl Fn() -> Duration + Send + Sync + 'static,
@@ -640,6 +645,7 @@ impl Smtp {
                 site: Arc::clone(&site),
             }),
             site,
+            bounces,
             spool,
             guesses,
             open: OpenSessions::default(),

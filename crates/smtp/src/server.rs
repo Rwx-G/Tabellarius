@@ -17,6 +17,7 @@ use tabellarius_types::id::AccountId;
 use tabellarius_types::limits::SMTP_WAITING_CONNECTIONS_MAX;
 use tabellarius_types::peer::{OriginalClient, Peer};
 
+use crate::bounces::TakeBounces;
 use crate::guesses::Guesses;
 use crate::session::SharedEvent;
 
@@ -26,6 +27,8 @@ pub struct Server {
     pub site: Arc<dyn Site>,
     /// Takes each message received whole.
     pub delivery: Arc<dyn Deliver>,
+    /// Takes the bounces of what this server sent.
+    pub bounces: Arc<dyn TakeBounces>,
     /// Where a message waits until then.
     pub spool: Spool,
     /// Dates the messages.
@@ -78,6 +81,9 @@ pub trait Site: Send + Sync {
     /// (section 4.5.1) has every server know. The function [`resolve`]
     /// answers from the directory in use.
     fn resolve(&self, local_part: &str, domain: Option<&str>) -> Resolution;
+
+    /// Whether this server hosts `domain` now.
+    fn hosts(&self, domain: &DomainName) -> bool;
 
     /// The largest message taken now, in bytes.
     fn max_message_size(&self) -> usize;

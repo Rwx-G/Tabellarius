@@ -26,7 +26,7 @@ use super::*;
 use crate::admin_client::DkimKeyReport;
 
 /// The logs of the mail servers of the harness.
-const LOG: &str = "TABELLARIUS_E2E_PEER_LOG";
+pub(super) const LOG: &str = "TABELLARIUS_E2E_PEER_LOG";
 const PLAIN_LOG: &str = "TABELLARIUS_E2E_PLAIN_LOG";
 const CHECKED_LOG: &str = "TABELLARIUS_E2E_CHECKED_LOG";
 /// What another verifier finds of the signatures of the mail for [`VERIFIED`].
@@ -36,20 +36,21 @@ const VERIFIED: &str = "verified@over-tls.test";
 const AUTHOR_DOMAIN: &str = "late.test";
 const ITS_NAMESERVERS: [&str; 2] = ["10.253.53.53", "10.253.53.54"];
 /// The domains they take mail for.
-const OVER_TLS: &str = "over-tls.test";
+pub(super) const OVER_TLS: &str = "over-tls.test";
 const PLAIN: &str = "plain.test";
 
 /// A message of `lines` lines, whose id has `number`.
-fn text_of(number: usize, lines: usize) -> String {
+pub(super) fn text_of(number: usize, lines: usize) -> String {
     format!(
-        "Message-ID: <{number}@sent.example>\r\nSubject: hello\r\n\r\n{}",
+        "From: sender@example.com\r\nMessage-ID: <{number}@sent.example>\r\n\
+         Subject: hello\r\n\r\n{}",
         ".0123456789 a line that begins with a dot\r\n".repeat(lines)
     )
 }
 
 /// Queues for each of `recipients` the message `text` gives for its place, and
 /// nothing else has the store then.
-fn queue(site: &Site, recipients: &[String], text: impl Fn(usize) -> String) {
+pub(super) fn queue(site: &Site, recipients: &[String], text: impl Fn(usize) -> String) {
     let runtime = tokio::runtime::Runtime::new().expect("a runtime");
     runtime.block_on(async {
         let store = open_store(site, Registries::assemble(), Arc::new(SystemClock)).await;
@@ -98,7 +99,7 @@ fn queue(site: &Site, recipients: &[String], text: impl Fn(usize) -> String) {
 }
 
 /// Turns sending on, whatever did not pass on a network without the Internet.
-fn let_it_leave(site: &Site) {
+pub(super) fn let_it_leave(site: &Site) {
     let (_, refused) = enable(site, &[]);
     let refused = refused.expect_err("the harness is not the Internet");
     let options = refused.split('`');
@@ -110,7 +111,7 @@ fn let_it_leave(site: &Site) {
 
 /// What a log of the harness says of each message it was given since `from`: how
 /// many times it was taken whole, by its id.
-fn taken(log: &str, from: usize) -> BTreeMap<String, usize> {
+pub(super) fn taken(log: &str, from: usize) -> BTreeMap<String, usize> {
     let log = &read(log)[from..];
     let mut ids = BTreeMap::new();
     let mut taken = BTreeMap::new();
@@ -132,7 +133,7 @@ fn taken(log: &str, from: usize) -> BTreeMap<String, usize> {
     taken
 }
 
-fn read(log: &str) -> String {
+pub(super) fn read(log: &str) -> String {
     let path = std::env::var(log).expect("the log of a mail server");
     let log = std::fs::read(path).expect("read");
     String::from_utf8_lossy(&log).into_owned()
@@ -140,7 +141,7 @@ fn read(log: &str) -> String {
 
 /// The first `count` Delivery records of a server that ended, each with where
 /// its attempts went.
-fn records(site: &Site, count: u64) -> Vec<(DeliveryRecord, Vec<AttemptDetail>)> {
+pub(super) fn records(site: &Site, count: u64) -> Vec<(DeliveryRecord, Vec<AttemptDetail>)> {
     let site = copy_of(site);
     let runtime = tokio::runtime::Runtime::new().expect("a runtime");
     runtime.block_on(async {

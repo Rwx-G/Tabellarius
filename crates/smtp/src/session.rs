@@ -140,12 +140,19 @@ pub(crate) trait Policy: Sized + Send {
     /// Whether a recipient was taken.
     fn has_recipient(mail: &Self::Mail) -> bool;
 
+    /// How many bytes of the message are kept, in memory alone, when what comes
+    /// after them is dropped.
+    fn kept_at_most(_: &Self::Mail) -> Option<usize> {
+        None
+    }
+
     /// The peer wants to send the message of the transaction: why it may not,
     /// if so.
     fn start_message(session: &mut Session<Self>) -> Result<(), Reply>;
 
-    /// Counts a message refused with `reply`.
-    fn message_refused(&self, reply: &Reply);
+    /// Counts a message refused with `reply`: of `mail`, unless
+    /// [`Policy::deliver`] had it by then.
+    fn message_refused(&self, mail: Option<&Self::Mail>, reply: &Reply);
 
     /// Takes the `received` message of `mail`, and gives the reply.
     fn deliver(
@@ -643,9 +650,17 @@ impl<P: Policy> Session<P> {
             Reply::NOT_NOW
         })?;
         let id: String = id.to_string().chars().take(MESSAGE_ID_LETTERS).collect();
-        let writer = self.policy.spool().receive();
         self.message_id = Some(id.clone());
-        transaction.incoming = Some(incoming(id, transaction.max_size, writer));
+        let (spool, most) = (self.policy.spool(), P::kept_at_most(&transaction.mail));
+        let writer = match most {
+            None => spool.receive(),
+            Some(_) => spool.receive_without_a_file(),
+        };
+        let mut incoming = incoming(id, transaction.max_size, writer);
+        if let Some(most) = most {
+            incoming.keep_at_most(most);
+        }
+        transaction.incoming = Some(incoming);
         Ok(())
     }
 
@@ -717,7 +732,10 @@ impl<P: Policy> Session<P> {
                 };
                 P::deliver(self, mail, received).await
             }
-            Err(reply) => self.refuse_now(reply),
+            Err(reply) => {
+                self.refuse_mail(Some(mail), &reply);
+                Turn::ReplyNow(reply)
+            }
         }
     }
 
@@ -734,11 +752,16 @@ impl<P: Policy> Session<P> {
 
     /// Ends the transaction, its message refused with `reply`.
     fn refuse_message(&mut self, reply: &Reply) {
-        self.transaction = None;
+        let mail = self.transaction.take().map(|transaction| transaction.mail);
+        self.refuse_mail(mail, reply);
+    }
+
+    /// Refuses with `reply` the message of `mail`, whose transaction is over.
+    fn refuse_mail(&mut self, mail: Option<P::Mail>, reply: &Reply) {
         if matches!(self.place, Place::Chunk { .. }) {
             self.refused_chunks = Some(reply.clone());
         }
-        self.policy.message_refused(reply);
+        self.policy.message_refused(mail.as_ref(), reply);
         self.log_end(&End::Refused(reply));
     }
 

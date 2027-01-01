@@ -232,6 +232,7 @@ impl RecordEntry {
             Target::SpamText(hash) => ("spam_text", hash),
             Target::ShadowSample => ("sample", "shadow".to_owned()),
             Target::Clock => ("clock", "store".to_owned()),
+            Target::BounceKeys => ("keys", "bounce".to_owned()),
             Target::SendingIdentity { id, name } => ("sending_identity", format!("{id} {name}")),
         };
         let name = action.name().to_owned();
@@ -346,6 +347,10 @@ impl RecordEntry {
             Action::DkimKeyImport { key } => (None, Some(key.to_string()), false),
             Action::SendingSuppressionRemove { delivery } => {
                 (Some(delivery.to_string()), None, false)
+            }
+            Action::BounceKeyRotate { old, new } => {
+                let version = |version: u16| format!("version {version}");
+                (Some(version(old)), Some(version(new)), false)
             }
         };
 

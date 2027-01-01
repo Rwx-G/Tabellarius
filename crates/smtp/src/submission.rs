@@ -349,7 +349,7 @@ impl Policy for Submitting {
         looked.map_err(|none| policy.without_places(none))
     }
 
-    fn message_refused(&self, reply: &Reply) {
+    fn message_refused(&self, _: Option<&Mail>, reply: &Reply) {
         self.count(match reply.code {
             ..500 => SubmissionEvent::MessageDeferred,
             _ => SubmissionEvent::MessageRefused,

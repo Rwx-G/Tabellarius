@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use tabellarius_alert::Alerts;
 use tabellarius_config::Settings;
-use tabellarius_identity::DkimKeys;
+use tabellarius_identity::{BounceKeys, DkimKeys};
 use tabellarius_smtp::outbound::Signer;
 use tabellarius_store::Store;
 use tabellarius_types::Clock;
@@ -43,6 +43,26 @@ pub(crate) async fn keep_sealed(
             Err(error) => {
                 tracing::error!("the secrets cannot be sealed again: {}", describe(&error));
             }
+        }
+        sleep(interval).await;
+    }
+}
+
+/// Lets go, every `interval`, of the keys of the bounce tokens no bounce is taken
+/// for any more, and has another sign once there is a new server DEK, so that an
+/// earlier one can retire.
+pub(crate) async fn keep_bounce_keys(
+    keys: Arc<BounceKeys>,
+    store: Arc<Store>,
+    clock: Arc<dyn Clock>,
+    interval: Duration,
+) {
+    loop {
+        if let Err(error) = keys.keep(&store, clock.now_unix_ms()).await {
+            tracing::error!(
+                "the keys of the bounce tokens are not up to date: {}",
+                describe(&error)
+            );
         }
         sleep(interval).await;
     }

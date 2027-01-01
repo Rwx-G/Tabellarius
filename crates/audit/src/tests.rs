@@ -1046,6 +1046,24 @@ async fn an_entry_of_dkim_keys_names_each_and_says_when_nobody_looked_for_the_re
 }
 
 #[tokio::test]
+async fn an_entry_of_the_bounce_keys_names_their_versions() {
+    let (_site, store) = Site::new("bounce-keys").await;
+    let mut batch = Batch::new(Actor::new(Principal::System), Origin::System, 1);
+    let action = Action::BounceKeyRotate { old: 1, new: 2 };
+    batch.push::<AuditFamily>(entry(action, Target::BounceKeys));
+    let committed = store.submit(DatabaseName::Global, batch).await;
+    committed.expect("committed");
+    for (named, told) in [
+        ("action", "bounce_key.rotate"),
+        ("target", "bounce"),
+        ("old_value", "version 1"),
+        ("new_value", "version 2"),
+    ] {
+        assert_eq!(column(&store, named).await, [Some(told.to_owned())]);
+    }
+}
+
+#[tokio::test]
 async fn a_rotation_of_the_server_key_leaves_the_chain_whole_and_the_old_key_live() {
     let (_site, store) = Site::new("rotation").await;
     record_settings(&store, 2).await;

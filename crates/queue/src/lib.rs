@@ -68,6 +68,11 @@
 //! - The policies the domains of the recipients publish for how that is done are
 //!   in another one ([`MtaStsPolicies`]), until they expire.
 //!
+//! A receiver may still give a message up that it took. Its report comes by mail,
+//! to an address made for that one Delivery record: [`sent_delivery`] says what
+//! that address is of, and [`record_bounce`] adds the event, once, and only to a
+//! record that was delivered.
+//!
 //! [`SendingCounts`] says whether a Sending identity may write to that many
 //! recipients now: whoever submits takes the places first. Nothing else here
 //! checks who may send what, and nothing here speaks SMTP.
@@ -81,10 +86,10 @@
 //!
 //! # What a record costs
 //!
-//! Only acceptance and submission grow storage
+//! Only acceptance, submission and the bounces grow storage
 //! ([`StorageEffect`](tabellarius_store::StorageEffect)): outcomes, the results
 //! of attempts, expiry and pruning are declared not to, for the reserve of free disk
-//! space that will refuse the first two and let the others pass (FR-64). Nothing
+//! space that will refuse the first three and let the others pass (FR-64). Nothing
 //! refuses yet: on a full disk, each write goes as far as it finds room.
 //!
 //! Of all this the counts of the Sending identities alone are read when the
@@ -94,6 +99,7 @@
 #![forbid(unsafe_code)]
 
 mod attempts;
+mod bounces;
 mod claims;
 mod failure_classes;
 mod inbound;
@@ -112,6 +118,9 @@ mod tests;
 pub use attempts::{
     AppliedPolicy, Attempt, AttemptDetail, AttemptSweep, Downgrade, PolicyMode, Protection,
     TlsFailure, TlsFailureKind, attempts, record_attempts,
+};
+pub use bounces::{
+    BounceRefused, BounceReport, RecordBounce, SentDelivery, record_bounce, sent_delivery,
 };
 pub use claims::{Claim, ClaimedRecipient, Outbound, WaitingRecipients};
 pub use failure_classes::{ClassRow, Codes, FAILURE_CLASSES, FailureClass, Judgment};

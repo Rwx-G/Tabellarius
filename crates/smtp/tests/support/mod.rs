@@ -17,14 +17,17 @@ use std::time::Duration;
 
 use tabellarius_directory::{AccountState, Recipient, Recipients, Resolution, Step};
 use tabellarius_smtp::{
-    CopiedRecipient, CopyOutcome, Deliver, Envelope, Event, Guesses, Message, OpenSessions,
-    Outcome, RefusedRecipients, Server, ShadowCopy, Site, serve,
+    BounceMail, BounceRefusal, BounceTaken, Bounced, CopiedRecipient, CopyOutcome, Deliver,
+    Envelope, Event, Guesses, Message, OpenSessions, Outcome, RefusedRecipients, Server,
+    ShadowCopy, Site, TakeBounces, serve,
 };
 use tabellarius_spam::{ClientCheck, SenderCheck};
 use tabellarius_store::Spool;
 use tabellarius_tls::{Certificates, PolicyText, ServerTls};
+use tabellarius_types::address_key::AddressKey;
+use tabellarius_types::bounce::BounceToken;
 use tabellarius_types::host::DomainName;
-use tabellarius_types::id::{AccountId, AllocatedId};
+use tabellarius_types::id::{AccountId, AllocatedId, DeliveryId};
 use tabellarius_types::limits::SMTP_GUESSES_MAX;
 use tabellarius_types::peer::{OriginalClient, Peer, TrustedRelays};
 use tabellarius_types::shadow::unmarked;
@@ -134,7 +137,47 @@ pub const DIALOGUES: &[(&str, &str)] = &[
          MAIL FROM:<> REQUIRETLS\r\nMAIL FROM:<> SIZE=1000\r\nMAIL FROM:<a\r\n\
          RCPT TO:<user01@example.org> X=1\r\nRCPT TO:<a b>\r\nBDAT x\r\nNOOP\r\n",
     ),
+    (
+        "bounces",
+        "EHLO a\r\nMAIL FROM:<>\r\n\
+         RCPT TO:<b+aeaacaaaaaaaaaaaags2ljnfuws2ljnfuws2ljnfuwsq@example.org>\r\n\
+         RCPT TO:<b+aeaacaaaaaaaaaaaags2ljnfuws2ljnfuws2ljnfuwsq@example.org>\r\n\
+         RCPT TO:<user01@example.org>\r\nRCPT TO:<user01@example.org.shadow.invalid>\r\n\
+         DATA\r\nSubject: a\r\n\r\nb\r\n.\r\nMAIL FROM:<a@example.net>\r\n\
+         RCPT TO:<user01@example.org>\r\n\
+         RCPT TO:<b+aeaacaaaaaaaaaaaags2ljnfuws2ljnfuws2ljnfuwsq@example.org>\r\nBDAT 3 LAST\r\na\r\n\
+         MAIL FROM:<>\r\nRCPT TO:<b+aeaacaaaaaaaaaaaass2ljnfuws2ljnfuws2ljnfuwsq@example.org>\r\n\
+         BDAT 3 LAST\r\na\r\nQUIT\r\n",
+    ),
+    (
+        "refused-bounces",
+        "EHLO a\r\nMAIL FROM:<>\r\n\
+         RCPT TO:<b+aeaacaaaaaaaaaaaaeaaaaaaaaaaaaaaaaaaaaaaaaaa@example.org>\r\n\
+         RCPT TO:<b+aeaacaaaaaaaaaaaaks2ljnfuws2ljnfuws2ljnfuwsq@example.org>\r\n\
+         RCPT TO:<b+aeaacaaaaaaaaaaaaos2ljnfuws2ljnfuws2ljnfuwsq@example.org>\r\n\
+         RCPT TO:<b+aeaaeaaaaaaaaaaaags2ljnfuws2ljnfuws2ljnfuwsq@example.org>\r\n\
+         RCPT TO:<b+news@example.org>\r\nDATA\r\nQUIT\r\n",
+    ),
 ];
+
+/// The key of the tokens of a [`Stage`] has this version, and this MAC for each.
+const KEY_VERSION: u16 = 1;
+const MAC: [u8; BounceToken::MAC_BYTES] = [0xa5; BounceToken::MAC_BYTES];
+
+/// The deliveries of a [`Stage`]: one that bounces, one without a record, one
+/// that cannot be looked up now, and one whose bounces come too early. There is
+/// no other.
+pub const SENT: u64 = 1;
+pub const NO_RECORD: u64 = 2;
+pub const NOT_FOUND_NOW: u64 = 3;
+pub const EARLY: u64 = 4;
+
+/// The return path of the delivery `number` of a [`Stage`].
+pub fn return_path(number: u64) -> String {
+    let delivery = NonZeroU64::new(number).expect("not 0");
+    let token = BounceToken::signed(KEY_VERSION, DeliveryId::from_allocated(delivery), |_| MAC);
+    format!("{token}@example.org")
+}
 
 /// The account `number`.
 pub fn account(number: u64) -> AccountId {
@@ -243,6 +286,13 @@ impl Site for FakeSite {
             None if is_hosted => Resolution::Unknown,
             None => Resolution::NotLocal,
         }
+    }
+
+    fn hosts(&self, domain: &DomainName) -> bool {
+        self.check();
+        let addresses = self.addresses.lock().unwrap();
+        let mut hosted = addresses.keys().filter_map(|(_, hosted)| hosted.as_deref());
+        hosted.any(|hosted| DomainName::parse_typed(hosted).as_ref() == Ok(domain))
     }
 
     fn max_message_size(&self) -> usize {
@@ -395,6 +445,76 @@ impl Deliver for FakeDelivery {
     }
 }
 
+/// A message to the return path of a delivery, as it was taken.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TakenBounce {
+    pub id: String,
+    pub bounced: Bounced,
+    pub has_sender: bool,
+    pub received_at_unix_ms: i64,
+    pub text: Vec<u8>,
+}
+
+/// Takes the bounces of the deliveries of a [`Stage`], and keeps them.
+#[derive(Default)]
+pub struct FakeBounces {
+    pub taken: Mutex<Vec<TakenBounce>>,
+    /// The deliveries that were looked up.
+    pub sought: Mutex<Vec<u64>>,
+    /// Those a message was refused for before it was there.
+    pub not_received: Mutex<Vec<u64>>,
+}
+
+impl TakeBounces for FakeBounces {
+    fn check(&self, token: &BounceToken) -> Result<DeliveryId, BounceRefusal> {
+        let verified = token.verified(|_, mac| token.key_version() == KEY_VERSION && *mac == MAC);
+        verified.ok_or(BounceRefusal::Unknown)
+    }
+
+    fn find(
+        &self,
+        delivery: DeliveryId,
+    ) -> Pin<Box<dyn Future<Output = Result<Bounced, BounceRefusal>> + Send + '_>> {
+        Box::pin(async move {
+            let number = delivery.allocated().get();
+            self.sought.lock().unwrap().push(number);
+            tokio::task::yield_now().await;
+            match number {
+                SENT | EARLY => Ok(Bounced {
+                    delivery,
+                    recipient: AddressKey::of("user@example.net").expect("an address"),
+                }),
+                NOT_FOUND_NOW => Err(BounceRefusal::NotNow),
+                _ => Err(BounceRefusal::Unknown),
+            }
+        })
+    }
+
+    fn not_received(&self, bounced: &Bounced) {
+        let number = bounced.delivery.allocated().get();
+        self.not_received.lock().unwrap().push(number);
+    }
+
+    fn take(&self, mail: BounceMail) -> Pin<Box<dyn Future<Output = BounceTaken> + Send + '_>> {
+        Box::pin(async move {
+            if mail.bounced.delivery.allocated().get() == EARLY {
+                return BounceTaken::NotNow;
+            }
+            let mut text = Vec::new();
+            let read = mail.text.reader().read_to_end(&mut text);
+            read.expect("it is in memory");
+            self.taken.lock().unwrap().push(TakenBounce {
+                id: mail.id,
+                bounced: mail.bounced,
+                has_sender: mail.has_sender,
+                received_at_unix_ms: mail.received_at_unix_ms,
+                text,
+            });
+            BounceTaken::Taken
+        })
+    }
+}
+
 /// What a peer heard of a session, and what the session left.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Heard {
@@ -404,6 +524,8 @@ pub struct Heard {
     pub delivered: Vec<Delivered>,
     /// The copies judged, with ids masked.
     pub judged: Vec<Copied>,
+    /// The bounces taken, with ids masked.
+    pub bounced: Vec<TakenBounce>,
     /// What was counted.
     pub events: Vec<Event>,
 }
@@ -437,6 +559,7 @@ pub fn codes(lines: &[String]) -> Vec<String> {
 pub struct Stage {
     pub site: Arc<FakeSite>,
     pub delivery: Arc<FakeDelivery>,
+    pub bounces: Arc<FakeBounces>,
     pub clock: Arc<ManualClock>,
     /// What the server has: one for [`MAIL_HOST`], that of `certificate`.
     pub certificates: Arc<Certificates>,
@@ -459,6 +582,7 @@ impl Stage {
             judged: Mutex::new(Vec::new()),
             copy_outcome: Mutex::new(CopyOutcome::Judged),
         });
+        let bounces = Arc::new(FakeBounces::default());
         let clock = Arc::new(ManualClock::new(NOW_UNIX_MS));
         let certificates = Arc::new(Certificates::default());
         let mail_host = DomainName::parse(MAIL_HOST).expect("a domain name");
@@ -467,6 +591,7 @@ impl Stage {
         let server = Arc::new(Server {
             site: site.clone(),
             delivery: delivery.clone(),
+            bounces: bounces.clone(),
             spool,
             clock: clock.clone(),
             tls: Arc::new(ServerTls::new(
@@ -480,6 +605,7 @@ impl Stage {
         Self {
             site,
             delivery,
+            bounces,
             clock,
             certificates,
             certificate,
@@ -562,10 +688,18 @@ impl Stage {
             }
             copy.id = SOME_ID.to_owned();
         }
+        let mut bounced = std::mem::take(&mut *self.bounces.taken.lock().unwrap());
+        for bounce in &mut bounced {
+            for line in &mut lines {
+                *line = line.replace(&bounce.id, SOME_ID);
+            }
+            bounce.id = SOME_ID.to_owned();
+        }
         Heard {
             lines,
             delivered,
             judged,
+            bounced,
             events: std::mem::take(&mut *self.site.events.lock().unwrap()),
         }
     }
@@ -576,6 +710,7 @@ impl Stage {
         let server = Arc::new(Server {
             site: self.server.site.clone(),
             delivery: self.server.delivery.clone(),
+            bounces: self.server.bounces.clone(),
             spool: self.server.spool.clone(),
             clock: self.server.clock.clone(),
             tls: self.server.tls.clone(),
@@ -608,7 +743,7 @@ impl Stage {
             assert!(is_reply, "{line}");
         }
         let acknowledged = heard.lines.iter().filter(|line| line.contains(SOME_ID));
-        let taken = heard.delivered.len() + heard.judged.len();
+        let taken = heard.delivered.len() + heard.judged.len() + heard.bounced.len();
         assert_eq!(acknowledged.count(), taken, "{shown}");
         if peer != RELAY {
             assert_eq!(heard.judged, [], "{shown}");
@@ -616,6 +751,10 @@ impl Stage {
         for recipient in heard.judged.iter().flat_map(|copy| &copy.recipients) {
             let (_, domain) = recipient.address.rsplit_once('@').expect("a domain");
             assert!(!domain.is_empty(), "{shown}");
+        }
+        for bounce in &heard.bounced {
+            assert_eq!(bounce.bounced.delivery.allocated().get(), SENT, "{shown}");
+            assert!(bounce.text.len() <= self.site.max_message_size());
         }
         for message in &heard.delivered {
             // Whatever a relay says, and nothing anybody else does.

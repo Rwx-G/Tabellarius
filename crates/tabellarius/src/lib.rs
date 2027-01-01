@@ -96,9 +96,9 @@ use tabellarius_types::week::Week;
 use crate::admin_client::{AdminClient, ClientError, OneLine};
 use crate::command_line::{
     AccountCommand, AdminCommand, AdminOptions, AlertsCommand, AliasCommand, AppPasswordCommand,
-    AuditCommand, CertificatesCommand, ClockCommand, Command, CommandLine, ConfigCommand,
-    DkimCommand, DnsCommand, DomainCommand, HolderCommand, HolderOptions, HostNameCommand,
-    KeysCommand, OfText, OutboundCommand, ReputationCommand, ReputationKeyCommand,
+    AuditCommand, BounceKeyCommand, CertificatesCommand, ClockCommand, Command, CommandLine,
+    ConfigCommand, DkimCommand, DnsCommand, DomainCommand, HolderCommand, HolderOptions,
+    HostNameCommand, KeysCommand, OfText, OutboundCommand, ReputationCommand, ReputationKeyCommand,
     SendingCredentialCommand, SendingIdentityCommand, SendingLimitOptions, ShadowCommand,
     SpamCommand, SpamTextCommand, SuppressionCommand,
 };
@@ -257,6 +257,15 @@ fn administer(options: &AdminOptions) -> Result<(), Failed> {
         } => print(admin_client::DnsReport(&server.dns_status()?)),
         AdminCommand::Domain { command } => administer_domains(&server, command),
         AdminCommand::Dkim { command } => administer_dkim_keys(&server, command),
+        AdminCommand::BounceKey { command } => {
+            let keys = match command {
+                BounceKeyCommand::Show => server.bounce_keys()?,
+                BounceKeyCommand::Rotate { reason } => {
+                    server.rotate_bounce_key(reason.text.as_deref())?
+                }
+            };
+            print(admin_client::BounceKeyReport(&keys))
+        }
         AdminCommand::Account { command } => administer_accounts(&server, command),
         AdminCommand::Alias { command } => administer_aliases(&server, command),
         AdminCommand::SendingIdentity { command } => {

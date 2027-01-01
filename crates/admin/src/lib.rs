@@ -17,6 +17,7 @@ mod alerts;
 mod aliases;
 mod app_passwords;
 mod audit;
+mod bounce_keys;
 mod certificates;
 mod clock;
 mod dkim;
@@ -48,7 +49,7 @@ use tabellarius_config::Settings;
 use tabellarius_directory::Directory;
 use tabellarius_dnscheck::{PublishedDkim, Verifier};
 use tabellarius_http::problem;
-use tabellarius_identity::{DkimKeys, Identities};
+use tabellarius_identity::{BounceKeys, DkimKeys, Identities};
 use tabellarius_spam::learning::{Forget, LearningError};
 use tabellarius_spam::reputation::Reputation;
 use tabellarius_store::Store;
@@ -76,6 +77,7 @@ pub use app_passwords::{
     AppPasswordView,
 };
 pub use audit::AuditVerification;
+pub use bounce_keys::{BounceKeyList, BounceKeyRotation, BounceKeyView};
 pub use certificates::{
     CertificateGroup, CertificateInUse, CertificatePage, DnsRecordToPublish, IssuanceAttempt,
     IssuanceState, NameLeftOut,
@@ -314,6 +316,13 @@ pub const OUTBOUND_ENABLE_PATH: &str = "/outbound/enable";
 /// an [`OutboundDisabled`].
 pub const OUTBOUND_DISABLE_PATH: &str = "/outbound/disable";
 
+/// The path of the [`BounceKeyList`], under [`API_PREFIX`].
+pub const BOUNCE_KEYS_PATH: &str = "/bounce-keys";
+
+/// Where a [`BounceKeyRotation`] is posted, under [`API_PREFIX`], which gives the
+/// [`BounceKeyList`] after it.
+pub const BOUNCE_KEYS_ROTATE_PATH: &str = "/bounce-keys/rotate";
+
 /// What the handlers act on, injected by the binary.
 pub struct Admin {
     /// The open store.
@@ -324,6 +333,8 @@ pub struct Admin {
     pub directory: Arc<Directory>,
     /// The Sending identities `store` holds.
     pub identities: Arc<Identities>,
+    /// The keys of the bounce tokens `store` holds.
+    pub bounce_keys: Arc<BounceKeys>,
     /// The DKIM keys of the Hosted domains `store` holds.
     pub dkim: Arc<DkimKeys>,
     /// Finds what each nameserver has where the record of a DKIM key belongs.
@@ -503,6 +514,8 @@ pub fn router(admin: Admin) -> Router {
         .route(OUTBOUND_PATH, get(outbound::status))
         .route(OUTBOUND_ENABLE_PATH, post(outbound::enable))
         .route(OUTBOUND_DISABLE_PATH, post(outbound::disable))
+        .route(BOUNCE_KEYS_PATH, get(bounce_keys::show))
+        .route(BOUNCE_KEYS_ROTATE_PATH, post(bounce_keys::rotate))
         .route(CLOCK_PATH, get(clock::status).post(clock::reset))
         .route(ACTIVATION_PATH, post(activation::activate))
         .route(

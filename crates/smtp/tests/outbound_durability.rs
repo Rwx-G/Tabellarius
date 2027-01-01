@@ -35,7 +35,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use cut_line::drop_cut_line;
-use peers::{MAIL_HOST, message, name, nobody_signs, registry};
+use peers::{MAIL_HOST, message, name, nobody_signs, registry, token};
 use tabellarius_dns::{Absence, Answer, Dane, Found, HostAddresses, Undecided};
 use tabellarius_fetch::{Found as Policy, KeepError};
 use tabellarius_queue::{DeliveryStatus, Outbound, TlsRequirement, submit};
@@ -89,7 +89,10 @@ fn text(seed: u64) -> String {
     let mut rng = Rng(seed);
     let lines = rng.next() % LONGEST_LINES;
     let lines = (0..lines).map(|_| format!("{:032x}\r\n", rng.next()));
-    format!("Seed: {seed}\r\n\r\n{}", lines.collect::<String>())
+    format!(
+        "Seed: {seed}\r\nFrom: shop@example.org\r\n\r\n{}",
+        lines.collect::<String>()
+    )
 }
 
 /// The processes each message was received whole from, by seed. A process is
@@ -215,6 +218,7 @@ fn delivery(store: &Arc<Store>, outbound: &Arc<Outbound>, to: SocketAddr) -> Del
         sources: Box::new(Sources::default),
         is_hosted: Box::new(|_| false),
         signer: nobody_signs(),
+        bounce_token: Box::new(|delivery| Ok(Some(token(delivery)))),
         happened: Box::new(|_| ()),
     };
     let tls = ClientTls::new(Arc::new(PolicyText::default), Arc::clone(&clock));

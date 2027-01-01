@@ -2,7 +2,7 @@
 title: 'Story 5.9b: Attribute every bounce to its message and recipient'
 type: 'feature'
 created: '2026-12-31'
-status: 'ready-for-dev'
+status: done
 baseline_commit: 'c4bf4a1e'
 route: 'dispatch'
 review_loop_iteration: 0
@@ -74,13 +74,13 @@ context:
 ## Tasks & Acceptance
 
 **Execution:**
-- [ ] `crates/store`, `crates/identity` -- ring: ops, table, derivation for each live DEK generation, sign and verify; check of the domain length
-- [ ] `crates/queue` -- the event and its op, whose `prepare` checks the status
-- [ ] `crates/smtp` -- return path and `DSN` parameters in the worker; the path of RCPT and of the message
-- [ ] `crates/admin`, `crates/tabellarius` -- `admin bounce-key show|rotate`, wiring, metric, maintenance
-- [ ] tests -- each row of the matrix; every outcome iterated; window on a `ManualClock`; rotation and retirement of the DEK; replay, fixtures, fuzz seeds, session target with tokens
-- [ ] `tests/e2e` -- the peer accepts, then bounces: the record says so; then forged tokens: wrong MAC, unknown version, unknown message, another recipient
-- [ ] `docs/operations/interim-host.md`, `docs/security/threat-model.md`, `docs/testing.md`, `CHANGELOG.md`, spine AD-4 and AD-13
+- [x] `crates/store`, `crates/identity` -- ring: ops, table, derivation for each live DEK generation, sign and verify; check of the domain length
+- [x] `crates/queue` -- the event and its op, whose `prepare` checks the status
+- [x] `crates/smtp` -- return path and `DSN` parameters in the worker; the path of RCPT and of the message
+- [x] `crates/admin`, `crates/tabellarius` -- `admin bounce-key show|rotate`, wiring, metric, maintenance
+- [x] tests -- each row of the matrix; every outcome iterated; window on a `ManualClock`; rotation and retirement of the DEK; replay, fixtures, fuzz seeds, session target with tokens
+- [x] `tests/e2e` -- the peer accepts, then bounces: the record says so; then forged tokens: wrong MAC, unknown version, unknown message, another recipient
+- [x] `docs/operations/interim-host.md`, `docs/security/threat-model.md`, `docs/testing.md`, `CHANGELOG.md`, spine AD-4 and AD-13
 
 **Acceptance Criteria:**
 - Given each forged bounce, when it is sent, then the logical dump of `queue.db` is the same before and after, and its own count grew by one
@@ -89,9 +89,50 @@ context:
 
 ## Implementation Notes
 
+**Choices**
+
+- The ring is `identity::BounceKeys`, a snapshot in memory beside its table. A token is checked against it without a read and without blocking, so a flood of forged ones costs a MAC each. At most `BOUNCE_KEYS_MAX` versions are in the ring: past it a rotation is refused until one leaves the window.
+- A claim is released once for each attempt, not for each recipient: its recipients are grouped by return path, and each group has a transaction of its own over the one connection. The text is the same for all of them, and so are its signatures, since a return path is in the envelope alone. 5.12 puts a header of each recipient above the text: each copy is then signed for itself, without the text being read again (`Signer::read` once, `Signer::finish` for each). That is the seam.
+- The domain of the return path is read from the `From` of the text that leaves, in the one reading the signatures need (`ReadText::author`), since the envelope sender may be of another domain. Submission lets no message in without one; one in the queue that has none is a fault of ours: it is put off with an error in the log (`ReleaseError::NoAuthor`).
+- An attempt keeps of each return path its token, and the domain once for all, and derives `ORCPT` from the address: both written out for a hundred recipients took more than what an attempt has reserved (`OUTBOUND_TRANSACTION_BYTES`).
+- Recipients that had no turn because the connection ended come back at once, and no try is counted for them. That needs a recipient with a final result in the same attempt: without one they are put off like the others, so a server that always closes cannot make the worker turn in circles. No other server of the domain is tried for them in that attempt: the one that took the others works, and what a backup says could end them. Those put off without having been named to a server have the cause `OwnCause::NoTurn`, unless another server was left for its policy or its records: what it was left for says more.
+- The message of a bounce takes its turn and its memory from those of the deliveries (`Reading::turn`), so there is no budget of its own. Past `DELIVERY_REPORT_SOURCE_MAX_BYTES` the rest is counted and dropped. While it is received it takes memory of the spool as it comes, and never a file (`Spool::receive_without_a_file`): without room it is put off at its end. Each message that is refused before it is whole is counted (`BounceOutcome::NotReceived`).
+- `BounceOutcome` has the cases, and the metric and the tests go through its `ALL`.
+- A store that takes no first key, as on a full disk, does not fail the start. Mail comes in, messages of Sending identities wait without a try, and the maintenance of the keys makes the key once it can. A key ring that cannot be read fails the start, as the other rings do.
+- Keys are deleted by the time of the store (`Store::prune_time_unix_ms`), a new one is dated by the clock.
+- A record that failed already, or that has its bounce, is told by the `prepare` of the op, so two sessions with the same report make one event.
+
+**For later stories**
+
+- 5.10 finds the codes and the answer in the `BounceReport` of the event, and the place where a bounce is attributed in `smtp::Bounces`.
+- 5.12 has room for its longer address under `SENDING_DOMAIN_MAX_LEN`.
+
+**Limits**
+
+- SRS and the bounces of accounts are not part of it.
+- A report that names only an address the message was passed on to, without `ORCPT`, is counted and not attributed.
+- While the clock is ahead, a token of a replaced key is refused once its window is over by that clock. The key stays, so its bounces are taken again when the clock is right.
+- A data directory put back to an earlier state draws the same `DeliveryId`s again, and a token is the same for the same id and key. A late bounce of a message sent after that state, and lost with it, then has the token of a newer message. It is attributed only when it names the recipient of that one, so no other address is ever blamed, but for the same address the failure may be put down to the wrong message. A rotation after the restore ends that with the window of the key, unless the lost state had rotated as well: the key of that version and generation is the same one. Story 12.6 has the restore: it has to move the sequence of the ids past what the lost state can have drawn.
+
 ## Spec Change Log
 
+- `#[ignore]`d tests that name a tier of `tests/e2e/run.sh` are checked to be among those it runs (`workspace_policy`): the end-to-end bounce was first left out by the filter of its tier.
+- The end-to-end bounce is in the `mail` harness (`tests/e2e/run.sh mail`), not in `smoke`: that one has the Postfix that takes mail, and the addresses mail may leave for. `peer-mta` gives the mail of one recipient to a program that fails.
+
 ## Review Triage Log
+
+2027-01-01, one independent review. All are fixed, each with a test. Q is what it left open.
+
+| # | Finding | What is done |
+|---|---|---|
+| 1 | Keys were deleted by the raw clock: one that is ahead deleted a key still needed | By the earlier of the clock and the time of the store |
+| 2 | Recipients without a turn were offered to the next server, though the preferred one works | The attempt leaves the route, and they come back to the same server. One whose next connection was gone is no longer taken for waiting |
+| 3 | A bounce reserved its whole share of the memory at `DATA`, and a refusal was not counted | Memory is taken as the message comes; `not_received` counts each message refused before it was whole |
+| 4 | Recipients never named to a server were said to have lost the connection | `OwnCause::NoTurn` |
+| 5 | A test claimed that every outcome is tested | One test makes each happen, and compares with `BounceOutcome::ALL` |
+| 6 | A doc comment stood on the wrong function | Each has its own |
+| Qa | A first key that could not be stored failed the start | See the choices; the server starts, and has the key later |
+| Qb | Ids drawn again after a restore | See the limits; nothing is added before 12.6 |
 
 ## Design Notes
 

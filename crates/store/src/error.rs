@@ -398,6 +398,11 @@ pub enum StoreError {
     #[error("the messages being received take all the disk the spool may")]
     SpoolFull,
 
+    /// The messages of the spool take all the memory they may, together, and
+    /// this one was not to go to a file.
+    #[error("the messages being received take all the memory the spool may")]
+    SpoolMemoryFull,
+
     /// The store holds, or a build that opened it could have written, an
     /// op this build cannot read: its family or variant is not registered,
     /// or its version is newer than the one this build emits. Found in the

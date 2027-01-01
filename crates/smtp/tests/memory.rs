@@ -72,6 +72,10 @@ impl Site for Anybody {
         })
     }
 
+    fn hosts(&self, _: &DomainName) -> bool {
+        true
+    }
+
     fn max_message_size(&self) -> usize {
         MESSAGE_SIZE_MAX_DEFAULT_BYTES
     }
@@ -344,6 +348,7 @@ async fn a_session_holds_no_more_than_what_is_reserved() {
     let server = Arc::new(Server {
         site: Arc::new(Anybody),
         delivery: Arc::new(Nowhere),
+        bounces: Arc::new(support::FakeBounces::default()),
         spool: scratch.store.spool().clone(),
         clock: clock.clone(),
         tls: Arc::new(ServerTls::new(

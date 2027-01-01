@@ -33,10 +33,10 @@ use tabellarius_types::sending::{
 
 use crate::accounts::{AddressView, ID_MAX_BYTES};
 use crate::activation::{SecretText, not_stored, unavailable};
-use crate::dkim;
 use crate::domains::{Body, NOT_KNOWN, Removal, acting};
 use crate::failure::{Refused, store_failure};
 use crate::{Admin, LocalPeer};
+use crate::{bounce_keys, dkim};
 
 /// The body that creates a Sending identity. The answer is a
 /// [`SendingIdentityView`].
@@ -353,12 +353,14 @@ pub(crate) fn failed(error: &ChangeError, what: &str) -> Response {
         ChangeError::Refused(reason) => {
             let status = match reason {
                 Refusal::Dkim(reason) => dkim::status_of(reason),
+                Refusal::BounceKey(reason) => bounce_keys::status_of(reason),
                 Refusal::NoneSuch { .. } => StatusCode::NOT_FOUND,
                 Refusal::NameTaken { .. } | Refusal::TooMany => StatusCode::CONFLICT,
                 Refusal::NoSender
                 | Refusal::TooManySenders
                 | Refusal::TooManySources
                 | Refusal::Limits(_)
+                | Refusal::DomainTooLong { .. }
                 | Refusal::NotHosted { .. } => StatusCode::UNPROCESSABLE_ENTITY,
             };
             problem(status, Some(&reason.to_string()))

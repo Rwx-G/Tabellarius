@@ -70,6 +70,9 @@ pub(crate) struct Incoming {
     size: usize,
     headers: ReceivedCounter,
     text: Result<SpoolWriter, Lost>,
+    /// The bytes of it that are still to be kept: what comes after them is read,
+    /// and dropped.
+    kept_left: usize,
     /// What the last read gave of the message.
     part: Vec<u8>,
     /// Whether what was read so far ends with a whole line. Only CRLF has an LF.
@@ -96,9 +99,15 @@ impl Incoming {
             size: 0,
             headers: ReceivedCounter::new(),
             text: Ok(writer),
+            kept_left: usize::MAX,
             part: Vec::new(),
             ends_with_line: true,
         }
+    }
+
+    /// Keeps the first `most` bytes alone.
+    pub(crate) fn keep_at_most(&mut self, most: usize) {
+        self.kept_left = most;
     }
 
     pub(crate) const fn ends_with_line(&self) -> bool {
@@ -164,9 +173,11 @@ impl Incoming {
         let is_refused = self.lines.refusal().is_some()
             || self.size > self.max_size
             || self.headers.count() > SMTP_RECEIVED_HEADERS_MAX;
+        let kept = &self.part[..self.part.len().min(self.kept_left)];
+        self.kept_left -= kept.len();
         if is_refused {
             self.text = Err(Lost::Refused);
-        } else if let Err(error) = writer.append(&self.part).await {
+        } else if let Err(error) = writer.append(kept).await {
             self.text = Err(lost(&self.id, &error));
         }
     }

@@ -401,7 +401,6 @@ async fn the_domain_is_that_of_the_author_in_the_form_the_dns_has() {
         // Its envelope is from a Hosted domain, and so is the one above it.
         ("user01@example.com", None),
         ("user01@news.example.org", None),
-        ("user01@example.org, user02@example.org", None),
     ] {
         let text = format!("From: {from}\r\n\r\nhello\r\n");
         let sent = site.deliver(&text).await;

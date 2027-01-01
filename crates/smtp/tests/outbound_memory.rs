@@ -19,12 +19,12 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use memory::private_memory;
 use peers::{
-    END, Gate, MAIL_HOST, Net, Peer, Say, der, message, name, nobody_signs, registry, shows,
+    END, Gate, MAIL_HOST, Net, Peer, Say, der, message, name, nobody_signs, registry, shows, token,
 };
 use tabellarius_crypto::sha256;
 use tabellarius_dns::rdata::{MX, TLSA};
@@ -45,7 +45,8 @@ use tabellarius_types::limits::{
     MTA_STS_FAILURE_MAX_CHARS, OUTBOUND_ANSWER_TEXT_MAX_BYTES, OUTBOUND_ATTEMPT_ROWS_BYTES,
     OUTBOUND_RECIPIENTS_MAX, OUTBOUND_SIGNING_BYTES, OUTBOUND_SIGNINGS_MAX,
     OUTBOUND_SPOOL_MEMORY_PER_MESSAGE_BYTES, OUTBOUND_TRANSACTION_BYTES,
-    OUTBOUND_TRANSACTIONS_BYTES, OUTBOUND_TRANSACTIONS_MAX, TRUST_ANCHORS_BYTES,
+    OUTBOUND_TRANSACTIONS_BYTES, OUTBOUND_TRANSACTIONS_MAX, SENDING_DOMAIN_MAX_LEN,
+    TRUST_ANCHORS_BYTES,
 };
 use tabellarius_types::{Clock, SystemClock};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
@@ -54,14 +55,14 @@ use tokio_util::sync::CancellationToken;
 /// What a child process is to do, and where; unset in the parent.
 const ROLE: &str = "TABELLARIUS_OUTBOUND_MEMORY_ROLE";
 const ROOT: &str = "TABELLARIUS_OUTBOUND_MEMORY_ROOT";
-/// Whether the second server takes every recipient, or the first one alone.
+/// Whether the second server takes every recipient, or the last one alone.
 const TAKES_ALL: &str = "TABELLARIUS_OUTBOUND_MEMORY_TAKES_ALL";
 const QUEUES: &str = "queues";
 const SERVES: &str = "serves";
 const MEASURES: &str = "measures";
 /// What the servers print before their ports and the digest of their certificate,
-/// and for each message that waits
-/// for its last reply.
+/// and for each message whose last recipient waits for its last reply: the others
+/// have theirs.
 const PORTS: &str = "ports ";
 const HELD: &str = "a message is held";
 
@@ -213,26 +214,34 @@ async fn serve_mail(root: &Path) {
     let (later, never) = (format!("451 4.2.1 {long}"), format!("550 5.1.1 {long}"));
     let offers = ["PIPELINING", "SIZE", "8BITMIME", "DSN"];
     let (tls, pem) = shows("mx.example.org", |_| ());
-    let puts_off = Peer::new(&offers)
-        .with(tls.clone())
-        .but(move |line| match line {
-            "RSET" => Some(Say::Close),
-            line if line.starts_with("RCPT") => Some(Say::Reply(later.clone())),
-            _ => None,
-        });
-    let holds = Peer::new(&offers).with(tls).but(move |line| match line {
-        END => {
-            println!("{HELD}");
-            Some(Say::Once(gate.clone(), last.clone()))
-        }
-        line if line.starts_with("RCPT") && !takes_all && !line.contains("<0r") => {
-            Some(Say::Reply(never.clone()))
-        }
-        _ => None,
+    let puts_off = Peer::new(&offers).with(tls.clone()).but(move |line| {
+        let is_recipient = line.starts_with("RCPT");
+        is_recipient.then(|| Say::Reply(later.clone()))
     });
+    let holds = Peer::new(&offers).with(tls);
+    let of_the_last = format!("<{}r", OUTBOUND_RECIPIENTS_MAX - 1);
+    // Each connection has come to its last recipient, or not.
+    let to_its_last = move |peer: Peer| {
+        let is_at_last = AtomicBool::new(false);
+        let (gate, last, never) = (gate.clone(), last.clone(), never.clone());
+        let of_the_last = of_the_last.clone();
+        peer.but(move |line| match line {
+            END if is_at_last.load(Ordering::Relaxed) => {
+                println!("{HELD}");
+                Some(Say::Once(gate.clone(), last.clone()))
+            }
+            END => Some(Say::Reply(last.clone())),
+            line if line.starts_with("RCPT") => {
+                let is_last = line.contains(&of_the_last);
+                is_at_last.store(is_last, Ordering::Relaxed);
+                (!is_last && !takes_all).then(|| Say::Reply(never.clone()))
+            }
+            _ => None,
+        })
+    };
     let net = Net::default();
     let mut ports = Vec::new();
-    for peer in [puts_off, holds] {
+    for (peer, holds) in [(puts_off, false), (holds, true)] {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await;
         let listener = listener.expect("bound");
         ports.push(
@@ -242,11 +251,15 @@ async fn serve_mail(root: &Path) {
                 .port()
                 .to_string(),
         );
-        let net = net.clone();
+        let (net, to_its_last) = (net.clone(), to_its_last.clone());
         tokio::spawn(async move {
             loop {
                 let (stream, _) = listener.accept().await.expect("accepted");
-                net.answer(peer.clone(), None, None, stream);
+                let peer = match holds {
+                    true => to_its_last(peer.clone()),
+                    false => peer.clone(),
+                };
+                net.answer(peer, None, None, stream);
             }
         });
     }
@@ -270,7 +283,11 @@ async fn open(root: &Path) -> Arc<Store> {
 async fn queue(root: &Path) {
     let store = open(root).await;
     let line = "0123456789abcdef0123456789abcd\r\n";
-    let text = line.repeat(2 * OUTBOUND_SPOOL_MEMORY_PER_MESSAGE_BYTES / line.len());
+    // With the longest return path there is.
+    let domain = format!("{}.{}", ["d"; 90].join("."), "d".repeat(15));
+    assert_eq!(domain.len(), SENDING_DOMAIN_MAX_LEN);
+    let text = format!("From: shop@{domain}\r\n\r\n")
+        + &line.repeat(2 * OUTBOUND_SPOOL_MEMORY_PER_MESSAGE_BYTES / line.len());
     let now = SystemClock.now_unix_ms();
     for number in 0..OUTBOUND_TRANSACTIONS_MAX {
         let labels = ["d"; 80].join(".");
@@ -397,6 +414,7 @@ async fn measure(root: &Path) {
             sources: Box::new(Sources::default),
             is_hosted: Box::new(|_| false),
             signer: nobody_signs(),
+            bounce_token: Box::new(|delivery| Ok(Some(token(delivery)))),
             happened: Box::new(move |event| {
                 if let Event::Recipient { .. } = event {
                     committed.fetch_add(1, Ordering::Relaxed);
@@ -433,7 +451,8 @@ async fn measure(root: &Path) {
     }
     let is_held_up = store.wait_paused(PausePoint::WriterCommit, Duration::ZERO);
     assert!(is_held_up.expect("open"));
-    assert_eq!(results.load(Ordering::Relaxed), 0);
+    let all_but_the_last = OUTBOUND_TRANSACTIONS_MAX * (OUTBOUND_RECIPIENTS_MAX - 1);
+    assert_eq!(results.load(Ordering::Relaxed), all_but_the_last);
     let held =
         all.saturating_sub(before) / more as u64 + (peak - all) / OUTBOUND_TRANSACTIONS_MAX as u64;
     let of_the_spool = OUTBOUND_SPOOL_MEMORY_PER_MESSAGE_BYTES as u64;

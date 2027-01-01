@@ -1,5 +1,6 @@
 //! Who sends and signs on a Tabellarius server (layer L2, AD-4): the Sending
-//! identities (FR-47) and the DKIM keys of the Hosted domains (FR-40).
+//! identities (FR-47), the DKIM keys of the Hosted domains (FR-40), and the keys
+//! of the bounce tokens (FR-49).
 //!
 //! # Sending identities
 //!
@@ -56,9 +57,21 @@
 //! - The deletion of an identity starts a flow ([`RemoveSuppressionList`]). The
 //!   list counts no more from then on, and goes in bounded commits, which
 //!   [`remove_deleted_lists`] makes when the deletion could not.
+//!
+//! # Keys of the bounce tokens
+//!
+//! Each recipient of the mail of an identity has a return path of its own, a
+//! [`BounceToken`](tabellarius_types::bounce::BounceToken). [`BounceKeys`] signs
+//! them with the newest of its keys, and takes the bounces of those before for a
+//! time. No key is stored: its row names its version and the generation of the
+//! server DEK it is derived from, which the row holds back. So a rotation of that
+//! DEK is followed by another key ([`BounceKeys::keep`]), and the older
+//! generation is free once the bounces of the key before are taken no more.
 
 #![forbid(unsafe_code)]
 
+mod bounce;
+mod bounce_ops;
 mod changes;
 mod dkim;
 mod dkim_ops;
@@ -73,6 +86,8 @@ mod suppression_tests;
 #[cfg(test)]
 mod tests;
 
+pub use bounce::{BounceKeyShown, BounceKeys, BounceTokenCheck};
+pub use bounce_ops::{BounceKeyRefusal, MakeBounceKey, PruneBounceKeys};
 pub use dkim::{DkimKeyShown, DkimKeys, DkimSigner, DkimSigning, WaitingKeys};
 pub use dkim_ops::{
     AddDkimKeys, ConfirmDkimKeys, DiscardDkimKeys, DkimKeyState, DkimRefusal, OfDomain,

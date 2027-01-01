@@ -18,7 +18,8 @@ use tabellarius_admin::{
     AccountChanged, AccountCreated, AccountPage, AccountState, AccountSummary, AccountView,
     Activated, Activation, AddressView, AlertList, AliasAddition, AliasChanged, AliasPage,
     AliasSummary, AliasTargetAddition, AliasView, AppPasswordAddition, AppPasswordCreated,
-    AppPasswordList, AppPasswordRevoked, AppPasswordView, AuditVerification, CATCH_ALL_SEGMENT,
+    AppPasswordList, AppPasswordRevoked, AppPasswordView, AuditVerification, BOUNCE_KEYS_PATH,
+    BOUNCE_KEYS_ROTATE_PATH, BounceKeyList, BounceKeyRotation, CATCH_ALL_SEGMENT,
     CERTIFICATES_PATH, CHANGES_SEGMENT, CLOCK_PATH, CatchAllChoice, CatchAllChosen,
     CertificateGroup, CertificatePage, CheckOutcome, CheckSubject, ClockReset, ClockStatus,
     DKIM_CONFIRM_SEGMENT, DKIM_DISCARD_SEGMENT, DKIM_PATH, DKIM_ROTATE_SEGMENT, DKIM_SEGMENT,
@@ -820,6 +821,22 @@ impl AdminClient {
         }
     }
 
+    /// The keys of the bounce tokens.
+    pub(crate) fn bounce_keys(&self) -> Result<BounceKeyList, ClientError> {
+        self.call(Method::GET, BOUNCE_KEYS_PATH, Bytes::new())
+    }
+
+    /// Has another key sign the bounce tokens, for `reason`.
+    pub(crate) fn rotate_bounce_key(
+        &self,
+        reason: Option<&str>,
+    ) -> Result<BounceKeyList, ClientError> {
+        let rotation = BounceKeyRotation {
+            reason: reason.map(str::to_owned),
+        };
+        self.send(Method::POST, BOUNCE_KEYS_ROTATE_PATH, &rotation)
+    }
+
     /// Adds `host_name` to the client host names of `domain` for `reason`.
     pub(crate) fn add_host_name(
         &self,
@@ -1438,6 +1455,35 @@ impl fmt::Display for DkimReport<'_> {
             } else {
                 write!(formatter, "DKIM keys of {shown}:\n{}", DkimKeyReport(keys))?;
             }
+        }
+        Ok(())
+    }
+}
+
+/// What a server without a key for its bounce tokens does about it.
+const NO_BOUNCE_KEY_ADVICE: &str =
+    "no mail leaves until the server can store one, which its log tells of";
+
+/// The keys of the bounce tokens as the commands show them, a line each.
+pub(crate) struct BounceKeyReport<'a>(pub(crate) &'a BounceKeyList);
+
+impl fmt::Display for BounceKeyReport<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for key in &self.0.keys {
+            let (version, created) = (key.version, Utc(key.created_at_unix_ms));
+            write!(formatter, "key {version}, created {created}: ")?;
+            match key.taken_until_unix_ms {
+                None => writeln!(formatter, "signs")?,
+                Some(until) => writeln!(formatter, "bounces taken until {}", Utc(until))?,
+            }
+        }
+        if self
+            .0
+            .keys
+            .iter()
+            .all(|key| key.taken_until_unix_ms.is_some())
+        {
+            writeln!(formatter, "no key signs: {NO_BOUNCE_KEY_ADVICE}")?;
         }
         Ok(())
     }
@@ -2127,8 +2173,8 @@ impl fmt::Display for Uptime {
 #[cfg(test)]
 mod tests {
     use tabellarius_admin::{
-        Alert, AppPasswordUse, CertificateInUse, DatabaseStatus, DkimRecordView, DomainCheck,
-        IssuanceAttempt, LeadingAlias, NameLeftOut, SettingSource,
+        Alert, AppPasswordUse, BounceKeyView, CertificateInUse, DatabaseStatus, DkimRecordView,
+        DomainCheck, IssuanceAttempt, LeadingAlias, NameLeftOut, SettingSource,
     };
 
     use tabellarius_types::sending::SendingLimits;
@@ -2433,6 +2479,23 @@ mod tests {
         assert_eq!(left(0), "");
         assert!(left(1).starts_with("it keeps 1 App password, which works whatever"));
         assert!(left(2).starts_with("it keeps 2 App passwords, which work whatever"));
+    }
+
+    #[test]
+    fn bounce_keys_are_shown_with_the_one_that_signs() {
+        let key = |version, taken_until_unix_ms| BounceKeyView {
+            version,
+            created_at_unix_ms: 0,
+            taken_until_unix_ms,
+        };
+        let keys = vec![key(1, Some(86_400_000)), key(2, None)];
+        assert_eq!(
+            BounceKeyReport(&BounceKeyList { keys }).to_string(),
+            "key 1, created 1970-01-01 00:00:00 UTC: bounces taken until 1970-01-02 00:00:00 UTC\n\
+             key 2, created 1970-01-01 00:00:00 UTC: signs\n"
+        );
+        let none = BounceKeyReport(&BounceKeyList { keys: Vec::new() }).to_string();
+        assert_eq!(none, format!("no key signs: {NO_BOUNCE_KEY_ADVICE}\n"));
     }
 
     #[test]

@@ -191,10 +191,22 @@ impl Spool {
                 pieces: Vec::new(),
                 taken: Taken::nothing_of(&self.shared.memory),
                 reserved: 0,
+                may_spill: true,
                 shared: Arc::clone(&self.shared),
             })),
             size: 0,
         }
+    }
+
+    /// Starts to receive a message that never goes to a file. It takes memory as
+    /// it comes, and is lost with [`StoreError::SpoolMemoryFull`] when it has the
+    /// share of one message, or the others have the rest.
+    pub fn receive_without_a_file(&self) -> SpoolWriter {
+        let mut writer = self.receive();
+        if let Some(Place::Memory(held)) = &mut writer.place {
+            held.may_spill = false;
+        }
+        writer
     }
 
     /// Starts to receive a message of `size` bytes that is sure to stay in
@@ -211,6 +223,7 @@ impl Spool {
                 pieces: Vec::new(),
                 taken,
                 reserved,
+                may_spill: true,
                 shared: Arc::clone(&self.shared),
             })),
             size: 0,
@@ -263,6 +276,8 @@ struct InMemory {
     taken: Taken,
     /// What of it no piece has yet.
     reserved: usize,
+    /// Whether the message goes to a file when there is no more room.
+    may_spill: bool,
     shared: Arc<Shared>,
 }
 
@@ -456,6 +471,8 @@ impl SpoolWriter {
                 let rest = held.push(bytes);
                 if rest.is_empty() {
                     Place::Memory(held)
+                } else if !held.may_spill {
+                    return Err(StoreError::SpoolMemoryFull);
                 } else {
                     Place::File(spill(held, rest.to_vec()).await?)
                 }
@@ -1031,6 +1048,41 @@ mod tests {
         let fourth = fixture.receive(b"there is again", 1000);
         assert_eq!(fixture.files().len(), 1);
         drop((second, third, fourth));
+        assert_eq!(fixture.spool.memory_in_use(), 0);
+        assert!(fixture.files().is_empty());
+    }
+
+    #[test]
+    fn a_message_without_a_file_takes_memory_as_it_comes_and_is_lost_without_room() {
+        let shares = Shares {
+            all: 3 * SPOOL_PIECE_BYTES,
+            one_message: 2 * SPOOL_PIECE_BYTES,
+            ..SHARES
+        };
+        let fixture = Fixture::new("spool-no-file", shares);
+        let append = |writer: &mut SpoolWriter, bytes: &[u8]| {
+            let appended = fixture.runtime.block_on(writer.append(bytes));
+            let full = matches!(appended, Err(StoreError::SpoolMemoryFull));
+            assert!(full || appended.is_ok());
+            !full
+        };
+        let [mut first, mut second] = [(); 2].map(|()| fixture.spool.receive_without_a_file());
+        assert_eq!(fixture.spool.memory_in_use(), 0);
+        let most = message(shares.one_message);
+        assert!(append(&mut first, &most[..1]));
+        assert_eq!(fixture.spool.memory_in_use(), SPOOL_PIECE_BYTES);
+        assert!(append(&mut first, &most[1..]));
+        // The others have the rest.
+        assert!(append(&mut second, &most[..SPOOL_PIECE_BYTES]));
+        assert!(!append(&mut second, b"a"));
+        assert_eq!(fixture.spool.memory_in_use(), shares.one_message);
+        let spooled = fixture.runtime.block_on(first.finish()).expect("received");
+        assert_eq!(fixture.read(&spooled).expect("read"), most);
+        drop(spooled);
+        // One has its share.
+        let mut third = fixture.spool.receive_without_a_file();
+        assert!(append(&mut third, &most));
+        assert!(!append(&mut third, b"a"));
         assert_eq!(fixture.spool.memory_in_use(), 0);
         assert!(fixture.files().is_empty());
     }

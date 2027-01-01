@@ -160,7 +160,9 @@ async fn is_open(store: &Store, message: OutboundId) -> bool {
     }
 }
 
-use DeliveryStatus::{BouncedSync, Deferred, Delivered, Dropped, Expired, Queued, Submitted};
+use DeliveryStatus::{
+    BouncedAsync, BouncedSync, Deferred, Delivered, Dropped, Expired, Queued, Submitted,
+};
 
 /// The rows of every server hold these codes.
 #[test]
@@ -178,6 +180,7 @@ fn a_status_keeps_its_code() {
             (5, BouncedSync),
             (6, Expired),
             (7, Dropped),
+            (8, BouncedAsync),
         ]
     );
 }

@@ -89,7 +89,14 @@ async fn mail_goes_by_the_records_of_signed_zones() {
     let mut queued = Vec::new();
     for (domain, ..) in &cases {
         let to = format!("user01@{domain}");
-        queued.push(stage.send(&[&to], "Subject: hello\r\n\r\nhello\r\n").await);
+        queued.push(
+            stage
+                .send(
+                    &[&to],
+                    "From: shop@example.org\r\nSubject: hello\r\n\r\nhello\r\n",
+                )
+                .await,
+        );
     }
     for ((domain, held, waits), number) in cases.into_iter().zip(queued) {
         let record = stage.tried(number).await;
@@ -116,7 +123,10 @@ async fn mail_goes_by_the_records_of_signed_zones() {
 
     // A zone that does not validate has no servers anybody could believe.
     let number = stage
-        .send(&["user01@bogus.test"], "Subject: hello\r\n\r\n")
+        .send(
+            &["user01@bogus.test"],
+            "From: shop@example.org\r\nSubject: hello\r\n\r\n",
+        )
         .await;
     let record = stage.tried(number).await;
     assert_eq!(record.status, DeliveryStatus::Deferred, "{record:?}");

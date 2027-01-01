@@ -36,7 +36,7 @@ zeroize.workspace = true
 [dev-dependencies]
 # The certificates of the tests.
 rcgen.workspace = true
-# Families the directory and the DKIM keys write with.
+# The families the directory and the Sending identities write with.
 tabellarius-audit.workspace = true
 tabellarius-auth.workspace = true
 # The checks of clients that end as a test says.

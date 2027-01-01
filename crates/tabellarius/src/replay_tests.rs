@@ -40,14 +40,14 @@ use tabellarius_delivery::{
 };
 use tabellarius_directory::{AccountChange, AliasChange, Directory, Snapshot};
 use tabellarius_identity::{
-    DkimKeys, Failure, Identities, LimitsAsked, NewIdentity, Replacement, SuppressionCause,
-    SuppressionPeriod, prune_suppressions,
+    BounceKeys, DkimKeys, Failure, Identities, LimitsAsked, NewIdentity, Replacement,
+    SuppressionCause, SuppressionPeriod, prune_suppressions,
 };
 use tabellarius_pim::{AddressKey, PimFamily, PimOp, Recipient as Correspondent};
 use tabellarius_queue::{
-    Answer, AttemptResult, DropReason, Envelope, Findings, InboundId, InboundMessage, Notify,
-    OriginalRecipient, Outbound, OutboundMessage, OutboundRecipient, Outcome, OwnCause,
-    Recipient as EnvelopeRecipient, Returned, Route, TlsRequirement,
+    Answer, AttemptResult, BounceReport, DropReason, Envelope, Findings, InboundId, InboundMessage,
+    Notify, OriginalRecipient, Outbound, OutboundMessage, OutboundRecipient, Outcome, OwnCause,
+    Recipient as EnvelopeRecipient, Returned, Route, TlsRequirement, record_bounce,
 };
 use tabellarius_spam::content::Content;
 use tabellarius_spam::statistics::{
@@ -75,8 +75,9 @@ use tabellarius_types::id::{
     SendingCredentialId, SendingIdentityId,
 };
 use tabellarius_types::limits::{
-    CHANGE_LOG_RETENTION, DELIVERY_HISTORY_RETENTION, DKIM_RETIRED_RECORD_KEPT,
-    INBOUND_RECORD_RETENTION, SPAM_TEXT_HASH_BYTES, SUPPRESSION_LIST_RETENTION,
+    BOUNCE_KEY_TAKEN_AFTER, CHANGE_LOG_RETENTION, DELIVERY_HISTORY_RETENTION,
+    DKIM_RETIRED_RECORD_KEPT, INBOUND_RECORD_RETENTION, SPAM_TEXT_HASH_BYTES,
+    SUPPRESSION_LIST_RETENTION,
 };
 use tabellarius_types::mta_sts::MtaStsMode;
 use tabellarius_types::peer::OriginalClient;
@@ -224,6 +225,7 @@ struct Run<'a> {
     directory: Arc<Directory>,
     identities: Arc<Identities>,
     dkim: DkimKeys,
+    bounce_keys: BounceKeys,
     /// The newest DEK generation of each account from [`FIRST_KEYS_ONLY`]
     /// but those a retirement was recorded of, whose database no longer
     /// opens.
@@ -591,6 +593,22 @@ impl Run<'_> {
             _ => panic!("no generator for {name} of identity: add one here with the variant"),
         };
         done.expect("done");
+    }
+
+    /// Makes another key of the bounce tokens, and lets go of it in its time if
+    /// the variant `name` does.
+    async fn submit_bounce_key(&mut self, name: &str) {
+        let actor = self.actor();
+        let (keys, store) = (&self.bounce_keys, &self.store);
+        let made = keys.rotate(store, actor, AT).await;
+        made.expect("made");
+        let taken = i64::try_from(BOUNCE_KEY_TAKEN_AFTER.as_millis()).expect("days");
+        // One that was never pruned would leave no room in the end.
+        keys.keep(store, AT + taken + 1).await.expect("kept");
+        assert!(
+            matches!(name, "MakeBounceKey" | "PruneBounceKeys"),
+            "no generator for {name} of identity: add one here with the variant"
+        );
     }
 
     /// Gives a new domain DKIM keys, then does to them what the variant `name` is
@@ -1312,6 +1330,30 @@ impl Run<'_> {
                 let finished = outbound.finish(&self.store, &claim, AT, results).await;
                 finished.expect("committed");
             }
+            "RecordBounce" => {
+                let claim = outbound.claim(&self.store, AT, &BTreeSet::new()).await;
+                let claim = claim.expect("read").expect("one is due");
+                let answer = Answer::Own(OwnCause::NotReached);
+                let delivered = AttemptResult::Delivered(answer);
+                let results = claim.recipients.iter();
+                let results = results.map(|one| (one.delivery, delivered.clone()));
+                let results = results.collect();
+                let finished = outbound.finish(&self.store, &claim, AT, results).await;
+                finished.expect("committed");
+                for recipient in &claim.recipients {
+                    let report = BounceReport {
+                        code: Some(550),
+                        text: self
+                            .generator
+                            .below(2)
+                            .checked_sub(1)
+                            .map(|_| "gone".into()),
+                        ..BounceReport::default()
+                    };
+                    let bounced = record_bounce(&self.store, recipient.delivery, AT, report);
+                    bounced.await.expect("recorded");
+                }
+            }
             "ExpireOutbound" => {
                 let ended = outbound.expire(&self.store, AT + 1_000).await;
                 assert!(ended.expect("committed") > 0);
@@ -1808,6 +1850,9 @@ impl Run<'_> {
                 .await;
             }
             ("identity", name) if name.contains("Dkim") => self.submit_dkim(name).await,
+            ("identity", name) if name.contains("BounceKey") => {
+                self.submit_bounce_key(name).await;
+            }
             ("identity", name) => self.submit_identity(name).await,
             _ => panic!("no generator for {name} of {family}: add one here with the variant"),
         }
@@ -1890,6 +1935,7 @@ async fn run_case(generator: &mut Generator, scratch: &Path) {
         .expect("loaded");
     let directory = Arc::new(load_directory(&store).await);
     let identities = Identities::load(&store).await.expect("loaded");
+    let bounce_keys = BounceKeys::load(&store, AT).await;
     let mut run = Run {
         generator,
         store: Arc::clone(&store),
@@ -1897,6 +1943,7 @@ async fn run_case(generator: &mut Generator, scratch: &Path) {
         directory,
         identities: Arc::new(identities),
         dkim: DkimKeys::default(),
+        bounce_keys: bounce_keys.expect("loaded"),
         accounts: &mut accounts,
         next_account: &mut next_account,
         last_app_password: &mut last_app_password,
@@ -1914,6 +1961,8 @@ async fn run_case(generator: &mut Generator, scratch: &Path) {
     run.directory.finish().await;
     run.identities.finish().await;
     run.dkim.finish().await;
+    run.bounce_keys.finish().await;
+    let bounce_keys = run.bounce_keys.shown();
     let snapshot = run.directory.snapshot();
     let identities = run.identities.snapshot();
     drop(run);
@@ -1932,6 +1981,8 @@ async fn run_case(generator: &mut Generator, scratch: &Path) {
     assert_same(&directory.snapshot(), &snapshot);
     let again = Identities::load(&replayed).await.expect("loaded");
     assert_eq!(again.snapshot(), identities);
+    let again = BounceKeys::load(&replayed, AT).await.expect("loaded");
+    assert_eq!(again.shown(), bounce_keys);
     let store = Arc::into_inner(store).expect("the last holder");
     store.close().await.expect("closed");
     replayed.close().await.expect("closed");

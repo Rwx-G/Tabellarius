@@ -468,7 +468,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientSession<S> {
     }
 
     /// Sends `message` to those of its recipients that `chosen` has the places
-    /// of, as far as the server takes it. What is refused before anything was
+    /// of, which share a return path, as far as the server takes it. What is refused before anything was
     /// sent leaves the connection as it is.
     pub async fn send(
         &mut self,
@@ -548,6 +548,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientSession<S> {
         deadline: &mut Deadline,
     ) -> Result<bool, Failure> {
         let open = verdicts.open();
+        let Some(&(_, first)) = open.first() else {
+            return Ok(false);
+        };
+        let return_path = &message.recipients[first].return_path;
         let offers = command::Offers {
             size: self.offers(EXT_SIZE),
             eight_bit: self.offers(EXT_8BIT_MIME),
@@ -562,7 +566,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientSession<S> {
             let (mut lines, mut asked) = (String::new(), Vec::new());
             if std::mem::take(&mut is_first) {
                 let recipients = left.iter().map(|&(_, place)| &message.recipients[place]);
-                lines = command::mail(message, recipients, offers);
+                lines = command::mail(message, return_path, recipients, offers);
                 asked.push(None);
             }
             while let Some((&(slot, place), rest)) = left.split_first()
@@ -887,7 +891,7 @@ impl Verdicts {
             && message.size() > session.size_max
         {
             Some(Verdict::Refused(Answer::Own(OwnCause::MessageTooLarge)))
-        } else if message.needs_utf8() && !has_utf8 {
+        } else if message.has_utf8_header && !has_utf8 {
             Some(Verdict::Lacks(OwnCause::Utf8Missing))
         } else if message.has_eight_bit && !session.offers(EXT_8BIT_MIME) {
             Some(Verdict::Lacks(OwnCause::ExtensionMissing))

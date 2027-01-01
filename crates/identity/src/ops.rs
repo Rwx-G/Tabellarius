@@ -19,14 +19,15 @@ use tabellarius_types::lifecycle::{
     ResidueBound, Retention,
 };
 use tabellarius_types::limits::{
-    DOMAIN_USES_LISTED_MAX, SENDING_IDENTITIES_MAX, SENDING_IDENTITY_SENDERS_MAX,
-    SENDING_IDENTITY_SOURCES_MAX,
+    DOMAIN_USES_LISTED_MAX, SENDING_DOMAIN_MAX_LEN, SENDING_IDENTITIES_MAX,
+    SENDING_IDENTITY_SENDERS_MAX, SENDING_IDENTITY_SOURCES_MAX,
 };
 use tabellarius_types::sending::{
     AllowedSender, InvalidSendingLimits, SendingIdentityName, SendingIdentityType, SendingLimits,
     SourceNetwork,
 };
 
+use crate::bounce_ops::{self, BOUNCE_KEYS, BounceKeyRefusal, MakeBounceKey, PruneBounceKeys};
 use crate::dkim_ops;
 use crate::dkim_ops::{
     AddDkimKeys, ConfirmDkimKeys, DKIM_KEYS, DiscardDkimKeys, DkimKeyState, DkimRefusal, OfDomain,
@@ -108,9 +109,20 @@ pub enum Refusal {
         /// The domain.
         domain: DomainName,
     },
+    /// The domain of a sender leaves no room for the return path of its mail.
+    #[error(
+        "{domain} is too long a domain to send as: with the address bounces come back to, it may have {SENDING_DOMAIN_MAX_LEN} characters"
+    )]
+    DomainTooLong {
+        /// The domain.
+        domain: DomainName,
+    },
     /// A change of DKIM keys is refused.
     #[error(transparent)]
     Dkim(#[from] DkimRefusal),
+    /// No other key of the bounce tokens is made.
+    #[error(transparent)]
+    BounceKey(#[from] BounceKeyRefusal),
 }
 
 /// Why an op of the family failed.
@@ -196,10 +208,14 @@ pub enum IdentityOp {
     PruneSuppressions(PruneSuppressions),
     /// Variant 16: what follows the deletion of the identity.
     DeleteSuppressionList(DeleteSuppressionList),
+    /// Variant 17, in `global.db` as the one after it.
+    MakeBounceKey(MakeBounceKey),
+    /// Variant 18.
+    PruneBounceKeys(PruneBounceKeys),
 }
 
-/// The family owning the Sending identities, the DKIM keys and the Suppression
-/// lists (AD-4).
+/// The family owning the Sending identities, the DKIM keys, the Suppression
+/// lists and the keys of the bounce tokens (AD-4).
 pub struct IdentityFamily;
 
 const fn variant(number: u16, name: &'static str, storage: StorageEffect) -> Variant {
@@ -249,6 +265,8 @@ impl OpFamily for IdentityFamily {
         suppression_ops::variant(14, "RemoveSuppression"),
         suppression_ops::variant(15, "PruneSuppressions"),
         suppression_ops::variant(16, "DeleteSuppressionList"),
+        variant(17, "MakeBounceKey", StorageEffect::Grows),
+        variant(18, "PruneBounceKeys", StorageEffect::DoesNotGrow),
     ];
     const TABLES: &'static [Table] = &[
         Table {
@@ -294,6 +312,7 @@ impl OpFamily for IdentityFamily {
         },
         DKIM_KEYS,
         suppression_ops::TABLE,
+        BOUNCE_KEYS,
     ];
     const LIFECYCLE: &'static [TableLifecycle] = &[
         lifecycle(
@@ -310,6 +329,7 @@ impl OpFamily for IdentityFamily {
         ),
         dkim_ops::LIFECYCLE,
         suppression_ops::LIFECYCLE,
+        bounce_ops::LIFECYCLE,
     ];
 
     type Op = IdentityOp;
@@ -333,6 +353,8 @@ impl OpFamily for IdentityFamily {
             IdentityOp::RemoveSuppression(_) => 14,
             IdentityOp::PruneSuppressions(_) => 15,
             IdentityOp::DeleteSuppressionList(_) => 16,
+            IdentityOp::MakeBounceKey(_) => 17,
+            IdentityOp::PruneBounceKeys(_) => 18,
         }
     }
 
@@ -355,6 +377,8 @@ impl OpFamily for IdentityFamily {
             IdentityOp::Suppress(payload) => encode_payload(payload),
             IdentityOp::RemoveSuppression(payload) => encode_payload(payload),
             IdentityOp::PruneSuppressions(payload) => encode_payload(payload),
+            IdentityOp::MakeBounceKey(payload) => encode_payload(payload),
+            IdentityOp::PruneBounceKeys(payload) => encode_payload(payload),
         }
     }
 
@@ -376,6 +400,8 @@ impl OpFamily for IdentityFamily {
             (14, 1) => decode_payload(payload).map(IdentityOp::RemoveSuppression),
             (15, 1) => decode_payload(payload).map(IdentityOp::PruneSuppressions),
             (16, 1) => decode_payload(payload).map(IdentityOp::DeleteSuppressionList),
+            (17, 1) => decode_payload(payload).map(IdentityOp::MakeBounceKey),
+            (18, 1) => decode_payload(payload).map(IdentityOp::PruneBounceKeys),
             _ => Err(CodecError::UnknownVariant { variant, version }),
         }
     }
@@ -417,7 +443,10 @@ impl OpFamily for IdentityFamily {
             IdentityOp::ConfirmDkimKeys(confirm) => confirm.check(prepare)?,
             IdentityOp::DiscardDkimKeys(discard) => discard.check(prepare)?,
             IdentityOp::SealDkimKey(seal) => seal.check(prepare)?,
-            IdentityOp::PruneDkimKeys(_) | IdentityOp::DeleteDkimKeys(_) => {}
+            IdentityOp::MakeBounceKey(make) => make.check(prepare)?,
+            IdentityOp::PruneDkimKeys(_)
+            | IdentityOp::DeleteDkimKeys(_)
+            | IdentityOp::PruneBounceKeys(_) => {}
             // `queue.db` does not have the identities: who adds an entry holds
             // the turn of their changes.
             IdentityOp::Suppress(_)
@@ -490,6 +519,8 @@ impl OpFamily for IdentityFamily {
             IdentityOp::RemoveSuppression(remove) => remove.apply(tx)?,
             IdentityOp::PruneSuppressions(prune) => prune.apply(tx)?,
             IdentityOp::DeleteSuppressionList(delete) => delete.apply(tx)?,
+            IdentityOp::MakeBounceKey(make) => make.apply(tx)?,
+            IdentityOp::PruneBounceKeys(prune) => prune.apply(tx)?,
         }
         Ok(())
     }
@@ -539,6 +570,7 @@ impl OpFamily for IdentityFamily {
         ]);
         samples.extend(dkim_ops::golden_samples());
         samples.extend(suppression_ops::golden_samples(id));
+        samples.extend(bounce_ops::golden_samples());
         samples
     }
 }
@@ -552,6 +584,10 @@ fn check(prepare: &Prepare<'_>, attributes: &Attributes) -> Result<(), IdentityE
         .map(AllowedSender::domain)
         .collect();
     for domain in domains {
+        if domain.as_str().len() > SENDING_DOMAIN_MAX_LEN {
+            let domain = domain.clone();
+            return Err(Refusal::DomainTooLong { domain }.into());
+        }
         if !is_hosted(prepare, domain)? {
             let domain = domain.clone();
             return Err(Refusal::NotHosted { domain }.into());

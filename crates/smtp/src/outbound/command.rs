@@ -2,9 +2,9 @@
 
 use std::fmt::Write;
 
-use tabellarius_queue::{Notify, OriginalRecipient, Returned};
+use tabellarius_queue::{Notify, Returned};
 
-use super::release::Receiver;
+use super::release::{Receiver, ReturnPath};
 use super::signing::Outgoing;
 
 /// The longest `ENVID` and `ORCPT` (RFC 3461, sections 4.4 and 4.2).
@@ -20,21 +20,21 @@ pub(super) struct Offers {
     pub(super) dsn: bool,
 }
 
-/// `MAIL` for `message` to these recipients.
+/// `MAIL` for `message` to these recipients, whose bounces go to `return_path`.
 pub(super) fn mail<'a>(
     message: &Outgoing<'_>,
+    return_path: &ReturnPath,
     mut receivers: impl Iterator<Item = &'a Receiver<'a>>,
     offers: Offers,
 ) -> String {
-    let sender = message.return_path.as_deref().unwrap_or_default();
-    let mut line = format!("MAIL FROM:<{sender}>");
+    let mut line = format!("MAIL FROM:<{return_path}>");
     if offers.size {
         line += &format!(" SIZE={}", message.size());
     }
     if offers.eight_bit && message.has_eight_bit {
         line += " BODY=8BITMIME";
     }
-    if offers.utf8 && (message.needs_utf8() || receivers.any(Receiver::needs_utf8)) {
+    if offers.utf8 && (message.has_utf8_header || receivers.any(Receiver::needs_utf8)) {
         line += " SMTPUTF8";
     }
     if offers.dsn {
@@ -55,11 +55,11 @@ pub(super) fn mail<'a>(
 /// `RCPT` for `receiver`.
 pub(super) fn rcpt(receiver: &Receiver<'_>, offers: Offers) -> String {
     let mut line = format!("RCPT TO:<{}>", receiver.address);
-    if offers.dsn {
-        if let Some(notify) = receiver.notify {
-            line += &format!(" NOTIFY={}", conditions(notify));
-        }
-        if let Some(original) = receiver.original.and_then(original_recipient) {
+    if offers.dsn
+        && let Some(notify) = receiver.notify
+    {
+        line += &format!(" NOTIFY={}", conditions(notify));
+        if let Some(original) = original_recipient(&receiver.address) {
             line += &format!(" ORCPT={original}");
         }
     }
@@ -82,20 +82,13 @@ fn conditions(notify: Notify) -> String {
     wanted.join(",")
 }
 
-/// The value of `ORCPT`, or `None` when it cannot be written: a report does
-/// without it then.
-fn original_recipient(original: &OriginalRecipient) -> Option<String> {
-    let kind = &original.kind;
-    let is_atom = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'-';
-    if kind.is_empty() || !kind.bytes().all(is_atom) {
-        return None;
-    }
-    let address = if kind.eq_ignore_ascii_case("utf-8") {
-        utf8_xtext(&original.address)
-    } else {
-        xtext(&original.address)
+/// The value of `ORCPT` for `address`, or `None` when it cannot be written: a
+/// report does without it then.
+fn original_recipient(address: &str) -> Option<String> {
+    let value = match address.is_ascii() {
+        true => format!("rfc822;{}", xtext(address)?),
+        false => format!("utf-8;{}", utf8_xtext(address)?),
     };
-    let value = format!("{kind};{}", address?);
     (value.len() <= ORIGINAL_RECIPIENT_MAX_BYTES).then_some(value)
 }
 
@@ -130,6 +123,13 @@ fn utf8_xtext(text: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU64;
+    use std::sync::Arc;
+
+    use tabellarius_types::bounce::BounceToken;
+    use tabellarius_types::host::DomainName;
+    use tabellarius_types::id::{AllocatedId, DeliveryId};
+
     use super::*;
 
     const ALL: Offers = Offers {
@@ -145,13 +145,6 @@ mod tests {
         dsn: false,
     };
 
-    fn original(kind: &str, address: &str) -> OriginalRecipient {
-        OriginalRecipient {
-            kind: kind.to_owned(),
-            address: address.to_owned(),
-        }
-    }
-
     #[test]
     fn the_parameters_of_a_recipient_go_to_who_offers_them() {
         let never = Notify {
@@ -164,46 +157,44 @@ mod tests {
             delay: true,
             ..never
         };
-        let first = original("rfc822", "a+b=c@example.org");
+        let delivery = DeliveryId::from_allocated(NonZeroU64::MIN);
         let mut receiver = Receiver {
-            address: "user01@example.net".into(),
+            address: "a+b=c@example.net".into(),
+            return_path: ReturnPath {
+                token: BounceToken::signed(1, delivery, |_| [0; BounceToken::MAC_BYTES]),
+                domain: Arc::new(DomainName::parse("example.org").expect("a name")),
+            },
             notify: Some(some),
-            original: Some(&first),
         };
-        assert_eq!(rcpt(&receiver, NONE), "RCPT TO:<user01@example.net>\r\n");
+        assert_eq!(rcpt(&receiver, NONE), "RCPT TO:<a+b=c@example.net>\r\n");
         assert_eq!(
             rcpt(&receiver, ALL),
-            "RCPT TO:<user01@example.net> NOTIFY=SUCCESS,DELAY ORCPT=rfc822;a+2Bb+3Dc@example.org\r\n"
+            "RCPT TO:<a+b=c@example.net> NOTIFY=SUCCESS,DELAY ORCPT=rfc822;a+2Bb+3Dc@example.net\r\n"
         );
-        (receiver.notify, receiver.original) = (Some(never), None);
+        receiver.notify = Some(never);
         assert_eq!(
             rcpt(&receiver, ALL),
-            "RCPT TO:<user01@example.net> NOTIFY=NEVER\r\n"
+            "RCPT TO:<a+b=c@example.net> NOTIFY=NEVER ORCPT=rfc822;a+2Bb+3Dc@example.net\r\n"
         );
+        receiver.notify = None;
+        assert_eq!(rcpt(&receiver, ALL), "RCPT TO:<a+b=c@example.net>\r\n");
     }
 
     #[test]
     fn an_original_recipient_is_written_whole_or_not_at_all() {
         let long = "a".repeat(ORIGINAL_RECIPIENT_MAX_BYTES);
-        for (kind, address, written) in [
+        for (address, written) in [
+            ("a b@example.org", Some("rfc822;a+20b@example.org")),
             (
-                "rfc822",
-                "a b@example.org",
-                Some("rfc822;a+20b@example.org"),
-            ),
-            ("rfc822", "caf\u{e9}@example.org", None),
-            (
-                "utf-8",
                 "caf\u{e9}+x@example.org",
                 Some("utf-8;caf\\x{E9}\\x{2B}x@example.org"),
             ),
-            ("utf-8", "a\0b", None),
-            ("rfc822", "", None),
-            ("rfc822", &long, None),
-            ("a b", "c", None),
+            ("\u{e9}\0b", None),
+            ("", None),
+            (&long, None),
         ] {
-            let found = original_recipient(&original(kind, address));
-            assert_eq!(found.as_deref(), written, "{kind} {address:?}");
+            let found = original_recipient(address);
+            assert_eq!(found.as_deref(), written, "{address:?}");
         }
     }
 }

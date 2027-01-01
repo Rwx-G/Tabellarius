@@ -12,7 +12,7 @@ use tabellarius_config::Settings;
 use tabellarius_delivery::{FanOut, OutgoingMail, OutgoingOrigin};
 use tabellarius_directory::AccountChange;
 use tabellarius_pim::PimFamily;
-use tabellarius_smtp::Envelope;
+use tabellarius_smtp::{BounceMail, BounceRefusal, BounceTaken, Bounced, Envelope};
 use tabellarius_spam::reputation::{self, Reputation};
 use tabellarius_spam::{KnownCorrespondents, Layers, Refusals};
 use tabellarius_store::test_families::test_master_keys;
@@ -21,9 +21,10 @@ use tabellarius_tls::{Certificates, ClientTls, PolicyText, TrustAnchors};
 use tabellarius_types::actor::{Actor, Principal};
 use tabellarius_types::address::Address;
 use tabellarius_types::alert::{Alert, NoAlerts, RecordingAlerts};
+use tabellarius_types::bounce::BounceToken;
 use tabellarius_types::egress::reputation::{InstallType, Service, Switch};
 use tabellarius_types::host::HostSet;
-use tabellarius_types::id::{AllocatedId, MessageId};
+use tabellarius_types::id::{AllocatedId, DeliveryId, MessageId};
 use tabellarius_types::limits::{
     DELIVERIES_READ_AT_ONCE, INBOUND_ACCEPTED_AT_ONCE, INBOUND_HELLO_MAX_BYTES,
     INBOUND_OPEN_RECORDS_MAX, SMTP_GUESS_WAIT, SMTP_GUESSES_MAX, SMTP_RECIPIENTS_REFUSED_MAX,
@@ -69,6 +70,28 @@ const STOPPED_WITHIN: Duration = Duration::from_secs(SMTP_DELIVERY_TIMEOUT.as_se
 enum Way {
     OneAccount,
     SeveralAccounts,
+}
+
+/// No token is one of this server.
+struct NoBounces;
+
+impl TakeBounces for NoBounces {
+    fn check(&self, _: &BounceToken) -> Result<DeliveryId, BounceRefusal> {
+        Err(BounceRefusal::Unknown)
+    }
+
+    fn find(
+        &self,
+        _: DeliveryId,
+    ) -> Pin<Box<dyn Future<Output = Result<Bounced, BounceRefusal>> + Send + '_>> {
+        Box::pin(async { Err(BounceRefusal::Unknown) })
+    }
+
+    fn not_received(&self, _: &Bounced) {}
+
+    fn take(&self, _: BounceMail) -> Pin<Box<dyn Future<Output = BounceTaken> + Send + '_>> {
+        Box::pin(async { BounceTaken::NotNow })
+    }
 }
 
 const WAYS: [Way; 2] = [Way::OneAccount, Way::SeveralAccounts];
@@ -434,7 +457,10 @@ impl Stage {
             Arc::clone(&clock),
             Arc::clone(&self.certificates),
         ));
-        Arc::new(Smtp::new(self.site(), tls, clock, move || patience))
+        let bounces = Arc::new(NoBounces);
+        Arc::new(Smtp::new(self.site(), bounces, tls, clock, move || {
+            patience
+        }))
     }
 
     /// The accounts of [`Way::recipients`].
