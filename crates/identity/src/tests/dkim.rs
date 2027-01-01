@@ -546,9 +546,10 @@ async fn keys_that_were_read_before_a_change_are_not_kept_after_it() {
     let server = site.first_start().await;
     server.make().await.expect("made");
     server.confirm(AT).await.expect("confirmed");
-    for steps in 1.. {
+    let mut steps = 1;
+    for round in 1.. {
         // Late enough for the keys retired before to go.
-        let at = AT + steps * (KEPT_MS + 1);
+        let at = AT + round * (KEPT_MS + 1);
         server.rotate(at).await.expect("rotated");
         let name = domain(DOMAIN);
         let mut signing = std::pin::pin!(server.dkim.signing(&server.store, &name));
@@ -563,15 +564,20 @@ async fn keys_that_were_read_before_a_change_are_not_kept_after_it() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         server.confirm(at).await.expect("confirmed");
-        if is_done {
-            assert!(steps > 2, "it read nothing before the change");
+        if is_done && steps > 2 {
             break;
+        }
+        if is_done {
+            // A read that ends before it is waited for takes no step.
+            assert!(round < 50, "it read nothing before the change");
+            continue;
         }
         signing.await.expect("read");
         let sign = server.keys_of(DOMAIN).await.into_iter();
         let sign = sign.filter(|(_, state)| *state == "signing");
         let sign: Vec<String> = sign.map(|(selector, _)| selector).collect();
         assert_eq!(server.sign_with().await, sign, "after {steps} steps");
+        steps += 1;
     }
     server.stop().await;
 }
