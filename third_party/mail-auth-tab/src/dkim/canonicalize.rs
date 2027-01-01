@@ -397,11 +397,16 @@ const fn zero_lanes(word: u64) -> u64 {
     word.wrapping_sub(LANE_ONES) & !word & LANE_HIGH
 }
 
+/// What RFC 6376, section 3.4.2, unfolds and reduces. A form feed is none of it.
+#[inline(always)]
+pub(crate) const fn is_header_whitespace(ch: u8) -> bool {
+    matches!(ch, b' ' | b'\t' | b'\r' | b'\n')
+}
+
 #[inline(always)]
 const fn whitespace_lanes(word: u64) -> u64 {
     zero_lanes(word ^ (LANE_ONES * 0x09))
         | zero_lanes(word ^ (LANE_ONES * 0x0a))
-        | zero_lanes(word ^ (LANE_ONES * 0x0c))
         | zero_lanes(word ^ (LANE_ONES * 0x0d))
         | zero_lanes(word ^ (LANE_ONES * 0x20))
 }
@@ -417,7 +422,7 @@ pub(crate) fn find_whitespace(bytes: &[u8]) -> Option<usize> {
     }
 
     tail.iter()
-        .position(u8::is_ascii_whitespace)
+        .position(|ch| is_header_whitespace(*ch))
         .map(|offset| words.len() * 8 + offset)
 }
 
@@ -443,7 +448,7 @@ impl<'a> Iterator for SpacedTokens<'a> {
 
     #[inline(always)]
     fn next(&mut self) -> Option<Self::Item> {
-        let start = self.rest.iter().position(|ch| !ch.is_ascii_whitespace())?;
+        let start = self.rest.iter().position(|ch| !is_header_whitespace(*ch))?;
         let end = find_whitespace(&self.rest[start..]).map_or(self.rest.len(), |len| start + len);
         let (spaces_and_token, rest) = self.rest.split_at_checked(end)?;
         let (spaces, token) = spaces_and_token.split_at_checked(start)?;
@@ -462,7 +467,7 @@ fn fill_lowercase(buf: &mut [u8; NAME_BUF_LEN], name: &[u8]) -> usize {
     let mut len = 0;
     for (slot, ch) in buf
         .iter_mut()
-        .zip(name.iter().filter(|ch| !ch.is_ascii_whitespace()))
+        .zip(name.iter().filter(|ch| !is_header_whitespace(**ch)))
     {
         *slot = ch.to_ascii_lowercase();
         len += 1;
