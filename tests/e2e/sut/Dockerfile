@@ -41,7 +41,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     find . -path ./target -prune -o -type f -exec touch {} +; \
     for package in dns dnscheck smtp; do \
       cargo test --release --locked -p "tabellarius-$package" --test signed_zone --no-run \
-        --message-format=json > /tmp/messages.json \
+        --message-format=json-render-diagnostics > /tmp/messages.json \
       && cp "$(sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' /tmp/messages.json)" \
         "/usr/local/bin/signed-zone-$package" \
       || exit 1; \
@@ -53,7 +53,7 @@ FROM build AS build-mail
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/work/target,sharing=locked \
     find . -path ./target -prune -o -type f -exec touch {} + && \
-    cargo test --locked -p tabellarius --lib --no-run --message-format=json > /tmp/messages.json \
+    cargo test --locked -p tabellarius --lib --no-run --message-format=json-render-diagnostics > /tmp/messages.json \
     && cp "$(sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' /tmp/messages.json)" \
       /usr/local/bin/tabellarius-tests
 
