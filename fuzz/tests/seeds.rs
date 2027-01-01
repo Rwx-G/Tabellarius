@@ -42,7 +42,7 @@ use tabellarius_audit::AuditFamily;
 use tabellarius_auth::AuthFamily;
 use tabellarius_config::{Kind, SettingsFamily, Value};
 use tabellarius_crypto::{
-    BlobId, CHUNK_LEN, KeyGeneration, KeyKind, Keyring, MacKey, SigningKey, SigningKeyType,
+    BlobId, CHUNK_LEN, DkimKey, KeyGeneration, KeyKind, Keyring, MacKey, SigningKey, SigningKeyType,
     open_blob, open_item, open_queue_blob, seal_blob, seal_item, seal_queue_blob,
 };
 use tabellarius_directory::{DirectoryFamily, RESERVED_LOCAL_PARTS, Step};
@@ -1672,6 +1672,21 @@ fn bounce_token_seeds() -> BTreeMap<String, Vec<u8>> {
     ])
 }
 
+/// Every private key the tests of `crypto` read, those that are refused too.
+fn dkim_key_seeds() -> BTreeMap<String, Vec<u8>> {
+    let keys = include_str!("../../crates/crypto/tests/fixtures/dkim-keys.txt");
+    let wanted = keys.split("== ").skip(1).map(|key| {
+        let (name, file) = key.split_once('\n').expect("a name, then a key");
+        (name, file.as_bytes().to_vec())
+    });
+    let wanted = named(wanted);
+    let taken = wanted
+        .values()
+        .filter(|file| DkimKey::from_pem(file).is_ok());
+    assert!((1..wanted.len()).contains(&taken.count()));
+    wanted
+}
+
 /// The mail fixtures of `mime`, and its hostile messages just past the
 /// limits, where a small change goes either way.
 fn mime_seeds() -> BTreeMap<String, Vec<u8>> {
@@ -2025,6 +2040,7 @@ fn seeds_and_fixtures_mean_what_the_targets_expect() {
     derived_seeds("mime_message", &mime_seeds());
     derived_seeds("delivery_report", &report_seeds());
     derived_seeds("bounce_token", &bounce_token_seeds());
+    derived_seeds("dkim_key", &dkim_key_seeds());
     derived_seeds("file_kind", &file_kind_seeds());
     derived_seeds("archive", &archive_seeds());
     derived_seeds("html", &html_seeds());
