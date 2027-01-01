@@ -1,4 +1,5 @@
-//! The `queue` op family and its tables in `queue.db`.
+//! The `queue` op family and its tables in `queue.db`. What is about the
+//! messages that leave is in `outbound_ops`.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroU64;
@@ -20,6 +21,7 @@ use crate::message::{
     DropReason, Envelope, Findings, InboundId, Notify, OriginalRecipient, Outcome, Recipient,
     Returned, Target, UnknownOutcome,
 };
+use crate::outbound_ops::{self, ExpireOutbound, FinishAttempt, PruneOutbound, SubmitOutbound};
 use crate::sql;
 
 /// The table of the records, which their positions are allocated from.
@@ -68,15 +70,17 @@ pub enum QueueOpError {
     /// A row holds an outcome this build does not know.
     #[error(transparent)]
     Outcome(#[from] UnknownOutcome),
-    /// The envelope could not be encoded for its row.
+    /// An envelope or what goes with it could not be encoded for its row.
     #[error("the envelope cannot be stored: {0}")]
     Envelope(#[from] CodecError),
-    /// A record reached `apply` without the position `prepare` allocates.
-    #[error("the inbound record has no position")]
+    /// What is added reached `apply` without a position or an id `prepare`
+    /// allocates.
+    #[error("what is added has no position")]
     MissingPosition,
 }
 
-/// The place of a record among all of them, in the order they were accepted.
+/// The place of an inbound record, or of a message that leaves, among all of
+/// its sort, in the order they were accepted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Position(NonZeroU64);
@@ -142,6 +146,31 @@ pub struct SetInboundOutcome {
     /// Set by `prepare`: the time the record closes at, when this is its last
     /// outcome.
     pub(crate) closed_at_unix_ms: Option<i64>,
+    /// Set by `prepare`: when the local recipients of the message end that
+    /// waited for this outcome alone. Not in a payload of version 1, from
+    /// before there were any.
+    pub(crate) at_unix_ms: Option<i64>,
+}
+
+/// The payload of version 1. It never changes.
+#[derive(Deserialize)]
+struct SetInboundOutcomeV1 {
+    record: InboundId,
+    account: AccountId,
+    outcome: Outcome,
+    closed_at_unix_ms: Option<i64>,
+}
+
+impl From<SetInboundOutcomeV1> for SetInboundOutcome {
+    fn from(old: SetInboundOutcomeV1) -> Self {
+        Self {
+            record: old.record,
+            account: old.account,
+            outcome: old.outcome,
+            closed_at_unix_ms: old.closed_at_unix_ms,
+            at_unix_ms: None,
+        }
+    }
 }
 
 impl SetInboundOutcome {
@@ -172,6 +201,14 @@ pub enum QueueOp {
     SetInboundOutcome(SetInboundOutcome),
     /// Variant 3.
     PruneInbound(PruneInbound),
+    /// Variant 4.
+    SubmitOutbound(Box<SubmitOutbound>),
+    /// Variant 5.
+    FinishAttempt(FinishAttempt),
+    /// Variant 6.
+    ExpireOutbound(ExpireOutbound),
+    /// Variant 7.
+    PruneOutbound(PruneOutbound),
 }
 
 /// The family owning the messages in transit.
@@ -191,6 +228,7 @@ const fn variant(number: u16, name: &'static str, storage: StorageEffect) -> Var
 const fn lifecycle(
     table: &'static str,
     personal_data: PersonalData,
+    until: LifecycleEvent,
     residue: &'static str,
 ) -> TableLifecycle {
     TableLifecycle {
@@ -199,7 +237,7 @@ const fn lifecycle(
         class: LifecycleClass::OpLogged,
         lifecycle: Lifecycle {
             personal_data,
-            retention: Retention::UntilEvent(LifecycleEvent::InboundRecordClosed),
+            retention: Retention::UntilEvent(until),
             deletion: &[DeletionHook::OwningOp, DeletionHook::RetentionPrune],
         },
         residue: Some(OpLogResidue {
@@ -219,9 +257,19 @@ impl OpFamily for QueueFamily {
         },
         // The code of an outcome and the time a record closes at take less
         // room than the index entry of a target that waits, and than the
-        // name of the body.
-        variant(2, "SetInboundOutcome", StorageEffect::DoesNotGrow),
+        // name of the body. The event of a local recipient of a message that
+        // leaves takes more: see `FinishAttempt`. Version 2 has the time.
+        Variant {
+            version: 2,
+            ..variant(2, "SetInboundOutcome", StorageEffect::DoesNotGrow)
+        },
         variant(3, "PruneInbound", StorageEffect::DoesNotGrow),
+        variant(4, "SubmitOutbound", StorageEffect::Grows),
+        // An event takes room, but a message that was taken must be able to
+        // end, and its body goes then.
+        variant(5, "FinishAttempt", StorageEffect::DoesNotGrow),
+        variant(6, "ExpireOutbound", StorageEffect::DoesNotGrow),
+        variant(7, "PruneOutbound", StorageEffect::DoesNotGrow),
     ];
     const TABLES: &'static [Table] = &[
         // `body` is `id` while the record is open, and `NULL` after: the
@@ -262,26 +310,72 @@ impl OpFamily for QueueFamily {
                          WHERE outcome = 0;",
             keyed_hash: None,
         },
+        outbound_ops::MESSAGES_TABLE,
+        outbound_ops::RECIPIENTS_TABLE,
+        outbound_ops::ACCOUNTS_TABLE,
+        outbound_ops::DELIVERIES_TABLE,
+        outbound_ops::EVENTS_TABLE,
     ];
     const LIFECYCLE: &'static [TableLifecycle] = &[
         // Who writes to whom, and from which address of the network.
         lifecycle(
             RECORDS,
             PersonalData::Mixed,
+            LifecycleEvent::InboundRecordClosed,
             "the op that accepted a closed or pruned message, with its envelope",
         ),
         lifecycle(
             TARGETS,
             PersonalData::Metadata,
+            LifecycleEvent::InboundRecordClosed,
             "the ops that accepted a pruned message and set its outcomes, with its accounts and \
              the tags they were reached by",
         ),
+        lifecycle(
+            outbound_ops::MESSAGES,
+            PersonalData::Mixed,
+            LifecycleEvent::OutboundMessageClosed,
+            "the op that added a closed or pruned message, with its envelope",
+        ),
+        lifecycle(
+            outbound_ops::RECIPIENTS,
+            PersonalData::Metadata,
+            LifecycleEvent::OutboundMessageClosed,
+            "the op that added the message of a recipient that ended",
+        ),
+        lifecycle(
+            outbound_ops::ACCOUNTS,
+            PersonalData::Metadata,
+            LifecycleEvent::OutboundMessageClosed,
+            "the op that added the message of a recipient that ended, with its accounts",
+        ),
+        lifecycle(
+            outbound_ops::DELIVERIES,
+            PersonalData::Mixed,
+            LifecycleEvent::OutboundMessageClosed,
+            "the op that added a pruned message, with the addresses of its recipients",
+        ),
+        lifecycle(
+            outbound_ops::EVENTS,
+            PersonalData::Metadata,
+            LifecycleEvent::OutboundMessageClosed,
+            "the ops of the attempts for a pruned message, with what the receivers answered",
+        ),
     ];
-    const BLOB_REFERENCES: &'static [BlobReference] = &[BlobReference {
-        table: RECORDS,
-        column: "body",
-        kind: BlobKind::Queue,
-    }];
+    // Both name the one body of a message with local recipients: its file goes
+    // with the last of them.
+    const BLOB_REFERENCES: &'static [BlobReference] = &[
+        BlobReference {
+            table: RECORDS,
+            column: "body",
+            kind: BlobKind::Queue,
+        },
+        BlobReference {
+            table: outbound_ops::MESSAGES,
+            column: "body",
+            kind: BlobKind::Queue,
+        },
+    ];
 
     type Op = QueueOp;
     type Error = QueueOpError;
@@ -291,6 +385,10 @@ impl OpFamily for QueueFamily {
             QueueOp::AcceptInbound(_) => 1,
             QueueOp::SetInboundOutcome(_) => 2,
             QueueOp::PruneInbound(_) => 3,
+            QueueOp::SubmitOutbound(_) => 4,
+            QueueOp::FinishAttempt(_) => 5,
+            QueueOp::ExpireOutbound(_) => 6,
+            QueueOp::PruneOutbound(_) => 7,
         }
     }
 
@@ -299,6 +397,10 @@ impl OpFamily for QueueFamily {
             QueueOp::AcceptInbound(payload) => encode_payload(payload),
             QueueOp::SetInboundOutcome(payload) => encode_payload(payload),
             QueueOp::PruneInbound(payload) => encode_payload(payload),
+            QueueOp::SubmitOutbound(payload) => encode_payload(payload),
+            QueueOp::FinishAttempt(payload) => encode_payload(payload),
+            QueueOp::ExpireOutbound(payload) => encode_payload(payload),
+            QueueOp::PruneOutbound(payload) => encode_payload(payload),
         }
     }
 
@@ -307,8 +409,14 @@ impl OpFamily for QueueFamily {
             (1, 1) => decode_payload::<AcceptInboundV1>(payload)
                 .map(|old| QueueOp::AcceptInbound(Box::new(old.into()))),
             (1, 2) => decode_payload(payload).map(QueueOp::AcceptInbound),
-            (2, 1) => decode_payload(payload).map(QueueOp::SetInboundOutcome),
+            (2, 1) => decode_payload::<SetInboundOutcomeV1>(payload)
+                .map(|old| QueueOp::SetInboundOutcome(old.into())),
+            (2, 2) => decode_payload(payload).map(QueueOp::SetInboundOutcome),
             (3, 1) => decode_payload(payload).map(QueueOp::PruneInbound),
+            (4, 1) => decode_payload(payload).map(QueueOp::SubmitOutbound),
+            (5, 1) => decode_payload(payload).map(QueueOp::FinishAttempt),
+            (6, 1) => decode_payload(payload).map(QueueOp::ExpireOutbound),
+            (7, 1) => decode_payload(payload).map(QueueOp::PruneOutbound),
             _ => Err(CodecError::UnknownVariant { variant, version }),
         }
     }
@@ -326,10 +434,19 @@ impl OpFamily for QueueFamily {
                 let is_last = is_last_outcome(&set, prepare)?;
                 QueueOp::SetInboundOutcome(SetInboundOutcome {
                     closed_at_unix_ms: is_last.then(|| prepare.at_unix_ms()),
+                    at_unix_ms: Some(prepare.at_unix_ms()),
                     ..set
                 })
             }
-            QueueOp::PruneInbound(prune) => QueueOp::PruneInbound(prune),
+            QueueOp::SubmitOutbound(submit) => {
+                QueueOp::SubmitOutbound(Box::new(outbound_ops::prepare_submit(*submit, prepare)?))
+            }
+            QueueOp::FinishAttempt(finish) => {
+                QueueOp::FinishAttempt(outbound_ops::prepare_finish(finish, prepare)?)
+            }
+            op @ (QueueOp::PruneInbound(_)
+            | QueueOp::ExpireOutbound(_)
+            | QueueOp::PruneOutbound(_)) => op,
         })
     }
 
@@ -338,13 +455,17 @@ impl OpFamily for QueueFamily {
             QueueOp::AcceptInbound(accept) => apply_accept(accept, tx),
             QueueOp::SetInboundOutcome(set) => apply_outcome(set, tx),
             QueueOp::PruneInbound(prune) => apply_prune(*prune, tx),
+            QueueOp::SubmitOutbound(submit) => outbound_ops::apply_submit(submit, tx),
+            QueueOp::FinishAttempt(finish) => outbound_ops::apply_finish(finish, tx),
+            QueueOp::ExpireOutbound(expire) => outbound_ops::apply_expire(expire, tx),
+            QueueOp::PruneOutbound(prune) => outbound_ops::apply_prune_outbound(*prune, tx),
         }
     }
 
     fn golden_samples() -> Vec<QueueOp> {
         let record = InboundId::of_body(QueueBlobId::from_bytes([0x2d; QUEUE_BLOB_ID_BYTES]));
         let account = |number| AccountId::from_allocated(NonZeroU64::MIN.saturating_add(number));
-        vec![
+        let of_inbound = vec![
             QueueOp::AcceptInbound(Box::new(AcceptInbound {
                 position: Some(Position(NonZeroU64::MIN)),
                 record,
@@ -404,12 +525,14 @@ impl OpFamily for QueueFamily {
                 account: account(1),
                 outcome: Outcome::Dropped(DropReason::AccountClosed),
                 closed_at_unix_ms: Some(1_796_515_201_000),
+                at_unix_ms: Some(1_796_515_201_000),
             }),
             QueueOp::PruneInbound(PruneInbound {
                 closed_at_unix_ms: 1_793_923_200_000,
                 position: Position(NonZeroU64::MIN),
             }),
-        ]
+        ];
+        [of_inbound, outbound_ops::golden_samples()].concat()
     }
 }
 
@@ -469,7 +592,10 @@ fn apply_outcome(set: &SetInboundOutcome, tx: &Tx<'_>) -> Result<(), QueueOpErro
     if let Some(at) = set.closed_at_unix_ms {
         tx.execute(sql::CLOSE_RECORD, (&record, at))?;
     }
-    Ok(())
+    match set.at_unix_ms {
+        Some(at) => outbound_ops::end_local_recipients(set.record, set.account, at, tx),
+        None => Ok(()),
+    }
 }
 
 fn apply_prune(prune: PruneInbound, tx: &Tx<'_>) -> Result<(), QueueOpError> {

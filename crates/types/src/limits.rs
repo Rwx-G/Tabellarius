@@ -60,7 +60,10 @@ pub const RUNTIME_WORKER_THREADS_MAX: usize = 4;
 /// exit after Tokio's keep-alive, so the idle skeleton held none of them
 /// (only the main thread and the workers were alive). Beside them it has those the spam
 /// layers may lose ([`SPAM_THREADS_LOST_MAX`]): the server works as before without them.
-pub const STORE_BLOCKING_THREADS: usize = 16 + SPAM_THREADS_LOST_MAX;
+/// And those of the submissions ([`SUBMISSIONS_ACCEPTED_AT_ONCE`]), which take none from
+/// the mail that comes in.
+pub const STORE_BLOCKING_THREADS: usize =
+    16 + 2 * SUBMISSIONS_ACCEPTED_AT_ONCE + SPAM_THREADS_LOST_MAX;
 
 /// Stack bytes one runtime thread touches. `RssAnon` counts only the
 /// touched pages of Tokio's default stack. A share, not measured by S4
@@ -1636,7 +1639,7 @@ pub const SMTP_MESSAGE_SIZE_MIN_BYTES: usize = 1_000_000;
 
 /// The most an Operator may set the largest message to: what the memory of
 /// the deliveries allows, by the assertion on [`INBOUND_DELIVERIES_BYTES`].
-pub const SMTP_MESSAGE_SIZE_MAX_BYTES: usize = 150_000_000;
+pub const SMTP_MESSAGE_SIZE_MAX_BYTES: usize = 140_000_000;
 
 /// What is read of a message past the largest one, so that its sender gets
 /// the refusal at the end of it. Past this too, the server answers and
@@ -2237,6 +2240,7 @@ const _: () = assert!(
         + SENDER_CHECKS_BYTES
         + INBOUND_DELIVERIES_BYTES
         + INBOUND_RECORDINGS_BYTES
+        + SUBMISSION_RECORDINGS_BYTES
         + IMAP_SESSIONS_BYTES
         + IMAP_READS_BYTES
         <= PEAK_MEMORY_CEILING_BYTES,
@@ -2265,6 +2269,18 @@ pub const SERVICE_WATCHDOG_PERIOD: Duration = Duration::from_secs(30);
 
 /// NFR-23 default: Delivery history entries.
 pub const DELIVERY_HISTORY_RETENTION: Duration = Duration::from_secs(30 * DAY_SECONDS);
+
+/// The least an Operator may set [`DELIVERY_HISTORY_RETENTION`] to: who asks
+/// what became of a message asks within days.
+pub const DELIVERY_HISTORY_RETENTION_MIN: Duration = Duration::from_secs(7 * DAY_SECONDS);
+
+/// The most, for it says who wrote to whom (FR-51).
+pub const DELIVERY_HISTORY_RETENTION_MAX: Duration = Duration::from_secs(90 * DAY_SECONDS);
+
+const _: () = assert!(
+    DELIVERY_HISTORY_RETENTION_MIN.as_secs() <= DELIVERY_HISTORY_RETENTION.as_secs()
+        && DELIVERY_HISTORY_RETENTION.as_secs() <= DELIVERY_HISTORY_RETENTION_MAX.as_secs()
+);
 
 /// NFR-23 default: change log entries and deletion (vanished) records.
 pub const CHANGE_LOG_RETENTION: Duration = Duration::from_secs(30 * DAY_SECONDS);
@@ -2470,6 +2486,61 @@ pub const INBOUND_TARGETS_PER_COMMIT: usize = 1_000;
 /// that a flow which still runs finds the record it names, and what it asks
 /// for already done.
 pub const INBOUND_RECORD_RETENTION: Duration = INTENT_RUN_WINDOW;
+
+/// The recipients of one message that leaves, local ones included. Its local
+/// ones are those of an inbound record.
+pub const OUTBOUND_RECIPIENTS_MAX: usize = INBOUND_RECIPIENTS_MAX;
+
+/// How long after the end of an attempt that failed for now the next one is
+/// due (FR-41): the first pause after the first attempt, the last one again
+/// and again.
+pub const OUTBOUND_RETRY_PAUSES: [Duration; 5] = [
+    Duration::from_secs(5 * 60),
+    Duration::from_secs(15 * 60),
+    Duration::from_secs(30 * 60),
+    Duration::from_secs(60 * 60),
+    Duration::from_secs(2 * 60 * 60),
+];
+
+/// The pause of [`OUTBOUND_RETRY_PAUSES`] after attempt `tried`, counted from 1.
+///
+/// ```
+/// use tabellarius_types::limits::{OUTBOUND_RETRY_PAUSES, outbound_retry_pause};
+///
+/// assert_eq!(outbound_retry_pause(1), OUTBOUND_RETRY_PAUSES[0]);
+/// assert_eq!(Some(&outbound_retry_pause(u32::MAX)), OUTBOUND_RETRY_PAUSES.last());
+/// ```
+pub const fn outbound_retry_pause(tried: u32) -> Duration {
+    let last = OUTBOUND_RETRY_PAUSES.len() - 1;
+    let step = tried.saturating_sub(1) as usize;
+    OUTBOUND_RETRY_PAUSES[if step < last { step } else { last }]
+}
+
+/// How long the recipients of a claim that ended without results wait before
+/// they are claimed again: what failed is not tried in a loop. An initial
+/// value.
+pub const OUTBOUND_CLAIM_LOST_PAUSE: Duration = Duration::from_secs(60);
+
+/// The name of the host that answered an attempt.
+pub const OUTBOUND_HOST_MAX_BYTES: usize = DOMAIN_NAME_MAX_BYTES;
+
+/// What is kept of the text of an answer: a reply line of RFC 5321 (section
+/// 4.5.3.1.5). The rest is cut.
+pub const OUTBOUND_ANSWER_TEXT_MAX_BYTES: usize = 512;
+
+/// What is kept of the id a receiver gave a message in its queue.
+pub const OUTBOUND_REMOTE_ID_MAX_BYTES: usize = 128;
+
+/// The recipients one commit ends because their time is over, so that a
+/// backlog never holds the writer of `queue.db` for long.
+pub const OUTBOUND_EXPIRED_PER_COMMIT: usize = 256;
+
+/// The most closed messages one commit prunes from the Delivery history.
+pub const OUTBOUND_MESSAGES_PER_PRUNE: usize = 256;
+
+/// The most events one commit prunes from the Delivery history. One message
+/// that has more goes over it.
+pub const OUTBOUND_EVENTS_PER_PRUNE: usize = 5_000;
 
 /// The intent rows one transaction prunes, and the open intents one read
 /// of the startup sweep loads, so neither holds a writer or memory for
@@ -3346,8 +3417,9 @@ pub const DELIVERY_BLOB_WRITES_MAX: usize = 3;
 pub const INBOUND_ACCEPTED_AT_ONCE: usize = 4;
 
 const _: () = assert!(
-    2 * (DELIVERIES_READ_AT_ONCE + INBOUND_ACCEPTED_AT_ONCE) <= STORE_BLOCKING_THREADS,
-    "the mail that comes in leaves too few threads to the commits and the readers"
+    2 * (DELIVERIES_READ_AT_ONCE + INBOUND_ACCEPTED_AT_ONCE + SUBMISSIONS_ACCEPTED_AT_ONCE)
+        <= STORE_BLOCKING_THREADS,
+    "the mail that is taken leaves too few threads to the commits and the readers"
 );
 
 /// How many of [`INBOUND_ACCEPTED_AT_ONCE`] may be of large messages, the
@@ -3371,6 +3443,33 @@ pub const INBOUND_RECORDING_BYTES: u64 = 13 * MIB / 2;
 /// [`INBOUND_RECORDING_BYTES`] of all the messages recorded at once. No line
 /// of [`MEMORY_BUDGET`]: an idle server records nothing.
 pub const INBOUND_RECORDINGS_BYTES: u64 = INBOUND_ACCEPTED_AT_ONCE as u64 * INBOUND_RECORDING_BYTES;
+
+/// The submissions whose body and rows are written at once, in turns of their
+/// own: a burst of mail that comes in holds none of them up. The others wait,
+/// without a thread. A capacity chosen by story 5.2, not measured.
+pub const SUBMISSIONS_ACCEPTED_AT_ONCE: usize = 2;
+
+/// How many of them may be of large messages, as for
+/// [`INBOUND_LARGE_ACCEPTED_AT_ONCE`].
+pub const SUBMISSIONS_LARGE_ACCEPTED_AT_ONCE: usize = SUBMISSIONS_ACCEPTED_AT_ONCE / 2;
+
+const _: () = assert!(
+    0 < SUBMISSIONS_LARGE_ACCEPTED_AT_ONCE
+        && SUBMISSIONS_LARGE_ACCEPTED_AT_ONCE < SUBMISSIONS_ACCEPTED_AT_ONCE
+);
+
+/// The memory reserved for each of the [`SUBMISSIONS_ACCEPTED_AT_ONCE`]: what
+/// an inbound record takes ([`INBOUND_RECORDING_BYTES`]), for the local
+/// recipients may lead to as many accounts, and the op of the message with
+/// those accounts again. The test of `delivery` that is alone in its process
+/// measures some 17 MB for the largest there can be, two at once, with the
+/// directory of their accounts, which it cannot tell from them.
+pub const SUBMISSION_RECORDING_BYTES: u64 = 9 * MIB;
+
+/// [`SUBMISSION_RECORDING_BYTES`] of all the submissions recorded at once. No
+/// line of [`MEMORY_BUDGET`]: an idle server records nothing.
+pub const SUBMISSION_RECORDINGS_BYTES: u64 =
+    SUBMISSIONS_ACCEPTED_AT_ONCE as u64 * SUBMISSION_RECORDING_BYTES;
 
 /// The inbound records that may wait for an account before the server takes no
 /// other message for several accounts, and tells whoever sends one to come
@@ -3571,6 +3670,7 @@ const _: () = assert!(10 * SPAM_SHORT_WORK_TIME.as_millis() < SPAM_LAYER_TIME_MA
 const _: () = assert!(
     DELIVERIES_READ_AT_ONCE
         + INBOUND_ACCEPTED_AT_ONCE
+        + SUBMISSIONS_ACCEPTED_AT_ONCE
         + SEARCHES_AT_ONCE
         + SPAM_COMPUTE_AT_ONCE
         + SPAM_LONG_COMPUTE_AT_ONCE

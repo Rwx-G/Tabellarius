@@ -15,18 +15,20 @@ use tabellarius_types::limits::{
 };
 
 use crate::message::{
-    Envelope, EnvelopeError, Findings, InboundId, InvalidMessage, Outcome, Target, UnknownOutcome,
-    checked_targets,
+    Envelope, EnvelopeError, Findings, InboundId, InvalidMessage, OutboundId, Outcome, Target,
+    UnknownOutcome, checked_targets,
 };
 use crate::ops::{
     AcceptInbound, OutcomeRefused, Position, PruneInbound, QueueFamily, QueueOp, QueueOpError,
     SetInboundOutcome, stored,
 };
+use crate::outbound_message::DamagedRow;
 use crate::sql;
 
-const QUEUE: DatabaseName = DatabaseName::Queue;
+pub(crate) const QUEUE: DatabaseName = DatabaseName::Queue;
 
-/// Why something about an inbound record was not done.
+/// Why something about an inbound record, or a message that leaves, was not
+/// done.
 #[derive(Debug, thiserror::Error)]
 pub enum QueueError {
     /// The message is not one a record can hold. Nothing was written.
@@ -34,9 +36,9 @@ pub enum QueueError {
     Invalid(#[from] InvalidMessage),
     /// The commit a message was accepted with returned a success and added no
     /// record: the message is not to be acknowledged.
-    #[error("the commit that was to add inbound record {record} added none")]
+    #[error("the commit that was to add message {record} added none")]
     NotCommitted {
-        /// The id the record was to have.
+        /// The id it was to have, which is that of a message that leaves too.
         record: InboundId,
     },
     /// The outcome is refused, and none of its commit is set.
@@ -86,6 +88,38 @@ pub enum QueueError {
     /// A row holds an id nothing of this crate wrote.
     #[error("a row of the inbound records holds an id that is none")]
     DamagedId,
+    /// No message that leaves has this id any more: it was closed, and pruned
+    /// since.
+    #[error("there is no outbound message {message}")]
+    NoSuchMessage {
+        /// The id.
+        message: OutboundId,
+    },
+    /// The message is closed: its body went with its last recipient.
+    #[error("outbound message {message} is closed and has no body any more")]
+    MessageClosed {
+        /// The message.
+        message: OutboundId,
+    },
+    /// The body of an open message is gone, damaged, or cannot be read now;
+    /// the source says which. What was written of it must be discarded.
+    #[error("the body of outbound message {message} cannot be read: {source}")]
+    MessageBody {
+        /// The message.
+        message: OutboundId,
+        /// What failed.
+        source: Box<StoreError>,
+    },
+    /// A result is for a recipient that is not of the claim, or for one that
+    /// has another. Nothing was written.
+    #[error("the results of an attempt are not those of its claim on outbound message {message}")]
+    OtherResults {
+        /// The message.
+        message: OutboundId,
+    },
+    /// A row of the messages that leave cannot be read.
+    #[error("a row of the outbound messages cannot be read: {0}")]
+    Damaged(#[from] DamagedRow),
 }
 
 impl From<StoreError> for QueueError {
@@ -161,7 +195,8 @@ where
     message.envelope.check()?;
     message.findings.check()?;
     let targets = checked_targets(message.targets)?;
-    let record = InboundId::of_body(write_body(store, message.body).await?);
+    let body = write_body(store, message.body).await?;
+    let record = InboundId::of_body(body);
     let at = message.accepted_at_unix_ms;
     let mut batch = Batch::new(actor, Origin::Delivery, at);
     batch.push::<QueueFamily>(QueueOp::AcceptInbound(Box::new(AcceptInbound {
@@ -172,35 +207,52 @@ where
         targets,
         findings: message.findings,
     })));
-    match commit(record, batch).await {
-        Ok(committed) => match is_open(store, record).await {
+    let committed = commit_or_release(store, body, sql::IS_OPEN, commit(record, batch)).await?;
+    Ok((record, committed))
+}
+
+/// Waits for `commit`, which adds the row that names `body` and that `is_open`
+/// finds. Without that row the body is released.
+pub(crate) async fn commit_or_release<T>(
+    store: &Store,
+    body: QueueBlobId,
+    is_open: &'static str,
+    commit: impl Future<Output = Result<T, StoreError>>,
+) -> Result<T, QueueError> {
+    match commit.await {
+        Ok(committed) => match self::is_open(store, is_open, body).await {
             Ok(None) => {
-                release(store, record).await;
+                release(store, body).await;
+                let record = InboundId::of_body(body);
                 Err(QueueError::NotCommitted { record })
             }
             // A commit that succeeded is not a failure because its record
             // cannot be read now.
-            Ok(Some(_)) | Err(_) => Ok((record, committed)),
+            Ok(Some(_)) | Err(_) => Ok(committed),
         },
         Err(error) => {
             // The deletion asks the rows again: `commit` may have failed
             // over something else than its commit.
             if error.nothing_persists() {
-                release(store, record).await;
+                release(store, body).await;
             }
             Err(error.into())
         }
     }
 }
 
-/// Whether `record` waits for an outcome; `None` when there is no such
-/// record.
-async fn is_open(store: &Store, record: InboundId) -> Result<Option<bool>, StoreError> {
-    let id = record.to_string();
+/// What `sql` says of the message with `body`: whether it is open, or `None`
+/// when there is no such message.
+pub(crate) async fn is_open(
+    store: &Store,
+    sql: &'static str,
+    body: QueueBlobId,
+) -> Result<Option<bool>, StoreError> {
+    let id = body.to_string();
     store
         .read(QUEUE, move |connection| {
             connection
-                .prepare(sql::IS_OPEN)?
+                .prepare(sql)?
                 .query_map([id], |row| row.get(0))?
                 .next()
                 .transpose()
@@ -210,7 +262,7 @@ async fn is_open(store: &Store, record: InboundId) -> Result<Option<bool>, Store
 
 /// Writes the body `source` reads, again when the key it was sealed under
 /// retired before it was stored.
-async fn write_body<R: Read + Send + 'static>(
+pub(crate) async fn write_body<R: Read + Send + 'static>(
     store: &Store,
     source: impl Fn() -> R,
 ) -> Result<QueueBlobId, StoreError> {
@@ -237,6 +289,7 @@ pub fn outcome_op(record: InboundId, account: AccountId, outcome: Outcome) -> Qu
         account,
         outcome,
         closed_at_unix_ms: None,
+        at_unix_ms: None,
     })
 }
 
@@ -273,20 +326,20 @@ pub async fn set_outcomes(
         });
     }
     if !closed {
-        closed = match is_open(store, record).await {
+        closed = match is_open(store, sql::IS_OPEN, record.body()).await {
             Ok(Some(is_open)) => !is_open,
             Ok(None) => return Err(QueueError::NoSuchRecord { record }),
             Err(error) => return Err(error.into()),
         };
     }
     if closed {
-        release(store, record).await;
+        release(store, record.body()).await;
     }
     Ok(closed)
 }
 
-/// Deletes the body of `record` unless the record is open; returns whether
-/// it is gone. What is not deleted here goes with the blob collection, as
+/// Deletes the body of `record` unless the record is open, or the message it
+/// is of still leaves for somebody; returns whether it is gone. What is not deleted here goes with the blob collection, as
 /// every blob nothing names.
 pub async fn delete_released_body(store: &Store, record: InboundId) -> Result<bool, StoreError> {
     store.delete_queue_blob(record.body()).await
@@ -294,9 +347,9 @@ pub async fn delete_released_body(store: &Store, record: InboundId) -> Result<bo
 
 /// [`delete_released_body`], for a caller whose own work is done: a failure
 /// is for the log.
-async fn release(store: &Store, record: InboundId) {
-    if let Err(error) = delete_released_body(store, record).await {
-        tracing::warn!(%record, %error, "a released body waits for the blob collection");
+pub(crate) async fn release(store: &Store, body: QueueBlobId) {
+    if let Err(error) = store.delete_queue_blob(body).await {
+        tracing::warn!(record = %body, %error, "a released body waits for the blob collection");
     }
 }
 
@@ -541,7 +594,7 @@ pub async fn read_body<W: Write + Send + 'static>(
 
 /// Refuses a record that is closed or absent.
 async fn expect_open(store: &Store, record: InboundId) -> Result<(), QueueError> {
-    match is_open(store, record).await? {
+    match is_open(store, sql::IS_OPEN, record.body()).await? {
         Some(true) => Ok(()),
         Some(false) => Err(QueueError::Closed { record }),
         None => Err(QueueError::NoSuchRecord { record }),
@@ -555,25 +608,38 @@ async fn expect_open(store: &Store, record: InboundId) -> Result<(), QueueError>
 pub async fn prune(store: &Store, now_unix_ms: i64) -> Result<(), StoreError> {
     let retention = milliseconds(INBOUND_RECORD_RETENTION);
     let cutoff = now_unix_ms.saturating_sub(retention);
-    while let Some(next) = next_prune(store, cutoff).await? {
+    let limits = (INBOUND_RECORDS_PER_PRUNE, INBOUND_TARGETS_PER_COMMIT);
+    while let Some((closed_at_unix_ms, position)) =
+        last_to_prune(store, sql::CLOSED_BEFORE, cutoff, limits).await?
+    {
         let mut batch = Batch::new(Actor::new(Principal::System), Origin::System, now_unix_ms);
-        batch.push::<QueueFamily>(QueueOp::PruneInbound(next));
+        batch.push::<QueueFamily>(QueueOp::PruneInbound(PruneInbound {
+            closed_at_unix_ms,
+            position,
+        }));
         store.submit(QUEUE, batch).await?;
     }
     Ok(())
 }
 
-/// The next records to prune, all of them closed before `cutoff`; `None` when
-/// there is none.
-async fn next_prune(store: &Store, cutoff: i64) -> Result<Option<PruneInbound>, StoreError> {
+/// When the last one closed that the next commit prunes, and its place; `None`
+/// when `closed_before` finds nothing closed before `cutoff`. Of what it finds,
+/// a commit takes so many `limits` allow, and so many rows that go with them.
+pub(crate) async fn last_to_prune(
+    store: &Store,
+    closed_before: &'static str,
+    cutoff: i64,
+    limits: (usize, usize),
+) -> Result<Option<(i64, Position)>, StoreError> {
+    let (most, most_rows) = limits;
     let last: Option<(i64, i64)> = store
         .read(QUEUE, move |connection| {
-            let mut statement = connection.prepare(sql::CLOSED_BEFORE)?;
-            let mut rows = statement.query((cutoff, INBOUND_RECORDS_PER_PRUNE as i64))?;
-            let (mut last, mut targets) = (None, 0);
-            while let Some(row) = rows.next()? {
-                targets += row.get::<_, i64>(2)?;
-                if last.is_some() && targets > INBOUND_TARGETS_PER_COMMIT as i64 {
+            let mut statement = connection.prepare(closed_before)?;
+            let mut found = statement.query((cutoff, most as i64))?;
+            let (mut last, mut rows) = (None, 0);
+            while let Some(row) = found.next()? {
+                rows += row.get::<_, i64>(2)?;
+                if last.is_some() && rows > most_rows as i64 {
                     break;
                 }
                 last = Some((row.get(0)?, row.get(1)?));
@@ -582,10 +648,8 @@ async fn next_prune(store: &Store, cutoff: i64) -> Result<Option<PruneInbound>, 
         })
         .await?;
     // SQLite allocates positions from 1.
-    Ok(last.and_then(|(closed_at_unix_ms, position)| {
-        Some(PruneInbound {
-            closed_at_unix_ms,
-            position: Position::from_allocated(NonZeroU64::new(position.cast_unsigned())?),
-        })
+    Ok(last.and_then(|(closed_at, position)| {
+        let position = NonZeroU64::new(position.cast_unsigned())?;
+        Some((closed_at, Position::from_allocated(position)))
     }))
 }

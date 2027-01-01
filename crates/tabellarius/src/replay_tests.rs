@@ -40,8 +40,9 @@ use tabellarius_directory::{AccountChange, AliasChange, Directory, Snapshot};
 use tabellarius_identity::{Identities, LimitsAsked, NewIdentity, Replacement};
 use tabellarius_pim::{AddressKey, PimFamily, PimOp, Recipient as Correspondent};
 use tabellarius_queue::{
-    DropReason, Envelope, Findings, InboundId, InboundMessage, Notify, OriginalRecipient, Outcome,
-    Recipient as EnvelopeRecipient, Returned,
+    Answer, AttemptResult, DropReason, Envelope, Findings, InboundId, InboundMessage, Notify,
+    OriginalRecipient, Outbound, OutboundMessage, OutboundRecipient, Outcome, OwnCause,
+    Recipient as EnvelopeRecipient, Returned, Route, TlsRequirement,
 };
 use tabellarius_spam::content::Content;
 use tabellarius_spam::statistics::{
@@ -68,7 +69,8 @@ use tabellarius_types::id::{
     SendingIdentityId,
 };
 use tabellarius_types::limits::{
-    CHANGE_LOG_RETENTION, INBOUND_RECORD_RETENTION, SPAM_TEXT_HASH_BYTES,
+    CHANGE_LOG_RETENTION, DELIVERY_HISTORY_RETENTION, INBOUND_RECORD_RETENTION,
+    SPAM_TEXT_HASH_BYTES,
 };
 use tabellarius_types::mta_sts::MtaStsMode;
 use tabellarius_types::peer::OriginalClient;
@@ -1123,9 +1125,105 @@ impl Run<'_> {
             .expect("set")
     }
 
+    /// Queues a message that expires a second after it came, for one or two
+    /// other servers, and for some accounts too now and then.
+    async fn new_submission(&mut self) {
+        let mut recipients = Vec::new();
+        for number in 0..=self.generator.below(2) {
+            let recipient = EnvelopeRecipient {
+                address: format!("r{number}@example.net"),
+                ..self.envelope().recipients.remove(0)
+            };
+            let route = Route::External;
+            recipients.push(OutboundRecipient { recipient, route });
+        }
+        if self.generator.below(2) == 0 {
+            let targets =
+                (1..=1 + self.generator.below(2)).map(|number| tabellarius_queue::Target {
+                    account: account(number),
+                    tag: None,
+                });
+            recipients.push(OutboundRecipient {
+                recipient: self.envelope().recipients.remove(0),
+                route: Route::Local(targets.collect()),
+            });
+        }
+        let message = OutboundMessage {
+            source: tabellarius_queue::Source::Identity(SendingIdentityId::from_allocated(
+                NonZeroU64::MIN,
+            )),
+            envelope: self.envelope(),
+            recipients,
+            findings: Findings(vec![1, 2, 3]),
+            tls: TlsRequirement::Opportunistic,
+            submitted_at_unix_ms: AT,
+            expires_at_unix_ms: AT + 1_000,
+            body: || Cursor::new(b"Subject: hello\r\n\r\n"),
+        };
+        let (actor, store) = (self.actor(), &self.store);
+        let queued = tabellarius_queue::submit(store, actor, message, |_, batch| {
+            store.submit(DatabaseName::Queue, batch)
+        });
+        queued.await.expect("queued");
+    }
+
+    /// Commits a random op of the variant `name` of `queue`, one of the
+    /// messages that leave.
+    async fn submit_outbound(&mut self, name: &str) {
+        self.new_submission().await;
+        let outbound = Outbound::new(Arc::new(ManualClock::new(AT)));
+        match name {
+            "SubmitOutbound" => {}
+            "FinishAttempt" => {
+                let claim = outbound.claim(&self.store, AT, &BTreeSet::new()).await;
+                let claim = claim.expect("read").expect("one is due");
+                let results = claim.recipients.iter().map(|recipient| {
+                    let answer = Answer::Own(OwnCause::NotReached);
+                    let result = match self.generator.below(3) {
+                        0 => AttemptResult::Delivered(answer),
+                        1 => AttemptResult::Deferred(answer),
+                        _ => AttemptResult::Refused(answer),
+                    };
+                    (recipient.delivery, result)
+                });
+                let results = results.collect();
+                let finished = outbound.finish(&self.store, &claim, AT, results).await;
+                finished.expect("committed");
+            }
+            "ExpireOutbound" => {
+                let ended = outbound.expire(&self.store, AT + 1_000).await;
+                assert!(ended.expect("committed") > 0);
+            }
+            "PruneOutbound" => {
+                // Every message without a local recipient that waits closes.
+                while let Some(claim) = outbound
+                    .claim(&self.store, AT, &BTreeSet::new())
+                    .await
+                    .expect("read")
+                {
+                    let answer = Answer::Own(OwnCause::NoMx);
+                    let results = claim.recipients.iter().map(|recipient| {
+                        (recipient.delivery, AttemptResult::Refused(answer.clone()))
+                    });
+                    let results = results.collect();
+                    let finished = outbound.finish(&self.store, &claim, AT - 1, results).await;
+                    finished.expect("committed");
+                }
+                let retention = DELIVERY_HISTORY_RETENTION;
+                let now = AT + i64::try_from(retention.as_millis()).expect("small");
+                let pruned = tabellarius_queue::prune_history(&self.store, now, retention).await;
+                pruned.expect("pruned");
+            }
+            _ => panic!("no generator for {name} of queue: add one here with the variant"),
+        }
+    }
+
     /// Commits a random op of the variant `name` of `queue`: records stay
     /// open, whole or in part, or close, and some are pruned.
     async fn submit_queue(&mut self, name: &str) {
+        if !["AcceptInbound", "SetInboundOutcome", "PruneInbound"].contains(&name) {
+            return self.submit_outbound(name).await;
+        }
         let (record, accounts) = self.new_record().await;
         match name {
             "AcceptInbound" => {}

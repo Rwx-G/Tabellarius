@@ -1,0 +1,437 @@
+//! What is known of a message that leaves beside its body, and what became of
+//! it for each recipient. Rows hold the codes of the enums here, and one is
+//! never reused; what may grow is behind a version. No `Debug` shows an address
+//! or what a receiver answered.
+
+use std::fmt;
+use std::num::NonZeroU64;
+
+use serde::{Deserialize, Serialize};
+use tabellarius_store::{CodecError, decode_payload};
+use tabellarius_types::id::{AllocatedId, DeliveryId, SendingIdentityId};
+use tabellarius_types::limits::{
+    OUTBOUND_ANSWER_TEXT_MAX_BYTES, OUTBOUND_HOST_MAX_BYTES, OUTBOUND_REMOTE_ID_MAX_BYTES,
+};
+
+use crate::message::{
+    Envelope, EnvelopeError, Notify, OriginalRecipient, OutboundId, Recipient, Returned, Target,
+    versioned,
+};
+use crate::ops::stored;
+
+/// Why a row of the messages that leave cannot be read.
+#[derive(Debug, thiserror::Error)]
+pub enum DamagedRow {
+    /// It holds an id nothing of this crate wrote.
+    #[error("it holds an id that is none")]
+    Id,
+    /// It holds a code this build does not know.
+    #[error("no {what} has code {code}")]
+    Code {
+        /// What it is a code of.
+        what: &'static str,
+        /// The code.
+        code: u8,
+    },
+    /// It holds a domain that is none.
+    #[error("it holds a domain that is none")]
+    Domain,
+    /// Its envelope, its parameters or its detail cannot be read.
+    #[error(transparent)]
+    Versioned(#[from] EnvelopeError),
+}
+
+/// Declares an enum with the code a row and an op hold of each value.
+macro_rules! coded {
+    ($(#[$doc:meta])* $name:ident, $what:literal: $($(#[$about:meta])* $value:ident = $code:literal,)*) => {
+        $(#[$doc])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(try_from = "u8", into = "u8")]
+        pub enum $name {
+            $($(#[$about])* $value,)*
+        }
+
+        impl $name {
+            /// Every one of them.
+            pub const ALL: &[Self] = &[$(Self::$value,)*];
+        }
+
+        impl From<$name> for u8 {
+            fn from(value: $name) -> Self {
+                match value {
+                    $($name::$value => $code,)*
+                }
+            }
+        }
+
+        impl TryFrom<u8> for $name {
+            type Error = DamagedRow;
+
+            fn try_from(code: u8) -> Result<Self, DamagedRow> {
+                match code {
+                    $($code => Ok($name::$value),)*
+                    code => Err(DamagedRow::Code { what: $what, code }),
+                }
+            }
+        }
+    };
+}
+
+coded! {
+    /// Whether a message may leave over a connection without TLS.
+    TlsRequirement, "TLS requirement":
+    /// It may, when the receiver offers none and no policy of it forbids that.
+    Opportunistic = 1,
+    /// It may not.
+    Required = 2,
+}
+
+coded! {
+    /// What happened to a message on its way to one recipient, and thus where
+    /// it stands: the last event is the status.
+    DeliveryStatus, "status of a delivery":
+    /// It was submitted. Never the status, for [`Self::Queued`] comes with it.
+    Submitted = 1,
+    /// It is on stable storage and waits for a first attempt.
+    Queued = 2,
+    /// An attempt failed for now, and another one comes.
+    Deferred = 3,
+    /// The receiver took it, or an account of this server has it.
+    Delivered = 4,
+    /// The receiver refused it for good during the attempt.
+    BouncedSync = 5,
+    /// Its time in the queue was over.
+    Expired = 6,
+    /// Every account of the local recipient was closed or gone meanwhile.
+    Dropped = 7,
+}
+
+coded! {
+    /// What the receiver answered to.
+    AnsweredCommand, "command":
+    /// The connection.
+    Connect = 1,
+    /// `EHLO` or `HELO`.
+    Hello = 2,
+    /// `STARTTLS`.
+    StartTls = 3,
+    /// `MAIL FROM`.
+    MailFrom = 4,
+    /// `RCPT TO`.
+    RcptTo = 5,
+    /// `DATA`.
+    Data = 6,
+    /// The end of the message.
+    EndOfData = 7,
+}
+
+/// Who had a message sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Source {
+    /// An application, with the credentials of this Sending identity.
+    Identity(SendingIdentityId),
+}
+
+impl Source {
+    /// The code of the origin and the id of the submitter, as rows hold them.
+    pub(crate) fn to_columns(self) -> (u8, i64) {
+        match self {
+            Source::Identity(identity) => (1, stored(identity)),
+        }
+    }
+
+    pub(crate) fn from_columns(origin: u8, submitter: i64) -> Result<Self, DamagedRow> {
+        match origin {
+            1 => id_of(submitter).map(Source::Identity),
+            code => Err(DamagedRow::Code {
+                what: "origin",
+                code,
+            }),
+        }
+    }
+}
+
+/// The id a row holds as `value`.
+pub(crate) fn id_of<I: AllocatedId>(value: i64) -> Result<I, DamagedRow> {
+    NonZeroU64::new(value.cast_unsigned())
+        .map(I::from_allocated)
+        .ok_or(DamagedRow::Id)
+}
+
+/// A message to queue.
+pub struct OutboundMessage<S> {
+    /// Who has it sent.
+    pub source: Source,
+    /// What the submitter said of it. The address of the client goes into the
+    /// inbound record of the local recipients alone. Its own list of
+    /// recipients is not looked at.
+    pub envelope: Envelope,
+    /// Its recipients, no two of them the same address.
+    pub recipients: Vec<OutboundRecipient>,
+    /// What the copies of the local recipients are judged by.
+    pub findings: crate::Findings,
+    /// Whether it may leave without TLS.
+    pub tls: TlsRequirement,
+    /// When it was submitted, UTC Unix milliseconds: it is due at once.
+    pub submitted_at_unix_ms: i64,
+    /// When what still waits is given up, UTC Unix milliseconds.
+    pub expires_at_unix_ms: i64,
+    /// Makes a reader of its bytes, from the first one each time it is
+    /// called: they are read again when the key they were sealed under
+    /// retired. Whoever took the message bounded its size.
+    pub body: S,
+}
+
+/// A recipient with its way.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutboundRecipient {
+    /// The recipient as the submitter gave it.
+    pub recipient: Recipient,
+    /// Where it leads.
+    pub route: Route,
+}
+
+/// Where a recipient leads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Route {
+    /// To the servers of its domain.
+    External,
+    /// To accounts of this server, each once. One that several recipients lead
+    /// to gets one copy, with the tag it has the first time.
+    Local(Vec<Target>),
+}
+
+/// What every attempt to deliver a message needs of its envelope.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboundEnvelope {
+    /// Whether the submitter said `SMTPUTF8`.
+    pub smtputf8: bool,
+    /// Whether the text has a byte past ASCII, seen as it was written: a
+    /// receiver without `8BITMIME` cannot have it as it is.
+    pub has_eight_bit: bool,
+    /// How much of the message a report returns (`RET`).
+    pub returned: Option<Returned>,
+    /// What a report calls the message (`ENVID`), decoded.
+    pub id: Option<String>,
+    /// The lines of the `Received` header to put above the text.
+    pub received: Vec<String>,
+}
+
+const OUTBOUND_ENVELOPE_VERSION: u8 = 1;
+const PARAMETERS_VERSION: u8 = 1;
+const DETAIL_VERSION: u8 = 1;
+
+/// The value of the one version there is so far.
+fn of_version<T: for<'de> Deserialize<'de>>(row: &[u8], version: u8) -> Result<T, EnvelopeError> {
+    match row.split_first() {
+        None => Err(EnvelopeError::Empty),
+        Some((&first, value)) if first == version => Ok(decode_payload(value)?),
+        Some((&other, _)) => Err(EnvelopeError::UnknownVersion(other)),
+    }
+}
+
+impl OutboundEnvelope {
+    pub(crate) fn to_row(&self) -> Result<Vec<u8>, CodecError> {
+        versioned(OUTBOUND_ENVELOPE_VERSION, self)
+    }
+
+    pub(crate) fn from_row(row: &[u8]) -> Result<Self, EnvelopeError> {
+        of_version(row, OUTBOUND_ENVELOPE_VERSION)
+    }
+}
+
+impl fmt::Debug for OutboundEnvelope {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OutboundEnvelope")
+            .field("smtputf8", &self.smtputf8)
+            .field("has_eight_bit", &self.has_eight_bit)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The DSN parameters of a recipient that waits, as its row holds them.
+type Parameters = (Option<Notify>, Option<OriginalRecipient>);
+
+pub(crate) fn parameters_to_row(recipient: &Recipient) -> Result<Vec<u8>, CodecError> {
+    versioned(PARAMETERS_VERSION, &(recipient.notify, &recipient.original))
+}
+
+pub(crate) fn parameters_from_row(row: &[u8]) -> Result<Parameters, EnvelopeError> {
+    of_version(row, PARAMETERS_VERSION)
+}
+
+/// An enhanced status code (RFC 3463).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnhancedCode {
+    /// Whether it is a success, or a failure for now or for good.
+    pub class: u8,
+    /// What it is about.
+    pub subject: u16,
+    /// What of it.
+    pub detail: u16,
+}
+
+coded! {
+    /// Why this server ended an attempt without the reply of a receiver that
+    /// decides.
+    OwnCause, "cause":
+    /// No server of the domain answered, or the connection was lost.
+    NotReached = 1,
+    /// The domain takes no mail, or does not exist.
+    NoMx = 2,
+    /// Every server of the domain is this one.
+    OnlyOurselves = 3,
+    /// The message is larger than the receiver takes.
+    MessageTooLarge = 4,
+    /// The receiver lacks an extension the message needs.
+    ExtensionMissing = 5,
+}
+
+/// What decided over an attempt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Answer {
+    /// The reply of a receiver.
+    Reply(Reply),
+    /// A cause of our own.
+    Own(OwnCause),
+}
+
+/// What a receiver replied.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reply {
+    /// The host that replied. It is cut to [`OUTBOUND_HOST_MAX_BYTES`].
+    pub host: String,
+    /// What it answered to.
+    pub command: AnsweredCommand,
+    /// The code.
+    pub code: u16,
+    /// The enhanced code, if it gave one.
+    pub enhanced: Option<EnhancedCode>,
+    /// The text, which is cut to [`OUTBOUND_ANSWER_TEXT_MAX_BYTES`].
+    pub text: String,
+    /// The id it gave the message in its own queue, which is cut to
+    /// [`OUTBOUND_REMOTE_ID_MAX_BYTES`].
+    pub remote_id: Option<String>,
+}
+
+impl fmt::Debug for Reply {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Reply")
+            .field("command", &self.command)
+            .field("code", &self.code)
+            .field("enhanced", &self.enhanced)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Answer {
+    /// Without what a stranger wrote past the limits.
+    fn cut(self) -> Self {
+        let cut = |text: &mut String, most| text.truncate(text.floor_char_boundary(most));
+        match self {
+            Self::Reply(mut reply) => {
+                cut(&mut reply.host, OUTBOUND_HOST_MAX_BYTES);
+                cut(&mut reply.text, OUTBOUND_ANSWER_TEXT_MAX_BYTES);
+                if let Some(id) = &mut reply.remote_id {
+                    cut(id, OUTBOUND_REMOTE_ID_MAX_BYTES);
+                }
+                Self::Reply(reply)
+            }
+            own @ Self::Own(_) => own,
+        }
+    }
+}
+
+/// What an attempt gave for one recipient.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AttemptResult {
+    /// The receiver took the message.
+    Delivered(Answer),
+    /// It did not for now, or nobody could be asked.
+    Deferred(Answer),
+    /// It refused for good.
+    Refused(Answer),
+}
+
+impl AttemptResult {
+    pub(crate) const fn answer(&self) -> &Answer {
+        match self {
+            Self::Delivered(answer) | Self::Deferred(answer) | Self::Refused(answer) => answer,
+        }
+    }
+
+    pub(crate) fn cut(self) -> Self {
+        match self {
+            Self::Delivered(answer) => Self::Delivered(answer.cut()),
+            Self::Deferred(answer) => Self::Deferred(answer.cut()),
+            Self::Refused(answer) => Self::Refused(answer.cut()),
+        }
+    }
+}
+
+/// What is known of an event beside its time.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventDetail {
+    /// Which try it is of, from 1; for an expiry, the last one.
+    pub number: Option<u32>,
+    /// What decided over that try.
+    pub answer: Option<Answer>,
+    /// When the next attempt is due, after one that failed for now.
+    pub next_attempt_at_unix_ms: Option<i64>,
+}
+
+impl EventDetail {
+    pub(crate) fn to_row(&self) -> Result<Vec<u8>, CodecError> {
+        versioned(DETAIL_VERSION, self)
+    }
+
+    pub(crate) fn from_row(row: &[u8]) -> Result<Self, EnvelopeError> {
+        of_version(row, DETAIL_VERSION)
+    }
+}
+
+/// An event of a Delivery record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeliveryEvent {
+    /// What happened.
+    pub kind: DeliveryStatus,
+    /// When, UTC Unix milliseconds.
+    pub at_unix_ms: i64,
+    /// What is known of it.
+    pub detail: EventDetail,
+}
+
+/// What became of one message for one recipient.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DeliveryRecord {
+    /// Its id.
+    pub id: DeliveryId,
+    /// The message, if one was queued.
+    pub message: Option<OutboundId>,
+    /// Who had it sent.
+    pub source: Source,
+    /// The recipient, as the submitter wrote it.
+    pub recipient: String,
+    /// When it was submitted, UTC Unix milliseconds.
+    pub submitted_at_unix_ms: i64,
+    /// Where it stands.
+    pub status: DeliveryStatus,
+    /// Since when, UTC Unix milliseconds.
+    pub status_at_unix_ms: i64,
+    /// What happened to it, in order.
+    pub events: Vec<DeliveryEvent>,
+}
+
+impl fmt::Debug for DeliveryRecord {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DeliveryRecord")
+            .field("id", &self.id)
+            .field("message", &self.message)
+            .field("status", &self.status)
+            .field("events", &self.events)
+            .finish_non_exhaustive()
+    }
+}

@@ -74,6 +74,10 @@
 9 queue 1 AcceptInbound grows
 9 queue 2 SetInboundOutcome does-not-grow
 9 queue 3 PruneInbound does-not-grow
+9 queue 4 SubmitOutbound grows
+9 queue 5 FinishAttempt does-not-grow
+9 queue 6 ExpireOutbound does-not-grow
+9 queue 7 PruneOutbound does-not-grow
 10 auth 1 IssueActivationLink grows
 10 auth 2 RedeemActivationLink grows
 10 auth 3 ReplacePasswordHash grows
