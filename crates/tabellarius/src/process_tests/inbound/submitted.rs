@@ -7,14 +7,16 @@ use super::super::submission::{self, Application, Desk};
 use super::*;
 
 /// A kill lands within this time of the first message, but for the first one of
-/// a data directory. Mail is accepted faster than its copies are made, and what
-/// is left over is made after each kill.
-const KILLED_WITHIN_MS: u64 = 400;
+/// a data directory. Mail is accepted faster than its copies are made, and all
+/// that is left over is made again for the look after each kill, which takes most
+/// of the time of the loop.
+const KILLED_WITHIN_MS: u64 = 250;
 /// What a kill may take of the counts: what came within the time a journal
 /// waits, and the time its commit takes on a slow disk.
 const COUNTED_AFTER: Duration = Duration::from_secs(JOURNAL_COMMIT_INTERVAL.as_secs() * 2);
-/// How long the first server of a data directory takes mail at least, so that
-/// it has counts that must be there.
+/// How long the first server of a data directory lives at least, so that it has
+/// counts that must be there: those of the first message of each client, which
+/// waits as long before the next.
 const LIVES_AT_LEAST: Duration = Duration::from_secs(3);
 
 const _: () = assert!(
@@ -32,12 +34,15 @@ fn body_in_loop(number: u64) -> String {
     body.to_owned()
 }
 
-/// Submits one message after another until the server is gone.
+/// Submits one message after another until the server is gone, and waits for
+/// `after_the_first`.
 async fn submit_all(
     client: &mut Application,
     ledger: &Ledger,
     acknowledged: &Acknowledged,
+    after_the_first: Duration,
 ) -> Option<()> {
+    let mut wait = after_the_first;
     loop {
         let number = ledger.next.fetch_add(1, Ordering::Relaxed);
         let sender = submission::SENDER;
@@ -52,8 +57,12 @@ async fn submit_all(
         let reply = client.say(&on_the_wire(&text)).await?;
         assert!(reply.starts_with("250 "), "{reply}");
         ledger.note(number, Known::Acknowledged);
-        let mut acknowledged = acknowledged.lock().expect("no client panicked");
-        acknowledged.push((now(), recipients.len()));
+        let at = now();
+        {
+            let mut acknowledged = acknowledged.lock().expect("no client panicked");
+            acknowledged.push((at, recipients.len()));
+        }
+        sleep(std::mem::take(&mut wait)).await;
     }
 }
 
@@ -96,12 +105,12 @@ fn submitted_mail_survives_forced_kills() {
         while kill < until {
             let after = Duration::from_millis(rng.below(KILLED_WITHIN_MS));
             let is_first = kill.is_multiple_of(KILLS_PER_DIRECTORY);
-            let after = after
-                + if is_first {
-                    LIVES_AT_LEAST
-                } else {
-                    Duration::ZERO
-                };
+            let at_least_for = if is_first {
+                LIVES_AT_LEAST
+            } else {
+                Duration::ZERO
+            };
+            let after = at_least_for + after;
             println!("kill {kill}: after {after:?}");
             let mut server = site.serve();
             server.wait_ready();
@@ -112,7 +121,8 @@ fn submitted_mail_survives_forced_kills() {
                     std::thread::spawn(move || {
                         current_thread().block_on(async {
                             if let Some(mut client) = desk.sign_in(&secret).await {
-                                submit_all(&mut client, &ledger, &acknowledged).await;
+                                let wait = at_least_for;
+                                submit_all(&mut client, &ledger, &acknowledged, wait).await;
                             }
                         });
                     })
