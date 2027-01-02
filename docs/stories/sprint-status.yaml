@@ -29,7 +29,7 @@
 # - Dev moves story to 'review', then runs code-review (fresh context, different LLM recommended)
 # - Retrospective appends its action items to action_items; the status view surfaces open ones
 generated: 12-06-2026 23:30
-last_updated: 12-31-2026 21:20
+last_updated: 01-02-2027 09:35
 project: Tabellarius
 project_key: NOKEY
 tracking_system: file-system
@@ -108,7 +108,7 @@ development_status:
   4-16-label-the-shadow-sample-in-a-minimal-admin-view: done
   epic-4-retrospective: optional
 
-  epic-5: in-progress
+  epic-5: done
   5-1-manage-sending-identities-and-their-credentials: done
   5-2-queue-outbound-mail-durably-through-delivery-submit: done
   5-3-accept-submissions-from-sending-identities-on-ports-465-and: done
