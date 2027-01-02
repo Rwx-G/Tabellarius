@@ -19,6 +19,8 @@
 # run, and so does what is there and no longer happens.
 set -eu
 
+sh /imaptest/crossings.sh
+
 HOST_NAME=mx.test
 DOMAIN=club.test
 SCRIPTS=/usr/local/share/imaptest
@@ -109,6 +111,14 @@ forget_removals() {
   mv "$SITE/said" "$SITE/said.$1"
 }
 
+# Takes out of what imaptest said in the run $1 what a client of the run $2 did
+# to the same messages at the same time (crossings.awk).
+forget_crossings() {
+  awk -f /imaptest/crossings.awk kind=own "$SITE/raw.$1"/rawlog.* \
+    kind=other "$SITE/raw.$2"/rawlog.* kind=said "$SITE/said.$1" > "$SITE/said"
+  mv "$SITE/said" "$SITE/said.$1"
+}
+
 # Notes each kind of error of the run $1: its text up to what it is about, with
 # an N for each number. imaptest says in several ways that no message is
 # `\Recent`, and chance decides which: they are one.
@@ -158,6 +168,10 @@ at_once shared-archive shared box=Archive clients=5 secs=30 own_flags rawlog
 wait "$!"
 for RUN in shared-inbox shared-archive; do
   forget_removals "$RUN"
+  case $RUN in
+    shared-inbox) forget_crossings "$RUN" shared-archive ;;
+    *) forget_crossings "$RUN" shared-inbox ;;
+  esac
   note_errors "$RUN"
 done
 
