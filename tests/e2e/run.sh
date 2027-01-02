@@ -194,6 +194,16 @@ compose --profile runner build
 compose run --rm certificates
 compose up --detach --wait --wait-timeout 120
 
+# Passes what it reads to stderr, and fails when no line of it matches $1. Not
+# `tee /dev/stderr`, which opens a file that stderr goes to again, and loses what
+# was written there.
+show_and_find() {
+  awk -v wanted="$1" '
+    { print | "cat >&2"; fflush("cat >&2") }
+    $0 ~ wanted { found = 1 }
+    END { close("cat >&2"); exit !found }'
+}
+
 case $COMMAND in
   smoke)
     compose run --rm runner /e2e/smoke.sh
@@ -230,14 +240,14 @@ case $COMMAND in
     ;;
   mail)
     compose build --with-dependencies mail
-    compose run --rm mail | tee /dev/stderr | grep '^test result: ok\. [1-9][0-9]* passed' > /dev/null || {
+    compose run --rm mail | show_and_find '^test result: ok[.] [1-9][0-9]* passed' || {
       echo "FAIL: the tests of the mail failed or did not run" >&2
       exit 1
     }
     ;;
   tls)
     compose build --with-dependencies tls-ways
-    compose run --rm tls-ways | tee /dev/stderr | grep '^test result: ok\. 1 passed' > /dev/null || {
+    compose run --rm tls-ways | show_and_find '^test result: ok[.] 1 passed' || {
       echo "FAIL: the test of the ways to other servers failed or did not run" >&2
       exit 1
     }
