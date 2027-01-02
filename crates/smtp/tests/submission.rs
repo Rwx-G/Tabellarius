@@ -28,11 +28,11 @@ use support::{MAIL_HOST, MAX_SIZE, NOW_UNIX_MS, PEER};
 use tabellarius_queue::{NoPlaces, SendingPeriod};
 use tabellarius_smtp::{SubmissionEvent, SubmissionRefusal, SubmissionStart, Submitted};
 use tabellarius_types::limits::{
-    OUTGOING_HEADER_MAX_BYTES, SMTP_DELIVERY_TIMEOUT, SMTP_EXCESS_BYTES_MAX, SMTP_GUESSES_MAX,
-    SMTP_IDLE_COMMANDS_MAX, SMTP_MESSAGE_SIZE_MAX_BYTES, SMTP_RECIPIENTS_REFUSED_MAX,
-    SMTP_SESSION_TIMEOUT, SUBMISSION_SESSIONS_PER_IDENTITY_MAX, SUBMISSION_SIGN_IN_TIMEOUT,
-    SUBMISSION_SIGN_INS_FAILED_MAX, SUBMISSION_SUPPRESSED_TRANSACTIONS_MAX,
-    SUPPRESSED_RECIPIENTS_PER_TRANSACTION_MAX,
+    OUTGOING_HEADER_MAX_BYTES, SMTP_DELIVERY_TIMEOUT, SMTP_EXCESS_BYTES_MAX, SMTP_GUESS_WAIT,
+    SMTP_GUESSES_MAX, SMTP_IDLE_COMMANDS_MAX, SMTP_MESSAGE_SIZE_MAX_BYTES,
+    SMTP_RECIPIENTS_REFUSED_MAX, SMTP_SESSION_TIMEOUT, SUBMISSION_SESSIONS_PER_IDENTITY_MAX,
+    SUBMISSION_SIGN_IN_TIMEOUT, SUBMISSION_SIGN_INS_FAILED_MAX,
+    SUBMISSION_SUPPRESSED_TRANSACTIONS_MAX, SUPPRESSED_RECIPIENTS_PER_TRANSACTION_MAX,
 };
 use tabellarius_types::utc::Rfc5322;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
@@ -609,6 +609,22 @@ async fn no_end_of_a_message_hides_a_second_one() {
         assert_eq!(heard.queued, [], "{end:?}");
     }
     scratch.assert_spool_is_empty();
+}
+
+/// The fuzzer hears many more sessions than an address may guess recipients.
+#[tokio::test]
+async fn a_session_that_is_judged_waits_for_no_guess_of_the_ones_before() {
+    let (_scratch, desk) = desk("judged-anew").await;
+    let guess = "RCPT TO:<nobody@example.org>\r\n";
+    let guesses = SMTP_RECIPIENTS_REFUSED_MAX - 1;
+    let said = format!("MAIL FROM:<shop@example.org>\r\n{}", guess.repeat(guesses));
+    let judged = async {
+        for _ in 0..=SMTP_GUESSES_MAX / guesses {
+            desk.assert_sound(said.as_bytes(), &[said.as_bytes()]).await;
+        }
+    };
+    let judged = tokio::time::timeout(SMTP_GUESS_WAIT, judged).await;
+    assert!(judged.is_ok(), "a refusal waited");
 }
 
 /// Each record is one read.

@@ -365,6 +365,8 @@ pub struct Desk {
     pub certificate: String,
     pub clock: Arc<ManualClock>,
     pub server: Arc<SubmissionServer>,
+    spool: Spool,
+    tls: Arc<ServerTls>,
     pub goodbye: CancellationToken,
     pub cut: CancellationToken,
     /// Held once more by each session whose client has not signed in.
@@ -409,11 +411,12 @@ impl Desk {
             clock.clone(),
             certificates.clone(),
         );
+        let tls = Arc::new(tls);
         let server = SubmissionServer::new(
             site.clone(),
-            spool,
+            spool.clone(),
             clock.clone(),
-            Arc::new(tls),
+            tls.clone(),
             Arc::new(Guesses::new(clock.clone())),
         );
         Self {
@@ -422,6 +425,8 @@ impl Desk {
             certificate,
             clock,
             server: Arc::new(server),
+            spool,
+            tls,
             goodbye: CancellationToken::new(),
             cut: CancellationToken::new(),
             strangers: Arc::default(),
@@ -438,18 +443,52 @@ impl Desk {
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
+        self.serve_by(self.server.clone(), stream, start)
+    }
+
+    fn serve_by<S>(
+        &self,
+        server: Arc<SubmissionServer>,
+        stream: S,
+        start: SubmissionStart,
+    ) -> impl Future<Output = ()> + use<S>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
         let client = SubmissionClient {
             peer: Peer::direct(PEER),
             start,
             stranger: Box::new(Arc::clone(&self.strangers)),
         };
         let (goodbye, cut) = (self.goodbye.clone(), self.cut.clone());
-        serve_submission(stream, client, self.server.clone(), goodbye, cut)
+        serve_submission(stream, client, server, goodbye, cut)
     }
 
     /// Has a session on port 465 with a client that says each of `records`,
     /// then leaves, or stays without a word if `stays`.
     pub async fn hear(&self, records: &[&[u8]], stays: bool) -> Heard {
+        self.hear_by(self.server.clone(), records, stays).await
+    }
+
+    /// The same with a client that leaves, on a server that counted nobody's
+    /// guesses yet.
+    async fn hear_anew(&self, records: &[&[u8]]) -> Heard {
+        let server = SubmissionServer::new(
+            self.site.clone(),
+            self.spool.clone(),
+            self.clock.clone(),
+            self.tls.clone(),
+            Arc::new(Guesses::new(self.clock.clone())),
+        );
+        self.hear_by(Arc::new(server), records, false).await
+    }
+
+    async fn hear_by(
+        &self,
+        server: Arc<SubmissionServer>,
+        records: &[&[u8]],
+        stays: bool,
+    ) -> Heard {
         let (peer, stream) = duplex(1 << 20);
         let talk = async {
             let connected = connect(&self.certificate, peer).await;
@@ -469,7 +508,7 @@ impl Desk {
             let (_, ()) = tokio::join!(from.read_to_end(&mut heard), say);
             heard
         };
-        let ((), heard) = tokio::join!(self.serve(stream, SubmissionStart::Tls), talk);
+        let ((), heard) = tokio::join!(self.serve_by(server, stream, SubmissionStart::Tls), talk);
         self.gather(heard)
     }
 
@@ -535,12 +574,10 @@ impl Desk {
     pub async fn assert_sound(&self, said: &[u8], records: &[&[u8]]) -> Heard {
         let shown = said.escape_ascii();
         let sign_in = sign_in();
-        let whole = self.hear(&[sign_in.as_bytes(), said], false).await;
-        self.guesses_start_again();
+        let whole = self.hear_anew(&[sign_in.as_bytes(), said]).await;
         let mut cut = vec![sign_in.as_bytes()];
         cut.extend_from_slice(records);
-        assert_eq!(self.hear(&cut, false).await, whole, "{shown}");
-        self.guesses_start_again();
+        assert_eq!(self.hear_anew(&cut).await, whole, "{shown}");
         assert!(
             !whole.events.contains(&SubmissionEvent::SessionPanicked),
             "{shown}"
@@ -551,19 +588,11 @@ impl Desk {
             self.assert_may_leave(message, said);
         }
         let hello = format!("EHLO {HELLO}\r\n");
-        let stranger = self.hear(&[hello.as_bytes(), said], false).await;
-        self.guesses_start_again();
+        let stranger = self.hear_anew(&[hello.as_bytes(), said]).await;
         // It may sign in by itself.
         let is_stranger = !stranger.events.contains(&SubmissionEvent::SignedIn);
         assert!(!is_stranger || stranger.queued.is_empty(), "{shown}");
         whole
-    }
-
-    /// The addresses guessed so far count no more.
-    fn guesses_start_again(&self) {
-        self.clock
-            .elapse(std::time::Duration::from_secs(24 * 60 * 60));
-        self.clock.set(NOW_UNIX_MS);
     }
 
     fn assert_may_leave(&self, message: &Queued, said: &[u8]) {
