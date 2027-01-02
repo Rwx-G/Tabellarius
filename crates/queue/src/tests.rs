@@ -21,6 +21,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tabellarius_identity::IdentityFamily;
@@ -44,7 +45,7 @@ const AT: i64 = 1_796_515_200_000;
 const QUEUE: DatabaseName = DatabaseName::Queue;
 const CLOSED: Outcome = Outcome::Dropped(DropReason::AccountClosed);
 
-/// A data directory, removed on drop.
+/// A data directory of its own, whatever its name, removed on drop.
 struct Site(PathBuf);
 
 impl Drop for Site {
@@ -59,7 +60,11 @@ impl Site {
     }
 
     fn under(directory: &Path, name: &str) -> Self {
-        let root = directory.join(format!("tabellarius-queue-{}-{name}", std::process::id()));
+        // A store that was dropped may still close the files of the one before.
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let root = format!("tabellarius-queue-{}-{number}-{name}", std::process::id());
+        let root = directory.join(root);
         std::fs::create_dir_all(root.join("data")).expect("created");
         Self(root)
     }
